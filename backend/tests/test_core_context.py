@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from flow_res import is_ok
 
 from my_agents.core.context import (
+    MAX_CONTEXT_EVENTS,
     assemble_context,
     estimate_tokens,
     format_elapsed,
@@ -381,6 +382,7 @@ def test_assemble_context_omits_notes_beyond_character_and_count_limits() -> Non
 
 
 def test_assemble_context_caps_five_events_and_uses_total_pending() -> None:
+    assert MAX_CONTEXT_EVENTS == 5
     events = tuple(
         _event(index, EventAction.NOTE, note=f"note {index}") for index in range(1, 8)
     )

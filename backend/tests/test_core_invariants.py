@@ -38,6 +38,7 @@ from my_agents.shell.logger import NOOP_LOGGER
 from my_agents.shell.mcp import StdioMcpServer, build_toolsets
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
+from my_agents.shell.push import WebPushService
 from my_agents.shell.server import create_app
 from my_agents.shell.settings import load_settings
 from my_agents.shell.store import CURRENT_SCHEMA_VERSION, Store
@@ -57,8 +58,8 @@ def _settings(tmp_path: Path):
     loaded = load_settings(
         env={
             "DATA_DIR": str(tmp_path),
-            "PROACTIVE_QUIET_HOURS_START_UTC": "0",
-            "PROACTIVE_QUIET_HOURS_END_UTC": "0",
+            "PROACTIVE_QUIET_HOURS_START": "0",
+            "PROACTIVE_QUIET_HOURS_END": "0",
             "PROACTIVE_USER_ACTIVE_MINUTES": "0",
         }
     )
@@ -131,6 +132,7 @@ class _RecordingLlm:
         note_index: str,
         now: datetime,
         tz,
+        conversation_id: str = "default",
     ) -> Result[MemoryExtractionPlan, AppError]:
         self.extract_calls.append(
             {
@@ -140,14 +142,19 @@ class _RecordingLlm:
                 "note_index": note_index,
                 "now": now,
                 "tz": tz,
+                "conversation_id": conversation_id,
             }
         )
         return Ok(self.extract_plan)
 
     async def compact_history(
-        self, *, previous_summary: str, messages: Sequence[ChatMessage]
+        self,
+        *,
+        previous_summary: str,
+        messages: Sequence[ChatMessage],
+        conversation_id: str = "default",
     ) -> Result[CompactionOutput, AppError]:
-        del previous_summary, messages
+        del previous_summary, messages, conversation_id
         return Ok(CompactionOutput(summary="compacted"))
 
 
@@ -320,7 +327,7 @@ async def test_embedding_failure_fails_fast_without_fts_fallback(
     )
     assert isinstance(await engine.start(), Ok)
 
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, WebPushService(store))) as client:
         response = client.post("/chat", json={"message": "hello"})
         assert response.status_code == 502
         assert response.json()["error"] == "llm"
@@ -450,8 +457,8 @@ async def test_concurrent_proactive_events_respect_daily_cap_atomically(
     store = Store(tmp_path / "state.db")
     policy = ProactivePolicy(
         daily_cap=1,
-        quiet_hours_start_utc=0,
-        quiet_hours_end_utc=0,
+        quiet_hours_start=0,
+        quiet_hours_end=0,
         user_active_minutes=0,
     )
     now = _NOW

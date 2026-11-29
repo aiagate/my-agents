@@ -1,5 +1,4 @@
 from collections.abc import Mapping
-from datetime import tzinfo as TzInfo
 from pathlib import Path
 from typing import Annotated, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,7 +11,6 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
-    field_validator,
     model_validator,
 )
 
@@ -26,6 +24,20 @@ from my_agents.core.types import (
 from my_agents.shell.mcp import McpServerSpec, parse_mcp_servers
 
 DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_TIMEZONE = "Asia/Tokyo"
+
+
+def _timezone(value: object) -> str:
+    if value is None:
+        return DEFAULT_TIMEZONE
+    if not isinstance(value, str):
+        raise ValueError("Timezone must be an IANA timezone name.")
+    name = value.strip() or DEFAULT_TIMEZONE
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError(f"Unknown IANA timezone: {name!r}") from exc
+    return name
 
 
 def _optional_path(value: object) -> Path | None:
@@ -85,10 +97,13 @@ class Settings(BaseModel):
     server_host: str = "127.0.0.1"
     server_port: Annotated[int, Field(ge=0, le=65535)] = 8080
     proactive_daily_cap: Annotated[int, Field(ge=0)] = 5
-    proactive_quiet_hours_start_utc: Annotated[int, Field(ge=0, le=23)] = 22
-    proactive_quiet_hours_end_utc: Annotated[int, Field(ge=0, le=23)] = 7
+    proactive_quiet_hours_start: Annotated[int, Field(ge=0, le=23)] = 22
+    proactive_quiet_hours_end: Annotated[int, Field(ge=0, le=23)] = 7
     proactive_user_active_minutes: Annotated[int, Field(ge=0)] = 10
-    prompt_timezone: str = "Asia/Tokyo"
+    timezone: Annotated[str, BeforeValidator(_timezone)] = DEFAULT_TIMEZONE
+    event_max_concurrency: Annotated[int, Field(gt=0)] = 4
+    llm_timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 60.0
+    llm_max_retries: Annotated[int, Field(ge=0)] = 2
     context_input_budget_tokens: Annotated[int, Field(gt=0)] = 16000
     compaction_trigger_tokens: Annotated[int, Field(gt=0)] = 6000
     recall_token_budget: Annotated[int, Field(gt=0)] = 1500
@@ -99,15 +114,6 @@ class Settings(BaseModel):
         None
     )
     vapid_subject: Annotated[str | None, BeforeValidator(_blank_to_none)] = None
-
-    @field_validator("prompt_timezone")
-    @classmethod
-    def _validate_prompt_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError(f"Unknown IANA timezone: {value!r}") from exc
-        return value
 
     @model_validator(mode="after")
     def _validate_budgets(self) -> Self:
@@ -145,8 +151,8 @@ class Settings(BaseModel):
         return self.llm_api_key
 
     @property
-    def tzinfo(self) -> TzInfo:
-        return ZoneInfo(self.prompt_timezone)
+    def tzinfo(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
 
     @property
     def context_budget(self) -> ContextBudget:
@@ -161,9 +167,10 @@ class Settings(BaseModel):
     def proactive_policy(self) -> ProactivePolicy:
         return ProactivePolicy(
             daily_cap=self.proactive_daily_cap,
-            quiet_hours_start_utc=self.proactive_quiet_hours_start_utc,
-            quiet_hours_end_utc=self.proactive_quiet_hours_end_utc,
+            quiet_hours_start=self.proactive_quiet_hours_start,
+            quiet_hours_end=self.proactive_quiet_hours_end,
             user_active_minutes=self.proactive_user_active_minutes,
+            tz=self.tzinfo,
         )
 
     @property

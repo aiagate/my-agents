@@ -40,7 +40,6 @@ from starlette.routing import Route
 from my_agents.core.types import (
     AppError,
     AppErrorKind,
-    PushSubscription,
     TimelineItem,
 )
 from my_agents.shell.embeddings import OpenAIEmbeddingProvider
@@ -57,12 +56,14 @@ from my_agents.shell.logger import (
 )
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
-from my_agents.shell.push import WebPushDeliverer
+from my_agents.shell.push import PushSubscription, WebPushService
 from my_agents.shell.settings import Settings, load_settings
 from my_agents.shell.store import Store
 
 MAX_BODY_BYTES = 64 * 1024
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+_DEFAULT_SSE_RETRY_MS = 3000
+_DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
 
 
 _BASE64URL = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
@@ -289,60 +290,74 @@ async def _stream(
     engine: CharacterEngine,
     conversation_id: str,
     after_id: str | None,
+    *,
+    keepalive_seconds: float = _DEFAULT_SSE_KEEPALIVE_SECONDS,
+    retry_ms: int = _DEFAULT_SSE_RETRY_MS,
 ) -> AsyncGenerator[str]:
-    if after_id is None:
-        async for item in engine.subscribe(conversation_id):
-            yield _sse(item)
-        return
     subscription = engine.subscribe(conversation_id)
-    pending = asyncio.create_task(anext(subscription))
-    last_id: str | None = after_id
+    pending: asyncio.Task[TimelineItem] | None = asyncio.create_task(
+        anext(subscription)
+    )
+    last_id = "" if after_id is None else after_id
     replayed_ids: set[str] = set()
     try:
-        replayed = await asyncio.to_thread(
-            engine.get_timeline,
-            conversation_id,
-            limit=200,
-            after_id=after_id,
-        )
-        if not is_err(replayed):
-            for item in replayed.value:
-                if last_id is None or item.item_id > last_id:
-                    last_id = item.item_id
-                replayed_ids.add(item.item_id)
-                yield _sse(item)
-        try:
-            item = await pending
-        except StopAsyncIteration:
-            return
+        yield f"retry: {retry_ms}\n\n"
+        if after_id is not None:
+            replayed = await asyncio.to_thread(
+                engine.get_timeline,
+                conversation_id,
+                limit=200,
+                after_id=after_id,
+            )
+            if not is_err(replayed):
+                for item in replayed.value:
+                    if item.item_id > last_id:
+                        last_id = item.item_id
+                    replayed_ids.add(item.item_id)
+                    yield _sse(item)
         while True:
+            if pending is None:
+                pending = asyncio.create_task(anext(subscription))
+            # Use asyncio.wait instead of wait_for so a keepalive timeout never
+            # cancels the underlying anext(subscription) coroutine and closes it.
+            done, _ = await asyncio.wait((pending,), timeout=keepalive_seconds)
+            if not done:
+                yield ": keepalive\n\n"
+                continue
+            current = pending
+            pending = None
+            try:
+                item = current.result()
+            except StopAsyncIteration:
+                return
+            if after_id is None:
+                yield _sse(item)
+                continue
             skip = (
                 item.item_id in replayed_ids
                 or item.item_id == last_id
-                or (after_id is not None and item.item_id <= after_id)
+                or item.item_id <= after_id
             )
             if not skip:
-                if last_id is None or item.item_id > last_id:
+                if item.item_id > last_id:
                     last_id = item.item_id
                     yield _sse(item, include_id=True)
                 else:
                     yield _sse(item, include_id=False)
-            try:
-                item = await anext(subscription)
-            except StopAsyncIteration:
-                return
     finally:
-        if not pending.done():
+        if pending is not None:
             pending.cancel()
-        with suppress(asyncio.CancelledError, StopAsyncIteration):
-            await pending
+            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                await pending
         await subscription.aclose()
 
 
 def create_app(
     engine: CharacterEngine,
+    push: WebPushService,
     *,
     web_dist_dir: Path | None = None,
+    sse_keepalive_seconds: float = _DEFAULT_SSE_KEEPALIVE_SECONDS,
 ) -> Starlette:
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "service": "my-agents"})
@@ -388,7 +403,12 @@ def create_app(
             except ValueError:
                 return JSONResponse({"error": "invalid_since"}, status_code=400)
         return StreamingResponse(
-            _stream(engine, conversation_id, after_id),
+            _stream(
+                engine,
+                conversation_id,
+                after_id,
+                keepalive_seconds=sse_keepalive_seconds,
+            ),
             media_type="text/event-stream",
             headers=_SSE_HEADERS,
         )
@@ -470,7 +490,7 @@ def create_app(
         return JSONResponse({"deleted_messages": result.value})
 
     async def vapid_public_key(_request: Request) -> JSONResponse:
-        return JSONResponse({"public_key": engine.push_public_key})
+        return JSONResponse({"public_key": push.public_key})
 
     async def subscribe_push(request: Request) -> Response:
         raw = await _body(request)
@@ -482,7 +502,7 @@ def create_app(
                 {"error": "invalid_subscription"},
                 status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             )
-        result = await asyncio.to_thread(engine.save_push_subscription, subscription)
+        result = await asyncio.to_thread(push.save_subscription, subscription)
         if is_err(result):
             return _error(result.error)
         return JSONResponse(
@@ -500,7 +520,7 @@ def create_app(
                 {"error": "invalid_endpoint"},
                 status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
             )
-        result = await asyncio.to_thread(engine.delete_push_subscription, endpoint)
+        result = await asyncio.to_thread(push.delete_subscription, endpoint)
         if is_err(result):
             return _error(result.error)
         return JSONResponse({"deleted": result.value})
@@ -583,13 +603,14 @@ def create_app(
 
 def serve(
     engine: CharacterEngine,
+    push: WebPushService,
     host: str,
     port: int,
     *,
     web_dist_dir: Path | None = None,
 ) -> None:
     uvicorn.run(
-        create_app(engine, web_dist_dir=web_dist_dir),
+        create_app(engine, push, web_dist_dir=web_dist_dir),
         host=host,
         port=port,
         log_level="warning",
@@ -619,13 +640,13 @@ def _web_dist_dir(settings: Settings) -> Path | None:
     return default if (default / "index.html").is_file() else None
 
 
-def _engine(
+def _runtime(
     settings: Settings,
     logger: IAppLogger,
     *,
     base_env: Mapping[str, str],
     redactions: Sequence[SecretStr] = (),
-) -> CharacterEngine:
+) -> tuple[CharacterEngine, WebPushService]:
     store = Store(settings.db_path)
     workspace = MemoryWorkspace(settings.memory_dir)
     initialized = workspace.ensure_initialized()
@@ -649,10 +670,10 @@ def _engine(
     )
     if is_err(llm):
         raise RuntimeError(llm.error.message)
-    deliverer = WebPushDeliverer.from_settings(settings, store=store, logger=logger)
-    if is_err(deliverer):
-        raise RuntimeError(deliverer.error.message)
-    return CharacterEngine(
+    push = WebPushService.from_settings(settings, store=store, logger=logger)
+    if is_err(push):
+        raise RuntimeError(push.error.message)
+    engine = CharacterEngine(
         store,
         workspace,
         memory_index,
@@ -660,9 +681,10 @@ def _engine(
         llm.value,
         settings,
         logger,
-        deliverer=deliverer.value,
+        proactive_channel=push.value.channel,
         redactions=redactions,
     )
+    return engine, push.value
 
 
 def run_server(
@@ -686,7 +708,7 @@ def run_server(
         return 1
     try:
         try:
-            engine = _engine(
+            engine, push = _runtime(
                 settings,
                 logger,
                 base_env=resolved_env,
@@ -700,6 +722,7 @@ def run_server(
         )
         serve(
             engine,
+            push,
             settings.server_host,
             settings.server_port,
             web_dist_dir=_web_dist_dir(settings),

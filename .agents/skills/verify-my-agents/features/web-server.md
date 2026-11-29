@@ -20,7 +20,8 @@ HTTP JSON API を直接叩き、UI は `web/` の PWA だけを使う。
    `WEB_DIST_DIR` の `index.html`（`<div id="root">`）/ `sw.js`
    （`Service-Worker-Allowed: /` と `Cache-Control: no-cache`）/ `manifest.webmanifest`
    （`display: "standalone"` と 192x192 / 512x512 アイコン）配信、`/context` の
-   初期予算・JST 時刻・件数、`/memory` の `Sora` / `mock-embedding` / 索引 3 ファイル。
+   初期予算・`TIMEZONE`（既定 Asia/Tokyo）基準の時刻・件数、`/memory` の
+   `Sora` / `mock-embedding` / 索引 3 ファイル。
 2. 通常チャットと実外部 FastMCP（`diverge_associations`）呼び出し後の SHA 不変。
 3. mock 評価の 1500ms 遅延中の `POST /chat` 割り込みによる `epoch_conflict` 降格と
    SSE `event`（UUIDv7 の `item_id` は `event_id` と同値）。カーソル付き SSE では遅れて
@@ -54,7 +55,8 @@ HTTP JSON API を直接叩き、UI は `web/` の PWA だけを使う。
     意味検証（65 byte の P-256 `p256dh`、16 byte `auth`、資格情報・fragment・不正 port の
     ない endpoint。違反は 422 `invalid_subscription`）、201、`Authorization: vapid t=...`
     と `aes128gcm` / `ttl: 60`、`410` での購読 prune、JSON body での
-    `DELETE /push/subscriptions` の 200。
+    `DELETE /push/subscriptions` の 200。Web Push が無効でも `speak` の `turn` 投影と
+    SSE は `ProactiveNotice` / `ProactiveChannel` 経由で同じように動く。
 16. 埋め込み失敗の即時 502（FTS5 フォールバックなし・秘密秘匿）、低予算サーバでの
     圧縮要約と `daily/` ダイジェスト、全 LLM 失敗時の `event_failed`・502・秘密秘匿・
     SIGINT 後の MCP 子プロセス teardown と exit 0、2 台目の SIGTERM 終了 `-15`、
@@ -62,7 +64,9 @@ HTTP JSON API を直接叩き、UI は `web/` の PWA だけを使う。
     に反映されること。
 
 `/timeline` と `/stream` は同じ `TimelineItem`（UUIDv7 の `item_id` / `kind` /
-`conversation_id` / `content` / `created_at` / `event_id` / `origin`）を返す。`kind` は
+`conversation_id` / `content` / `created_at` / `event_id` / `origin`）を返す。
+`/stream` は接続直後に `retry: 3000`、待機中は 15 秒ごとに `: keepalive` を送り、
+`data:` 行だけが item である。`kind` は
 `turn` / `event` / `event_failed`、`origin` は `turn` のみ `user` / `reply` /
 `proactive`。`SPEAK` は 1 件の `turn` だけを投影し、`action` / `reason` は
 `GET /events/{event_id}` で確認する。`/timeline` の `limit` は SQL で末尾 N 件を選び

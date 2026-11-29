@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
 
+import httpx2
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -32,8 +33,6 @@ from my_agents.core.types import (
     MemoryAuditRecord,
     MemoryExtractionPlan,
     MessageOrigin,
-    PushPayload,
-    PushSubscription,
     StandingMemory,
     TimelineItem,
     TimelineKind,
@@ -44,7 +43,7 @@ from my_agents.shell.llm import ChatReply
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
-from my_agents.shell.push import ProactiveDeliverer
+from my_agents.shell.push import PushSubscription, WebPushService
 from my_agents.shell.server import MAX_BODY_BYTES, create_app, main, serve
 from my_agents.shell.settings import load_settings
 from my_agents.shell.store import Store
@@ -209,8 +208,9 @@ class _FakeLlm:
         note_index: str,
         now: datetime,
         tz,
+        conversation_id: str = "default",
     ) -> Result[MemoryExtractionPlan, AppError]:
-        del user_text, assistant_text, standing, note_index, now, tz
+        del user_text, assistant_text, standing, note_index, now, tz, conversation_id
         return Ok(MemoryExtractionPlan())
 
     async def compact_history(
@@ -218,25 +218,10 @@ class _FakeLlm:
         *,
         previous_summary: str,
         messages: Sequence[ChatMessage],
+        conversation_id: str = "default",
     ) -> Result[CompactionOutput, AppError]:
-        del previous_summary, messages
+        del previous_summary, messages, conversation_id
         return Ok(CompactionOutput(summary="compacted"))
-
-
-class _KeyDeliverer:
-    def __init__(self, public: str | None = None) -> None:
-        self._public = public
-        self.closed = False
-
-    @property
-    def public_key(self) -> str | None:
-        return self._public
-
-    async def deliver(self, payload: PushPayload) -> None:
-        del payload
-
-    async def aclose(self) -> None:
-        self.closed = True
 
 
 class _FaultStore(Store):
@@ -329,8 +314,8 @@ def _settings(tmp_path: Path):
     loaded = load_settings(
         env={
             "DATA_DIR": str(tmp_path),
-            "PROACTIVE_QUIET_HOURS_START_UTC": "0",
-            "PROACTIVE_QUIET_HOURS_END_UTC": "0",
+            "PROACTIVE_QUIET_HOURS_START": "0",
+            "PROACTIVE_QUIET_HOURS_END": "0",
             "PROACTIVE_USER_ACTIVE_MINUTES": "0",
         }
     )
@@ -341,17 +326,32 @@ def _settings(tmp_path: Path):
 def _build_engine(
     tmp_path: Path,
     *,
-    deliverer: ProactiveDeliverer | None = None,
+    http_client: httpx2.AsyncClient | None = None,
     store: _FaultStore | None = None,
     workspace: MemoryWorkspace | None = None,
     index: MemoryIndex | None = None,
+    **overrides: str,
 ):
-    settings = _settings(tmp_path)
+    loaded = load_settings(
+        env={
+            "DATA_DIR": str(tmp_path),
+            "PROACTIVE_QUIET_HOURS_START": "0",
+            "PROACTIVE_QUIET_HOURS_END": "0",
+            "PROACTIVE_USER_ACTIVE_MINUTES": "0",
+            **overrides,
+        }
+    )
+    assert isinstance(loaded, Ok)
+    settings = loaded.value
     resolved_store = store or _FaultStore(settings.db_path)
     resolved_workspace = workspace or MemoryWorkspace(settings.memory_dir)
     resolved_index = index or MemoryIndex(settings.memory_index_path)
     llm = _FakeLlm()
     logger = _SpyLogger()
+    push = WebPushService.from_settings(
+        settings, store=resolved_store, logger=logger, http_client=http_client
+    )
+    assert isinstance(push, Ok)
     engine = CharacterEngine(
         resolved_store,
         resolved_workspace,
@@ -361,9 +361,9 @@ def _build_engine(
         settings,
         logger,
         clock=lambda: datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
-        deliverer=deliverer,
+        proactive_channel=push.value.channel,
     )
-    return engine, resolved_store, llm, logger
+    return engine, push.value, resolved_store, llm, logger
 
 
 def _assert_error(
@@ -385,8 +385,8 @@ def _assert_error(
 def test_health_index_events_chat_timeline_context_memory_and_reset(
     tmp_path: Path,
 ) -> None:
-    engine, store, _llm, _logger = _build_engine(tmp_path)
-    with TestClient(create_app(engine)) as client:
+    engine, push, store, _llm, _logger = _build_engine(tmp_path)
+    with TestClient(create_app(engine, push)) as client:
         assert client.get("/health").json() == {"status": "ok", "service": "my-agents"}
         index = client.get("/")
         assert index.status_code == HTTPStatus.NOT_FOUND
@@ -530,9 +530,11 @@ def test_health_index_events_chat_timeline_context_memory_and_reset(
 def test_memory_and_audit_endpoint_errors(tmp_path: Path) -> None:
     standing_error = AppError(AppErrorKind.STORAGE, "standing failed")
     fault = _FaultWorkspace(tmp_path / "mem" / "memory", error=standing_error)
-    engine, _store, _llm, _logger = _build_engine(tmp_path / "mem", workspace=fault)
+    engine, push, _store, _llm, _logger = _build_engine(
+        tmp_path / "mem", workspace=fault
+    )
     fault.fail_at = 2
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, push)) as client:
         _assert_error(
             client.get("/memory"),
             status=HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -544,10 +546,10 @@ def test_memory_and_audit_endpoint_errors(tmp_path: Path) -> None:
         tmp_path / "audit" / "state.db",
         failures={"list_memory_audit": AppError(AppErrorKind.STORAGE, "audit failed")},
     )
-    audit_engine, _store, _llm, _logger = _build_engine(
+    audit_engine, push, _store, _llm, _logger = _build_engine(
         tmp_path / "audit", store=audit_store
     )
-    with TestClient(create_app(audit_engine)) as client:
+    with TestClient(create_app(audit_engine, push)) as client:
         _assert_error(
             client.get("/memory/audit"),
             status=HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -555,14 +557,14 @@ def test_memory_and_audit_endpoint_errors(tmp_path: Path) -> None:
             message_contains="audit failed",
         )
 
-    reindex_engine, _store, _llm, _logger = _build_engine(
+    reindex_engine, push, _store, _llm, _logger = _build_engine(
         tmp_path / "reindex",
         index=_FaultIndex(
             tmp_path / "reindex" / "memory_index.db",
             error=AppError(AppErrorKind.LLM, "reindex failed"),
         ),
     )
-    with TestClient(create_app(reindex_engine)) as client:
+    with TestClient(create_app(reindex_engine, push)) as client:
         _assert_error(
             client.post("/memory/reindex"),
             status=HTTPStatus.BAD_GATEWAY,
@@ -572,8 +574,8 @@ def test_memory_and_audit_endpoint_errors(tmp_path: Path) -> None:
 
 
 def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -> None:
-    engine, _store, _llm, _logger = _build_engine(tmp_path)
-    with TestClient(create_app(engine)) as client:
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path)
+    with TestClient(create_app(engine, push)) as client:
         _assert_error(
             client.post("/events", content=b"{"),
             status=HTTPStatus.BAD_REQUEST,
@@ -662,10 +664,10 @@ def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -
 def test_every_app_error_kind_maps_to_status_and_body(
     tmp_path: Path, kind: AppErrorKind, status: int
 ) -> None:
-    engine, _store, llm, _logger = _build_engine(tmp_path)
+    engine, push, _store, llm, _logger = _build_engine(tmp_path)
     llm.chat_result = Err(AppError(kind, f"{kind.value} boom"))
 
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, push)) as client:
         response = client.post("/chat", json={"message": "hello"})
 
     _assert_error(
@@ -677,9 +679,9 @@ def test_every_app_error_kind_maps_to_status_and_body(
 
 
 def test_stream_endpoint_emits_sse_frames(tmp_path: Path) -> None:
-    engine, _store, _llm, _logger = _build_engine(tmp_path)
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path)
     with (
-        TestClient(create_app(engine)) as client,
+        TestClient(create_app(engine, push)) as client,
         client.stream("GET", "/stream?conversation_id=sse") as response,
     ):
         assert response.status_code == HTTPStatus.OK
@@ -687,21 +689,25 @@ def test_stream_endpoint_emits_sse_frames(tmp_path: Path) -> None:
         time.sleep(0.1)
         chat = client.post("/chat", json={"conversation_id": "sse", "message": "hello"})
         assert chat.status_code == HTTPStatus.OK
-        line = next(item for item in response.iter_lines() if item.startswith("data: "))
+        frames = _data_items(response, 2)
 
-    payload = json.loads(line.removeprefix("data: "))
-    assert payload["kind"] == "turn"
-    assert payload["conversation_id"] == "sse"
-    assert payload["content"] == "server reply"
+    assert frames[0]["content"] == "hello"
+    assert frames[0]["origin"] == "user"
+    assert frames[1]["kind"] == "turn"
+    assert frames[1]["conversation_id"] == "sse"
+    assert frames[1]["content"] == "server reply"
 
 
 def test_lifespan_start_failure_logs_and_serve_delegates_to_uvicorn(
     tmp_path: Path,
 ) -> None:
-    engine, _store, llm, logger = _build_engine(tmp_path)
+    engine, push, _store, llm, logger = _build_engine(tmp_path)
     llm.start_result = Err(AppError(AppErrorKind.LLM, "mcp fail"))
 
-    with pytest.raises(RuntimeError, match="mcp fail"), TestClient(create_app(engine)):
+    with (
+        pytest.raises(RuntimeError, match="mcp fail"),
+        TestClient(create_app(engine, push)),
+    ):
         pass
     assert logger.entries[0].event == "server_start_failed"
 
@@ -713,7 +719,7 @@ def test_lifespan_start_failure_logs_and_serve_delegates_to_uvicorn(
             calls.append((app, host, port, log_level, timeout_graceful_shutdown))
         ),
     ):
-        serve(engine, "127.0.0.1", 8123)
+        serve(engine, push, "127.0.0.1", 8123)
     assert calls[0][1:] == ("127.0.0.1", 8123, "warning", 5)
 
 
@@ -799,10 +805,12 @@ def test_main_reports_log_path_and_memory_init_failure(tmp_path: Path, capsys) -
 def test_main_uses_log_path_and_starts_the_server(tmp_path: Path) -> None:
     log_path = tmp_path / "run.jsonl"
     outputs: list[str] = []
-    calls: list[tuple[object, str, int, dict[str, object]]] = []
+    calls: list[tuple[object, object, str, int, dict[str, object]]] = []
 
-    def fake_serve(engine: object, host: str, port: int, **options: object) -> None:
-        calls.append((engine, host, port, options))
+    def fake_serve(
+        engine: object, push: object, host: str, port: int, **options: object
+    ) -> None:
+        calls.append((engine, push, host, port, options))
 
     with patch("my_agents.shell.server.serve", side_effect=fake_serve):
         assert (
@@ -821,16 +829,18 @@ def test_main_uses_log_path_and_starts_the_server(tmp_path: Path) -> None:
         )
 
     assert outputs == ["my-agents listening on http://0.0.0.0:9001"]
-    assert calls[0][1:3] == ("0.0.0.0", 9001)
-    assert calls[0][3] == {"web_dist_dir": tmp_path / "dist"}
+    assert calls[0][2:4] == ("0.0.0.0", 9001)
+    assert calls[0][4] == {"web_dist_dir": tmp_path / "dist"}
     assert log_path.read_text(encoding="utf-8") == ""
 
 
 def test_main_uses_stderr_logger_and_default_web_dist(tmp_path: Path, capsys) -> None:
     outputs: list[str] = []
 
-    def fake_serve(engine: object, host: str, port: int, **options: object) -> None:
-        del host, port, options
+    def fake_serve(
+        engine: object, push: object, host: str, port: int, **options: object
+    ) -> None:
+        del push, host, port, options
         assert isinstance(engine, CharacterEngine)
         engine.logger.log(LogEntry(LogLevel.INFO, "ignored", "sk-test-key"))
         engine.logger.log(LogEntry(LogLevel.ERROR, "boom", "failed sk-test-key"))
@@ -888,8 +898,8 @@ def test_web_dist_serving_static_assets_and_guards(tmp_path: Path) -> None:
     secret.write_text("do not serve", encoding="utf-8")
     (dist / "leak.txt").symlink_to(secret)
 
-    engine, _store, _llm, _logger = _build_engine(tmp_path / "data")
-    with TestClient(create_app(engine, web_dist_dir=dist)) as client:
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path / "data")
+    with TestClient(create_app(engine, push, web_dist_dir=dist)) as client:
         index = client.get("/")
         assert index.status_code == HTTPStatus.OK
         assert index.text == "<html>app shell</html>"
@@ -917,18 +927,18 @@ def test_web_dist_serving_static_assets_and_guards(tmp_path: Path) -> None:
     empty = tmp_path / "empty-dist"
     empty.mkdir()
     (empty / "asset.js").write_text("x", encoding="utf-8")
-    with TestClient(create_app(engine, web_dist_dir=empty)) as client:
+    with TestClient(create_app(engine, push, web_dist_dir=empty)) as client:
         missing_index = client.get("/")
         assert missing_index.status_code == HTTPStatus.NOT_FOUND
         assert missing_index.json()["error"] == "web_ui_not_built"
 
 
 def test_push_endpoints_validate_register_and_delete(tmp_path: Path) -> None:
-    engine, store, _llm, _logger = _build_engine(tmp_path / "push")
+    engine, push, store, _llm, _logger = _build_engine(tmp_path / "push")
     valid_keys = _valid_keys()
     valid_p256dh = valid_keys["p256dh"]
     valid_auth = valid_keys["auth"]
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, push)) as client:
         vapid = client.get("/push/vapid-public-key")
         assert vapid.json() == {"public_key": None}
 
@@ -1132,29 +1142,40 @@ def test_push_endpoints_validate_register_and_delete(tmp_path: Path) -> None:
         store.failures.clear()
 
 
-def test_push_vapid_key_enabled_with_deliverer(tmp_path: Path) -> None:
-    deliverer = _KeyDeliverer("public-key")
-    engine, _store, _llm, _logger = _build_engine(
-        tmp_path / "vapid", deliverer=deliverer
+def test_push_vapid_key_enabled_with_service(tmp_path: Path) -> None:
+    private = _b64url(
+        ec.generate_private_key(ec.SECP256R1())
+        .private_numbers()
+        .private_value.to_bytes(32, "big")
     )
-    with TestClient(create_app(engine)) as client:
+    http_client = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(lambda _request: httpx2.Response(201))
+    )
+    engine, push, _store, _llm, _logger = _build_engine(
+        tmp_path / "vapid",
+        http_client=http_client,
+        VAPID_PRIVATE_KEY=private,
+        VAPID_SUBJECT="mailto:ops@example.com",
+    )
+    assert push.public_key is not None
+    with TestClient(create_app(engine, push)) as client:
         response = client.get("/push/vapid-public-key")
-        assert response.json() == {"public_key": "public-key"}
-    assert deliverer.closed is True
+        assert response.json() == {"public_key": push.public_key}
+    assert http_client.is_closed is True
 
 
 def test_conversations_endpoint_propagates_storage_errors(tmp_path: Path) -> None:
-    engine, store, _llm, _logger = _build_engine(tmp_path / "conv")
+    engine, push, store, _llm, _logger = _build_engine(tmp_path / "conv")
     store.failures["list_conversations"] = AppError(AppErrorKind.STORAGE, "list failed")
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, push)) as client:
         response = client.get("/conversations")
     assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert response.json()["message"] == "list failed"
 
 
 def test_stream_rejects_invalid_cursors(tmp_path: Path) -> None:
-    engine, _store, _llm, _logger = _build_engine(tmp_path / "cursor")
-    with TestClient(create_app(engine)) as client:
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path / "cursor")
+    with TestClient(create_app(engine, push)) as client:
         for raw in (
             "nope",
             "",
@@ -1180,8 +1201,8 @@ def _data_items(response, count: int) -> list[dict[str, object]]:
 
 
 def test_stream_replays_cursor_and_continues_live(tmp_path: Path) -> None:
-    engine, _store, _llm, _logger = _build_engine(tmp_path / "replay")
-    with TestClient(create_app(engine)) as client:
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path / "replay")
+    with TestClient(create_app(engine, push)) as client:
         for text in ("one", "two"):
             assert (
                 client.post(
@@ -1204,11 +1225,15 @@ def test_stream_replays_cursor_and_continues_live(tmp_path: Path) -> None:
                 json={"conversation_id": "replay", "message": "three"},
             )
             assert chat_response.status_code == HTTPStatus.OK
-            replayed = _data_items(response, 3)
+            replayed = _data_items(response, 4)
         assert replayed[0]["item_id"] == timeline[2]["item_id"]
         assert replayed[1]["item_id"] == timeline[3]["item_id"]
-        assert replayed[2]["item_id"] == chat_response.json()["message_id"]
+        assert replayed[3]["item_id"] == chat_response.json()["message_id"]
         assert (replayed[2]["content"], replayed[2]["origin"]) == (
+            "three",
+            "user",
+        )
+        assert (replayed[3]["content"], replayed[3]["origin"]) == (
             "server reply",
             "reply",
         )
@@ -1291,9 +1316,10 @@ async def test_stream_helper_deduplicates_replay_and_handles_errors() -> None:
     frames = [
         frame async for frame in stream_fn(duplicate_engine, "default", first.item_id)
     ]
-    assert len(frames) == 2
-    assert f"id: {first.item_id}" in frames[0]
-    assert f"id: {second.item_id}" in frames[1]
+    assert frames[0] == "retry: 3000\n\n"
+    assert len(frames) == 3
+    assert f"id: {first.item_id}" in frames[1]
+    assert f"id: {second.item_id}" in frames[2]
 
     error_engine = _ScriptedEngine(
         Err(AppError(AppErrorKind.STORAGE, "replay failed")), (second,)
@@ -1301,8 +1327,9 @@ async def test_stream_helper_deduplicates_replay_and_handles_errors() -> None:
     error_frames = [
         frame async for frame in stream_fn(error_engine, "default", first.item_id)
     ]
-    assert len(error_frames) == 1
-    assert error_frames[0].startswith(f"id: {second.item_id}\n")
+    assert len(error_frames) == 2
+    assert error_frames[0] == "retry: 3000\n\n"
+    assert error_frames[1].startswith(f"id: {second.item_id}\n")
 
     stopped_frames = [
         frame
@@ -1310,13 +1337,16 @@ async def test_stream_helper_deduplicates_replay_and_handles_errors() -> None:
             _ScriptedEngine(Ok((first,)), ()), "default", first.item_id
         )
     ]
-    assert len(stopped_frames) == 1
+    assert len(stopped_frames) == 2
+    assert stopped_frames[0] == "retry: 3000\n\n"
+    assert stopped_frames[1].startswith(f"id: {first.item_id}\n")
 
     cancellable = stream_fn(
         _ScriptedEngine(Ok((first,)), (), asyncio.Event()),
         "default",
         first.item_id,
     )
+    assert await anext(cancellable) == "retry: 3000\n\n"
     assert (await anext(cancellable)).startswith("id: ")
     await cancellable.aclose()
 
@@ -1349,20 +1379,95 @@ async def test_stream_helper_skips_equal_and_marks_late_events_without_id() -> N
     )
     engine = _ScriptedEngine(Ok(()), (third, first, second, third))
     frames = [frame async for frame in stream_fn(engine, "default", first.item_id)]
-    assert len(frames) == 2
-    assert frames[0].startswith(f"id: {third.item_id}\n")
-    assert frames[1].startswith("data: ")
-    assert f"id: {second.item_id}" not in frames[1]
+    assert frames[0] == "retry: 3000\n\n"
+    assert len(frames) == 3
+    assert frames[1].startswith(f"id: {third.item_id}\n")
+    assert frames[2].startswith("data: ")
+    assert f"id: {second.item_id}" not in frames[2]
 
     no_cursor = [frame async for frame in stream_fn(engine, "default", None)]
-    assert len(no_cursor) == 4
-    assert all(frame.startswith("id: ") for frame in no_cursor)
+    assert no_cursor[0] == "retry: 3000\n\n"
+    assert len(no_cursor) == 5
+    assert all(frame.startswith("id: ") for frame in no_cursor[1:])
+
+
+@pytest.mark.anyio
+async def test_stream_emits_retry_and_keepalive_without_dropping_subscription(
+    tmp_path: Path,
+) -> None:
+    server_module = importlib.import_module("my_agents.shell.server")
+    stream_fn = getattr(server_module, _STREAM_NAME)
+    now = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+    item = TimelineItem(
+        TimelineKind.TURN,
+        "default",
+        "live after keepalive",
+        now,
+        item_id="01960000-0000-7000-8000-000000000010",
+    )
+    gate = asyncio.Event()
+    gen = stream_fn(
+        _ScriptedEngine(Ok(()), (item,), wait=gate),
+        "default",
+        None,
+        keepalive_seconds=0.02,
+        retry_ms=2500,
+    )
+    assert await anext(gen) == "retry: 2500\n\n"
+    assert await asyncio.wait_for(anext(gen), timeout=1.0) == ": keepalive\n\n"
+    gate.set()
+    live = await asyncio.wait_for(anext(gen), timeout=1.0)
+    assert live.startswith(f"id: {item.item_id}\n")
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(gen), timeout=1.0)
+
+    idle_gen = stream_fn(
+        _ScriptedEngine(Ok(()), (), wait=asyncio.Event()),
+        "default",
+        None,
+        keepalive_seconds=0.02,
+    )
+    assert await anext(idle_gen) == "retry: 3000\n\n"
+    assert await asyncio.wait_for(anext(idle_gen), timeout=1.0) == ": keepalive\n\n"
+    await idle_gen.aclose()
+
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path / "ka")
+    with (
+        TestClient(create_app(engine, push, sse_keepalive_seconds=0.02)) as client,
+        client.stream("GET", "/stream?conversation_id=ka") as response,
+    ):
+        assert response.status_code == HTTPStatus.OK
+        seen_retry = False
+        seen_keepalive = False
+        lines = response.iter_lines()
+        for raw_line in lines:
+            if raw_line == "retry: 3000":
+                seen_retry = True
+            elif raw_line == ": keepalive":
+                seen_keepalive = True
+                break
+        assert seen_retry is True
+        assert seen_keepalive is True
+        chat = client.post(
+            "/chat", json={"conversation_id": "ka", "message": "after keepalive"}
+        )
+        assert chat.status_code == HTTPStatus.OK
+        live_items: list[dict[str, object]] = []
+        for raw_line in lines:
+            if raw_line.startswith("data: "):
+                live_items.append(json.loads(raw_line.removeprefix("data: ")))
+                if len(live_items) >= 2:
+                    break
+        assert [entry["content"] for entry in live_items] == [
+            "after keepalive",
+            "server reply",
+        ]
 
 
 def test_conversation_id_validation_across_routes(tmp_path: Path) -> None:
-    engine, _store, _llm, _logger = _build_engine(tmp_path / "ids")
+    engine, push, _store, _llm, _logger = _build_engine(tmp_path / "ids")
     bad_values = ("x" * 129, "bad\x01id", "bad\x7fid")
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, push)) as client:
         for value in bad_values:
             for path in ("/timeline", "/context"):
                 response = client.get(path, params={"conversation_id": value})
@@ -1398,7 +1503,7 @@ def test_conversation_id_validation_across_routes(tmp_path: Path) -> None:
 
 
 def test_event_worker_publishes_to_timeline(tmp_path: Path) -> None:
-    engine, _store, llm, _logger = _build_engine(tmp_path / "worker")
+    engine, push, _store, llm, _logger = _build_engine(tmp_path / "worker")
     llm.eval_result = Ok(
         EventDecision(
             action=EventAction.SPEAK,
@@ -1407,7 +1512,7 @@ def test_event_worker_publishes_to_timeline(tmp_path: Path) -> None:
             reason="important",
         )
     )
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, push)) as client:
         accepted = client.post(
             "/events", json={"name": "alarm.high", "idempotency_key": "worker-1"}
         )

@@ -614,3 +614,7 @@ def rank_and_pack_memories(
         per_file[rel_path] = per_file.get(rel_path, 0) + 1
         used_tokens += tokens
     return tuple(packed)
+
+
+def format_prompt_date(value: datetime, tz: tzinfo = UTC) -> str:
+    return value.astimezone(tz).date().isoformat()

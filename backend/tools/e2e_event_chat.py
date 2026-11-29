@@ -42,7 +42,15 @@ TIMELINE_KEYS = frozenset(
 )
 _TEMPERATURE_31 = {"celsius": 31.0, "threshold_celsius": 30.0}
 _TEMPERATURE_33 = {"sensor_id": "kitchen", "celsius": 33.2, "threshold_celsius": 30.0}
-_RETIRED_ENV = frozenset({"PERSONA_PATH", "RECENT_MESSAGES_LIMIT"})
+_RETIRED_ENV = frozenset(
+    {
+        "PERSONA_PATH",
+        "RECENT_MESSAGES_LIMIT",
+        "PROMPT_TIMEZONE",
+        "PROACTIVE_QUIET_HOURS_START_UTC",
+        "PROACTIVE_QUIET_HOURS_END_UTC",
+    }
+)
 _MANAGED_ENV = frozenset(
     {
         "DATA_DIR",
@@ -56,15 +64,18 @@ _MANAGED_ENV = frozenset(
         "EMBEDDING_MODEL",
         "EMBEDDING_BASE_URL",
         "EMBEDDING_API_KEY",
-        "PROMPT_TIMEZONE",
         "CONTEXT_INPUT_BUDGET_TOKENS",
         "COMPACTION_TRIGGER_TOKENS",
         "RECALL_TOKEN_BUDGET",
         "CORE_MEMORY_MAX_CHARS",
         "PROACTIVE_DAILY_CAP",
-        "PROACTIVE_QUIET_HOURS_START_UTC",
-        "PROACTIVE_QUIET_HOURS_END_UTC",
+        "PROACTIVE_QUIET_HOURS_START",
+        "PROACTIVE_QUIET_HOURS_END",
         "PROACTIVE_USER_ACTIVE_MINUTES",
+        "TIMEZONE",
+        "EVENT_MAX_CONCURRENCY",
+        "LLM_TIMEOUT_SECONDS",
+        "LLM_MAX_RETRIES",
         "WEB_DIST_DIR",
         "VAPID_PRIVATE_KEY",
         "VAPID_SUBJECT",
@@ -716,7 +727,8 @@ class SseReader:
                     value = json.loads(text[6:])
                     if isinstance(value, dict):
                         self._items.put(value)
-        except OSError, ValueError:
+        except OSError, ValueError, AttributeError:
+            # Closing a reader mid-readline nulls http.client's buffered socket.
             return
 
     def wait_for(
@@ -837,7 +849,7 @@ def server_env(
         "EMBEDDING_MODEL": "mock-embedding",
         "EMBEDDING_BASE_URL": f"http://127.0.0.1:{llm_port}/v1",
         "EMBEDDING_API_KEY": "mock-embedding-secret",
-        "PROMPT_TIMEZONE": "Asia/Tokyo",
+        "TIMEZONE": "Asia/Tokyo",
         "CONTEXT_INPUT_BUDGET_TOKENS": "16000",
         "COMPACTION_TRIGGER_TOKENS": "6000",
         "RECALL_TOKEN_BUDGET": "1500",
@@ -852,8 +864,11 @@ def server_env(
         "SERVER_PORT": str(port),
         "PROACTIVE_USER_ACTIVE_MINUTES": "0",
         "PROACTIVE_DAILY_CAP": "100",
-        "PROACTIVE_QUIET_HOURS_START_UTC": "0",
-        "PROACTIVE_QUIET_HOURS_END_UTC": "0",
+        "PROACTIVE_QUIET_HOURS_START": "0",
+        "PROACTIVE_QUIET_HOURS_END": "0",
+        "EVENT_MAX_CONCURRENCY": "4",
+        "LLM_TIMEOUT_SECONDS": "60",
+        "LLM_MAX_RETRIES": "2",
         **extra,
     }
 

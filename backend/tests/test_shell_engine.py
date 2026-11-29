@@ -35,9 +35,8 @@ from my_agents.core.types import (
     MemoryProvenance,
     MessageOrigin,
     NoteUpdateOp,
+    ProactiveNotice,
     ProactivePolicy,
-    PushPayload,
-    PushSubscription,
     RankedMemory,
     SecretStr,
     StandingMemory,
@@ -46,14 +45,13 @@ from my_agents.core.types import (
     UserMemoryOp,
 )
 from my_agents.shell.embeddings import EmbeddingProvider
-from my_agents.shell.engine import CharacterEngine
+from my_agents.shell.engine import CharacterEngine, ProactiveChannel
 from my_agents.shell.llm import ChatReply
 from my_agents.shell.logger import IAppLogger, LogEntry
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
-from my_agents.shell.push import ProactiveDeliverer
 from my_agents.shell.settings import Settings, load_settings
-from my_agents.shell.store import EventCommit, MessageEntry, Store
+from my_agents.shell.store import EventCommit, MessageEntry, PendingEvent, Store
 from tests.helpers import assert_err
 
 _SUBSCRIBERS_NAME = "_subscribers"
@@ -254,6 +252,23 @@ class _FaultStore(Store):
             now=now,
         )
 
+    def append_messages(
+        self,
+        conversation_id: str,
+        entries: Sequence[MessageEntry],
+        now: datetime,
+    ) -> Result[tuple[ChatMessage, ...], AppError]:
+        failure = self._failure("append_messages")
+        if failure is not None:
+            return Err(failure)
+        return super().append_messages(conversation_id, entries, now)
+
+    def list_received_events(self) -> Result[tuple[PendingEvent, ...], AppError]:
+        failure = self._failure("list_received_events")
+        if failure is not None:
+            return Err(failure)
+        return super().list_received_events()
+
     def append_memory_audit(
         self, records: Sequence[MemoryAuditRecord]
     ) -> Result[None, AppError]:
@@ -438,6 +453,8 @@ class _FakeLlm:
         self.compact_calls: list[dict[str, object]] = []
         self.last_context: AssembledContext | None = None
         self.last_eval: tuple[str, str] | None = None
+        self.active_evals = 0
+        self.max_active_evals = 0
         self.closed = False
 
     async def start(self) -> Result[None, AppError]:
@@ -469,13 +486,18 @@ class _FakeLlm:
     ) -> Result[EventDecision, AppError]:
         del envelope
         self.last_eval = (stable_prefix, proactive_preferences_md)
-        if self.eval_started is not None:
-            self.eval_started.set()
-        if self.eval_gate is not None:
-            await self.eval_gate.wait()
-        if self.eval_error_raises is not None:
-            raise self.eval_error_raises
-        return self.eval_result
+        self.active_evals += 1
+        self.max_active_evals = max(self.max_active_evals, self.active_evals)
+        try:
+            if self.eval_started is not None:
+                self.eval_started.set()
+            if self.eval_gate is not None:
+                await self.eval_gate.wait()
+            if self.eval_error_raises is not None:
+                raise self.eval_error_raises
+            return self.eval_result
+        finally:
+            self.active_evals -= 1
 
     async def extract_memories(
         self,
@@ -486,6 +508,7 @@ class _FakeLlm:
         note_index: str,
         now: datetime,
         tz,
+        conversation_id: str = "default",
     ) -> Result[MemoryExtractionPlan, AppError]:
         self.extract_calls.append(
             {
@@ -495,6 +518,7 @@ class _FakeLlm:
                 "note_index": note_index,
                 "now": now,
                 "tz": tz,
+                "conversation_id": conversation_id,
             }
         )
         if self.extract_started is not None:
@@ -510,11 +534,13 @@ class _FakeLlm:
         *,
         previous_summary: str,
         messages: Sequence[ChatMessage],
+        conversation_id: str = "default",
     ) -> Result[CompactionOutput, AppError]:
         self.compact_calls.append(
             {
                 "previous_summary": previous_summary,
                 "messages": tuple(messages),
+                "conversation_id": conversation_id,
             }
         )
         if self.compact_raises is not None:
@@ -525,7 +551,7 @@ class _FakeLlm:
 class _FakeDeliverer:
     def __init__(self, public: str | None = "test-public-key") -> None:
         self._public = public
-        self.payloads: list[PushPayload] = []
+        self.notices: list[ProactiveNotice] = []
         self.closed = False
         self.failure: Exception | None = None
 
@@ -533,8 +559,8 @@ class _FakeDeliverer:
     def public_key(self) -> str | None:
         return self._public
 
-    async def deliver(self, payload: PushPayload) -> None:
-        self.payloads.append(payload)
+    async def deliver(self, notice: ProactiveNotice) -> None:
+        self.notices.append(notice)
         if self.failure is not None:
             raise self.failure
 
@@ -546,8 +572,8 @@ def _settings(tmp_path: Path, **overrides: str) -> Settings:
     loaded = load_settings(
         env={
             "DATA_DIR": str(tmp_path),
-            "PROACTIVE_QUIET_HOURS_START_UTC": "0",
-            "PROACTIVE_QUIET_HOURS_END_UTC": "0",
+            "PROACTIVE_QUIET_HOURS_START": "0",
+            "PROACTIVE_QUIET_HOURS_END": "0",
             "PROACTIVE_USER_ACTIVE_MINUTES": "0",
             **overrides,
         }
@@ -586,18 +612,19 @@ def _chunk(
 def _make_engine(
     tmp_path: Path,
     *,
-    deliverer: ProactiveDeliverer | None = None,
+    deliverer: ProactiveChannel | None = None,
     redactions: Sequence[SecretStr] = (),
     workspace_class: type[MemoryWorkspace] = MemoryWorkspace,
     workspace: MemoryWorkspace | None = None,
     store_class: type[Store] = _FaultStore,
+    store: _FaultStore | None = None,
     index: _StubIndex | None = None,
     embeddings: _FakeEmbeddings | None = None,
     **overrides: str,
 ) -> tuple[CharacterEngine, _FaultStore, _FakeLlm, _SpyLogger, _StubIndex]:
     settings = _settings(tmp_path, **overrides)
-    store = store_class(settings.db_path)
-    assert isinstance(store, _FaultStore)
+    resolved_store = store or store_class(settings.db_path)
+    assert isinstance(resolved_store, _FaultStore)
     resolved_workspace = workspace or workspace_class(settings.memory_dir)
     resolved_index = index or _StubIndex(tmp_path / "memory_index.db")
     resolved_embeddings = embeddings or _FakeEmbeddings()
@@ -611,7 +638,7 @@ def _make_engine(
         return current
 
     engine = CharacterEngine(
-        store,
+        resolved_store,
         resolved_workspace,
         resolved_index,
         resolved_embeddings,
@@ -619,10 +646,10 @@ def _make_engine(
         settings,
         logger,
         clock=clock,
-        deliverer=deliverer,
+        proactive_channel=deliverer,
         redactions=redactions,
     )
-    return engine, store, llm, logger, resolved_index
+    return engine, resolved_store, llm, logger, resolved_index
 
 
 async def _wait_for(predicate, *, limit: float = 5.0) -> None:
@@ -689,7 +716,6 @@ async def test_engine_start_snapshots_reindex_and_audit(tmp_path: Path) -> None:
     )
     assert isinstance(await engine.start(), Ok)
     assert engine.logger is logger
-    assert engine.push_public_key is None
     assert index.sync_calls == 1
 
     snapshot = engine.get_memory_snapshot()
@@ -777,6 +803,23 @@ async def test_engine_start_failure_paths(tmp_path: Path) -> None:
         await start_engine.start(),
         kind=AppErrorKind.LLM,
         message_contains="start failed",
+    )
+
+    recover_store = _FaultStore(
+        tmp_path / "recover" / "state.db",
+        failures={
+            "list_received_events": AppError(
+                AppErrorKind.STORAGE, "receive recovery failed"
+            )
+        },
+    )
+    recover_engine, _store, _llm, _logger, _index = _make_engine(
+        tmp_path / "recover", store=recover_store
+    )
+    assert_err(
+        await recover_engine.start(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="receive recovery failed",
     )
 
     snapshot_engine, _store, _llm, _logger, _index = _make_engine(
@@ -1291,6 +1334,11 @@ async def test_engine_submit_message_failure_propagation(tmp_path: Path) -> None
             AppErrorKind.STORAGE,
         ),
         (
+            "append_messages",
+            AppError(AppErrorKind.STORAGE, "append failed"),
+            AppErrorKind.STORAGE,
+        ),
+        (
             "commit_turn",
             AppError(AppErrorKind.STORAGE, "commit failed"),
             AppErrorKind.STORAGE,
@@ -1418,7 +1466,6 @@ async def test_engine_events_push_timeline_and_conversations(tmp_path: Path) -> 
     (tmp_path / "memory" / "PROACTIVE_PREFERENCES.md").write_text(
         "# PROACTIVE\n\n- quiet mornings\n", encoding="utf-8"
     )
-    assert engine.push_public_key == "test-public-key"
 
     llm.eval_result = Ok(
         EventDecision(
@@ -1439,10 +1486,10 @@ async def test_engine_events_push_timeline_and_conversations(tmp_path: Path) -> 
     assert duplicate.value.duplicate is True
     assert duplicate.value.event_id == first.value.event_id
     await _wait_settled(store, first.value.event_id)
-    await _wait_for(lambda: deliverer.payloads)
-    assert deliverer.payloads[0].title == "Sora"
-    assert deliverer.payloads[0].body == "緊急です。"
-    assert deliverer.payloads[0].url == "/?c=default"
+    await _wait_for(lambda: deliverer.notices)
+    assert deliverer.notices[0].speaker_name == "Sora"
+    assert deliverer.notices[0].content == "緊急です。"
+    assert deliverer.notices[0].conversation_id == "default"
     assert llm.last_eval is not None
     assert "quiet mornings" in llm.last_eval[1]
 
@@ -1475,17 +1522,6 @@ async def test_engine_events_push_timeline_and_conversations(tmp_path: Path) -> 
     assert isinstance(detail, Ok)
     assert detail.value is not None
     assert detail.value.action is EventAction.SPEAK
-
-    subscription = PushSubscription(
-        endpoint="https://push.example.com/1",
-        p256dh="p256dh",
-        auth=SecretStr("auth"),
-        created_at=datetime(2026, 5, 1, tzinfo=UTC),
-        conversation_id="default",
-    )
-    assert isinstance(engine.save_push_subscription(subscription), Ok)
-    assert engine.delete_push_subscription("https://push.example.com/1") == Ok(True)
-    assert engine.delete_push_subscription("https://push.example.com/1") == Ok(False)
 
     for name, expected in (
         ("list_timeline", "timeline failed"),
@@ -1591,7 +1627,6 @@ async def test_engine_push_delivery_failure_is_logged(tmp_path: Path) -> None:
     engine, store, llm, logger, _index = _make_engine(
         tmp_path, deliverer=deliverer, redactions=(SecretStr("leak-secret"),)
     )
-    assert engine.push_public_key is None
     assert isinstance(await engine.start(), Ok)
     llm.eval_result = Ok(
         EventDecision(
@@ -1604,9 +1639,9 @@ async def test_engine_push_delivery_failure_is_logged(tmp_path: Path) -> None:
     assert isinstance(receipt, Ok)
     await _wait_settled(store, receipt.value.event_id)
     await _wait_for(
-        lambda: any(e.event == "push_delivery_failed" for e in logger.entries)
+        lambda: any(e.event == "proactive_delivery_failed" for e in logger.entries)
     )
-    errors = [e for e in logger.entries if e.event == "push_delivery_failed"]
+    errors = [e for e in logger.entries if e.event == "proactive_delivery_failed"]
     assert all("***" in entry.message for entry in errors)
     assert all("leak-secret" not in entry.message for entry in errors)
     assert not any(entry.event == "event_worker_failed" for entry in logger.entries)
@@ -1643,7 +1678,8 @@ async def test_engine_subscribers_queue_overflow_and_aclose(tmp_path: Path) -> N
     for index in range(66):
         assert isinstance(await engine.submit_message("overflow", f"msg-{index}"), Ok)
     first = await asyncio.wait_for(first_pending, timeout=5)
-    assert first.content == "reply text"
+    assert first.content == "msg-0"
+    assert first.origin is MessageOrigin.USER
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(stream.__anext__(), timeout=5)
     await stream.aclose()
@@ -1669,8 +1705,10 @@ async def test_engine_subscriber_cleanup_and_post_turn_cancellation(
     second_item = asyncio.create_task(second.__anext__())
     await asyncio.sleep(0)
     assert isinstance(await engine.submit_message("shared", "hello"), Ok)
-    assert (await first_item).content == "reply text"
-    assert (await second_item).content == "reply text"
+    assert (await first_item).content == "hello"
+    assert (await second_item).content == "hello"
+    assert (await first.__anext__()).content == "reply text"
+    assert (await second.__anext__()).content == "reply text"
     await first.aclose()
     await second.aclose()
     assert "shared" not in getattr(engine, _SUBSCRIBERS_NAME)
@@ -1698,7 +1736,6 @@ def test_engine_timeline_cursor_ordering_and_default_clock(tmp_path: Path) -> No
         settings,
         _SpyLogger(),
     )
-    assert engine.push_public_key is None
 
     async def run() -> None:
         assert isinstance(await engine.start(), Ok)
@@ -1860,7 +1897,7 @@ async def test_engine_aclose_drains_full_subscriber_queue(tmp_path: Path) -> Non
     first_pending = asyncio.create_task(stream.__anext__())
     await asyncio.sleep(0)
     assert isinstance(await engine.submit_message("full", "warmup"), Ok)
-    assert (await first_pending).content == "reply text"
+    assert (await first_pending).content == "warmup"
     for index in range(64):
         assert isinstance(await engine.submit_message("full", f"msg-{index}"), Ok)
     await engine.aclose()
@@ -1879,11 +1916,14 @@ async def test_engine_subscriber_branch_when_others_remain(tmp_path: Path) -> No
     second_pending = asyncio.create_task(second.__anext__())
     await asyncio.sleep(0)
     assert isinstance(await engine.submit_message("branch", "hello"), Ok)
-    assert (await first_pending).content == "reply text"
-    assert (await second_pending).content == "reply text"
+    assert (await first_pending).content == "hello"
+    assert (await second_pending).content == "hello"
+    assert (await first.__anext__()).content == "reply text"
+    assert (await second.__anext__()).content == "reply text"
     await first.aclose()
     assert len(getattr(engine, _SUBSCRIBERS_NAME)["branch"]) == 1
     assert isinstance(await engine.submit_message("branch", "again"), Ok)
+    assert (await second.__anext__()).content == "again"
     assert (await second.__anext__()).content == "reply text"
     await second.aclose()
 
@@ -1898,7 +1938,7 @@ async def test_engine_subscriber_normal_exit_keeps_other_subscription(
     pending = asyncio.create_task(stream.__anext__())
     await asyncio.sleep(0)
     assert isinstance(await engine.submit_message("normal", "hello"), Ok)
-    assert (await pending).content == "reply text"
+    assert (await pending).content == "hello"
     for index in range(65):
         assert isinstance(await engine.submit_message("normal", f"flood-{index}"), Ok)
     other = engine.subscribe("normal")
@@ -1908,7 +1948,117 @@ async def test_engine_subscriber_normal_exit_keeps_other_subscription(
         await stream.__anext__()
     assert len(getattr(engine, _SUBSCRIBERS_NAME)["normal"]) == 1
     assert isinstance(await engine.submit_message("normal", "after"), Ok)
-    assert (await other_pending).content == "reply text"
+    assert (await other_pending).content == "after"
     await other.aclose()
     await engine.aclose()
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_recovers_orphaned_received_events_on_start(
+    tmp_path: Path,
+) -> None:
+    engine, store, llm, _logger, _index = _make_engine(tmp_path / "recover")
+    now = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+    assert isinstance(store.ensure_conversation("default", now), Ok)
+    inserted = store.insert_event(
+        EventRecord(
+            event_id="evt_recovered",
+            conversation_id="default",
+            idempotency_key="recovered-1",
+            name="email.received",
+            source="mail",
+            occurred_at=now,
+            received_at=now,
+            status=EventStatus.RECEIVED,
+            action=EventAction.IGNORE,
+            reason="",
+            note="",
+            payload_json="{}",
+            failure_reason="",
+            surfaced_at=None,
+        )
+    )
+    assert isinstance(inserted, Ok)
+    pending = store.list_received_events()
+    assert isinstance(pending, Ok)
+    assert [item.envelope.event_id for item in pending.value] == ["evt_recovered"]
+    assert all(isinstance(item, PendingEvent) for item in pending.value)
+
+    assert isinstance(await engine.start(), Ok)
+    await _wait_settled(store, "evt_recovered")
+    listed = store.list_pending_notes("default")
+    assert isinstance(listed, Ok)
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_submit_message_cancellation_cancels_turn_task(
+    tmp_path: Path,
+) -> None:
+    engine, _store, llm, _logger, _index = _make_engine(tmp_path / "cancel")
+    assert isinstance(await engine.start(), Ok)
+    llm.chat_started = asyncio.Event()
+    llm.chat_gate = asyncio.Event()
+    task = asyncio.create_task(engine.submit_message("default", "slow"))
+    await llm.chat_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    llm.chat_gate.set()
+    await asyncio.sleep(0)
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_limits_concurrent_event_evaluations(tmp_path: Path) -> None:
+    engine, store, llm, _logger, _index = _make_engine(
+        tmp_path / "limit", EVENT_MAX_CONCURRENCY="2"
+    )
+    assert isinstance(await engine.start(), Ok)
+    llm.eval_gate = asyncio.Event()
+    llm.eval_started = asyncio.Event()
+    receipts = []
+    for index in range(3):
+        receipt = await engine.ingest_event(
+            "default", {"name": "alarm.high", "idempotency_key": f"limit-{index}"}
+        )
+        assert isinstance(receipt, Ok)
+        receipts.append(receipt.value.event_id)
+    await _wait_for(lambda: llm.max_active_evals == 2)
+    assert llm.active_evals == 2
+    llm.eval_gate.set()
+    llm.eval_started.clear()
+    await _wait_settled(store, *receipts)
+    assert llm.max_active_evals == 2
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_persists_and_publishes_user_message_before_llm(
+    tmp_path: Path,
+) -> None:
+    engine, store, llm, _logger, _index = _make_engine(tmp_path / "pre-llm")
+    assert isinstance(await engine.start(), Ok)
+    stream = engine.subscribe("default")
+    pending = asyncio.create_task(stream.__anext__())
+    await asyncio.sleep(0)
+    llm.chat_started = asyncio.Event()
+    llm.chat_gate = asyncio.Event()
+    turn = asyncio.create_task(engine.submit_message("default", "hello"))
+    await llm.chat_started.wait()
+
+    published = await asyncio.wait_for(pending, timeout=5)
+    assert (published.content, published.origin) == ("hello", MessageOrigin.USER)
+    during = store.uncompacted_messages("default")
+    assert isinstance(during, Ok)
+    assert [message.content for message in during.value] == ["hello"]
+
+    llm.chat_gate.set()
+    outcome = await turn
+    assert isinstance(outcome, Ok)
+    after = store.uncompacted_messages("default")
+    assert isinstance(after, Ok)
+    assert [message.content for message in after.value] == ["hello", "reply text"]
+    await stream.aclose()
     await engine.aclose()

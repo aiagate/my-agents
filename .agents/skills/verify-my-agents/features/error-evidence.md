@@ -13,6 +13,8 @@ CLI フラグは無く、設定は環境変数か `.env` だけで渡す。
 
 - `LOG_PATH` は設定ロードが成功した後に開く。設定ロード失敗ではログファイルが
   作られず、`settings_load_failed` のような行も書かれない。
+- `LOG_PATH` を指定しない場合でも、`ERROR` レベルのログは `StderrErrorLogger` が
+  `Error: [event] message` の形で stderr へ 1 行ずつ出す（JSONL は作られない）。
 - `LLM_MODEL` / `LLM_API_KEY` は settings では optional なので、未設定でも設定
   ロードは成功する。失敗するのは `Llm.from_settings` で、JSONL は空のまま。
 - `EMBEDDING_MODEL` は `OpenAIEmbeddingProvider.from_settings` で必須。

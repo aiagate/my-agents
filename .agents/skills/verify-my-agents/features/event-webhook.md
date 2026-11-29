@@ -14,11 +14,13 @@ loopback Webhook からイベントを受理し、独立ワーカーが 1-shot `
 スクリプトは `SERVER_HOST=127.0.0.1` と空きポートを選び、`DATA_DIR` / `LOG_PATH` /
 `WEB_DIST_DIR` などを検証用 tmp に固定して継承値を捨てる。起動後に `/health` が返り、
 起動ログの listening 行がそのポートを指すことまで確認してから次を順に実測する
-（`web-server.md` と同じ 16 シナリオ）。
+（`web-server.md` と同じ 16 シナリオ）。SSE は `retry: 3000` と 15 秒ごとの
+`: keepalive` を制御行として読み飛ばし、`data:` 行だけを item として扱う。
 
 1. `MockOpenAIServer` と `MCP_SERVERS_JSON` でサーバを起動し、`/health`、未ビルド時の
    `/` の 404 `web_ui_not_built`、ビルド済み `WEB_DIST_DIR` の `index.html` / `sw.js` /
-   `manifest.webmanifest` 配信、`/context` 初期状態（予算・JST 時刻・件数）、
+   `manifest.webmanifest` 配信、`/context` 初期状態（予算・`TIMEZONE` 基準の時刻・
+   件数）、
    `/memory` の `Sora` / `mock-embedding` / 索引済み 3 ファイルを確認する。
 2. 通常チャットと実外部 FastMCP（`diverge_associations`）呼び出し・SHA 不変を確認する。
 3. mock 評価の 1500ms 遅延中に通常チャットを送り、epoch 変化で `speak` が `note` /

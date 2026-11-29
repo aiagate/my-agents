@@ -9,16 +9,22 @@
   - LLM 呼び出し成功: `chat_completed` / `event_evaluated` / `memory_extracted` /
     `history_compacted`（INFO、1 呼び出し 1 行）
   - lifespan 起動失敗（MCP 接続失敗時）: `server_start_failed`（ERROR）
-- `LOG_PATH` を指定しない場合は no-op logger で、ファイルは作られない。
+- `LOG_PATH` を指定しない場合、ログファイルは作られない。代わりに
+  `StderrErrorLogger` が `ERROR` だけを `Error: [event] message` の形で stderr へ
+  1 行ずつ出す（`SecretStr` の redaction を通す）。
 - `LOG_PATH` に書けないパスを指定すると `Error: cannot open log file: ...` で exit 1。
 - `DATA_DIR` は `state.db` / `memory_index.db` / `memory/` の置き場。DB パスの個別
   上書きはない。`DATA_DIR/memory/` には `SOUL.md` / `USER.md` / `MEMORY.md` と
   `daily/` / `notes/` が作られる。
 - `SOUL.md` は先頭行が `# <name>` の見出しでなければ
   `Error: Soul document needs a '# <name>' heading.` で exit 1。空文字も拒否する。
-- `PROMPT_TIMEZONE` は IANA 名で検証し、不正なら `Error:` + exit 1。
+- `TIMEZONE`（既定 `Asia/Tokyo`）は IANA 名で検証し、不正なら `Error:` + exit 1。
   `COMPACTION_TRIGGER_TOKENS` < `CONTEXT_INPUT_BUDGET_TOKENS` と
   `RECALL_TOKEN_BUDGET` < `CONTEXT_INPUT_BUDGET_TOKENS` も起動時に検証する。
+- `EVENT_MAX_CONCURRENCY`（既定 4）はイベントワーカーの並列数、
+  `LLM_TIMEOUT_SECONDS`（既定 60）と `LLM_MAX_RETRIES`（既定 2）は LLM 呼び出しの
+  打ち切りと指数バックオフ再試行を制御する。SDK 側 retry は無効。
+- `/stream` は接続直後に `retry: 3000`、待機中は 15 秒ごとに `: keepalive` を送る。
 - 起動するとそのまま ASGI サーバが待ち受ける。停止は `SIGINT`（exit 0）または
   `SIGTERM`（shell は 143、`Popen.returncode` は `-15`）。
 

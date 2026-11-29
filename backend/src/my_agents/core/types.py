@@ -36,9 +36,8 @@ __all__ = [
     "NormalizedTurn",
     "NoteUpdateOp",
     "PolicyOutcome",
+    "ProactiveNotice",
     "ProactivePolicy",
-    "PushPayload",
-    "PushSubscription",
     "RankedMemory",
     "Role",
     "SecretStr",
@@ -54,6 +53,7 @@ __all__ = [
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, tzinfo
 from enum import StrEnum
 from typing import Literal
 
@@ -527,30 +527,21 @@ class PolicyOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class ProactiveNotice:
+    conversation_id: str
+    speaker_name: str
+    content: str
+    event_id: str
+    created_at: AwareDatetime
+
+
+@dataclass(frozen=True, slots=True)
 class ProactivePolicy:
     daily_cap: int
-    quiet_hours_start_utc: int
-    quiet_hours_end_utc: int
+    quiet_hours_start: int
+    quiet_hours_end: int
     user_active_minutes: int
-
-
-@dataclass(frozen=True, slots=True)
-class PushSubscription:
-    endpoint: str
-    p256dh: str
-    auth: SecretStr
-    created_at: AwareDatetime
-    conversation_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class PushPayload:
-    conversation_id: str
-    title: str
-    body: str
-    url: str
-    tag: str
-    event_id: str | None = None
+    tz: tzinfo = UTC
 
 
 @dataclass(frozen=True, slots=True)

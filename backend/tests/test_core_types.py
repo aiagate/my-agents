@@ -40,9 +40,8 @@ from my_agents.core.types import (
     NormalizedTurn,
     NoteUpdateOp,
     PolicyOutcome,
+    ProactiveNotice,
     ProactivePolicy,
-    PushPayload,
-    PushSubscription,
     RankedMemory,
     SoulDocument,
     StandingMemory,
@@ -55,6 +54,7 @@ from my_agents.core.types import (
 from my_agents.core.types import (
     __all__ as exported,
 )
+from my_agents.shell.push import PushPayload, PushSubscription
 
 _NOW = datetime(2026, 5, 1, 9, 0, tzinfo=UTC)
 _MESSAGE_ID = "01960000-0000-7000-8000-000000000001"
@@ -529,6 +529,54 @@ def test_frozen_dataclasses_reject_mutation() -> None:
     )
 
 
+def test_conversation_summary_proactive_notice_and_item_ids_are_immutable() -> None:
+    summary = ConversationSummary(
+        conversation_id="default",
+        epoch=2,
+        created_at=_NOW,
+        updated_at=_NOW,
+        message_count=3,
+        event_count=1,
+        last_message_preview="latest",
+        last_message_origin=MessageOrigin.PROACTIVE,
+    )
+    notice = ProactiveNotice(
+        conversation_id="default",
+        speaker_name="Sora",
+        content="hello",
+        event_id="evt_1",
+        created_at=_NOW,
+    )
+    item = TimelineItem(
+        TimelineKind.TURN,
+        "default",
+        "hi",
+        _NOW,
+        _MESSAGE_ID,
+        event_id="evt_1",
+        origin=MessageOrigin.PROACTIVE,
+    )
+
+    assert (summary.epoch, summary.updated_at, summary.last_message_origin) == (
+        2,
+        _NOW,
+        MessageOrigin.PROACTIVE,
+    )
+    assert (
+        notice.speaker_name,
+        notice.content,
+        notice.event_id,
+        notice.created_at,
+    ) == ("Sora", "hello", "evt_1", _NOW)
+    assert (item.item_id, item.origin) == (_MESSAGE_ID, MessageOrigin.PROACTIVE)
+    field_name = "conversation_id"
+    for frozen in (summary, notice, item):
+        with pytest.raises(
+            (AttributeError, TypeError), match="cannot assign|read-only"
+        ):
+            setattr(frozen, field_name, "mutated")
+
+
 def test_all_exports_sorted_and_public() -> None:
     module = __import__("my_agents.core.types", fromlist=["__all__"])
     assert exported == sorted(exported)
@@ -537,6 +585,9 @@ def test_all_exports_sorted_and_public() -> None:
     assert "CharacterPersona" not in exported
     assert "DEFAULT_PERSONA" not in exported
     assert "MemoryBlocks" not in exported
+    assert "ProactiveNotice" in exported
+    assert "PushPayload" not in exported
+    assert "PushSubscription" not in exported
     assert all(not name.startswith("_") for name in exported)
     for name in exported:
         assert hasattr(module, name), name

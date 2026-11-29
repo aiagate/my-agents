@@ -1,14 +1,15 @@
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, tzinfo
 from typing import Protocol, assert_never
-from urllib.parse import quote
 from uuid import uuid7
 from weakref import WeakValueDictionary
 
 from flow_res import Err, Ok, Result, is_err
 
 from my_agents.core.context import (
+    MAX_CONTEXT_EVENTS,
     AssembledContext,
     assemble_context,
     plan_compaction,
@@ -49,8 +50,7 @@ from my_agents.core.types import (
     MemoryProvenance,
     MemorySnapshot,
     MessageOrigin,
-    PushPayload,
-    PushSubscription,
+    ProactiveNotice,
     SecretStr,
     StandingMemory,
     TimelineItem,
@@ -63,7 +63,6 @@ from my_agents.shell.llm import ChatReply
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
-from my_agents.shell.push import NoopDeliverer, ProactiveDeliverer
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import MessageEntry, Store
 
@@ -96,6 +95,7 @@ class EngineLlm(Protocol):
         note_index: str,
         now: datetime,
         tz: tzinfo,
+        conversation_id: str = "default",
     ) -> Result[MemoryExtractionPlan, AppError]: ...
 
     async def compact_history(
@@ -103,7 +103,14 @@ class EngineLlm(Protocol):
         *,
         previous_summary: str,
         messages: Sequence[ChatMessage],
+        conversation_id: str = "default",
     ) -> Result[CompactionOutput, AppError]: ...
+
+
+class ProactiveChannel(Protocol):
+    async def deliver(self, notice: ProactiveNotice) -> None: ...
+
+    async def aclose(self) -> None: ...
 
 
 class CharacterEngine:
@@ -118,7 +125,7 @@ class CharacterEngine:
         logger: IAppLogger,
         *,
         clock: Callable[[], datetime] | None = None,
-        deliverer: ProactiveDeliverer | None = None,
+        proactive_channel: ProactiveChannel | None = None,
         redactions: Sequence[SecretStr] = (),
     ) -> None:
         self._store = store
@@ -129,12 +136,14 @@ class CharacterEngine:
         self._settings = settings
         self._logger = logger
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._deliverer = deliverer or NoopDeliverer()
+        self._proactive_channel = proactive_channel
         self._redactions: tuple[SecretStr, ...] = tuple(redactions)
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._subscribers: dict[str, set[asyncio.Queue[TimelineItem | None]]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._post_turn_tasks: dict[str, asyncio.Task[None]] = {}
+        self._event_semaphore = asyncio.Semaphore(settings.event_max_concurrency)
+        self._turn_tasks: set[asyncio.Task[Result[TurnOutcome, AppError]]] = set()
 
     def _lock_for(self, conversation_id: str) -> asyncio.Lock:
         lock = self._locks.get(conversation_id)
@@ -147,14 +156,15 @@ class CharacterEngine:
     def logger(self) -> IAppLogger:
         return self._logger
 
-    @property
-    def push_public_key(self) -> str | None:
-        return self._deliverer.public_key
-
     async def _call_store[T](
         self, operation: Callable[[], Result[T, AppError]]
     ) -> Result[T, AppError]:
         return await asyncio.to_thread(operation)
+
+    def _spawn_event_task(self, envelope: EventEnvelope, received_epoch: int) -> None:
+        task = asyncio.create_task(self._process_event(envelope, received_epoch))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def start(self) -> Result[None, AppError]:
         initialized = await self._call_store(self._workspace.ensure_initialized)
@@ -171,7 +181,15 @@ class CharacterEngine:
         )
         if is_err(synced):
             return synced
-        return await self._llm.start()
+        started = await self._llm.start()
+        if is_err(started):
+            return started
+        pending = await self._call_store(self._store.list_received_events)
+        if is_err(pending):
+            return pending
+        for item in pending.value:
+            self._spawn_event_task(item.envelope, item.epoch)
+        return Ok(None)
 
     def _publish(self, item: TimelineItem) -> None:
         for queue in tuple(self._subscribers.get(item.conversation_id, set())):
@@ -236,6 +254,20 @@ class CharacterEngine:
         normalized = text.strip()
         if not normalized:
             return Err(AppError(AppErrorKind.VALIDATION, "Message must not be empty."))
+        task = asyncio.create_task(self._submit_message(conversation_id, normalized))
+        self._turn_tasks.add(task)
+        task.add_done_callback(self._turn_tasks.discard)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+
+    async def _submit_message(
+        self, conversation_id: str, normalized: str
+    ) -> Result[TurnOutcome, AppError]:
         async with self._lock_for(conversation_id):
             pending = self._post_turn_tasks.pop(conversation_id, None)
             if pending is not None:
@@ -259,7 +291,9 @@ class CharacterEngine:
             if is_err(state):
                 return state
             pending_notes = await self._call_store(
-                lambda: self._store.list_pending_notes(conversation_id, limit=5)
+                lambda: self._store.list_pending_notes(
+                    conversation_id, limit=MAX_CONTEXT_EVENTS
+                )
             )
             if is_err(pending_notes):
                 return pending_notes
@@ -297,33 +331,43 @@ class CharacterEngine:
             )
             if is_err(bumped):
                 return bumped
+            user_entries: tuple[MessageEntry, ...] = (
+                ("user", MessageOrigin.USER, normalized, None),
+            )
+            saved_user = await self._call_store(
+                lambda: self._store.append_messages(conversation_id, user_entries, now)
+            )
+            if is_err(saved_user):
+                return saved_user
+            self._publish(_message_item(saved_user.value[0]))
             reply = await self._llm.chat(conversation_id, normalized, assembled.value)
             if is_err(reply):
                 return reply
-            entries: tuple[MessageEntry, ...] = (
-                ("user", MessageOrigin.USER, normalized, None),
+            reply_now = self._clock()
+            surfaced = assembled.value.rendered_event_ids
+            reply_entries: tuple[MessageEntry, ...] = (
                 ("assistant", MessageOrigin.REPLY, reply.value.text, None),
             )
-            saved = await self._call_store(
+            saved_reply = await self._call_store(
                 lambda: self._store.commit_turn(
                     conversation_id,
-                    entries,
-                    surfaced_event_ids=assembled.value.rendered_event_ids,
+                    reply_entries,
+                    surfaced_event_ids=surfaced,
                     recalled_chunk_keys=tuple(
                         item.chunk.chunk_key
                         for item in assembled.value.recalled_memories
                     ),
-                    now=now,
+                    now=reply_now,
                 )
             )
-            if is_err(saved):
-                return saved
-            self._publish(_message_item(saved.value[-1]))
+            if is_err(saved_reply):
+                return saved_reply
+            self._publish(_message_item(saved_reply.value[0]))
             task = asyncio.create_task(
                 self._run_post_turn(
                     conversation_id,
-                    saved.value[0],
-                    saved.value[-1],
+                    saved_user.value[0],
+                    saved_reply.value[0],
                     assembled.value.rendered_event_ids,
                     now,
                 )
@@ -337,7 +381,7 @@ class CharacterEngine:
                 TurnOutcome(
                     conversation_id,
                     reply.value.text,
-                    saved.value[-1].message_id,
+                    saved_reply.value[0].message_id,
                     assembled.value.rendered_event_ids,
                     tuple(
                         item.chunk.chunk_id
@@ -420,6 +464,7 @@ class CharacterEngine:
             note_index=note_index,
             now=now,
             tz=self._settings.tzinfo,
+            conversation_id=assistant_msg.conversation_id,
         )
         if is_err(plan):
             return plan
@@ -622,6 +667,7 @@ class CharacterEngine:
             if compaction.value is None
             else compaction.value.summary_text,
             messages=older,
+            conversation_id=conversation_id,
         )
         if is_err(output):
             return output
@@ -737,74 +783,77 @@ class CharacterEngine:
     async def _process_event(
         self, envelope: EventEnvelope, received_epoch: int
     ) -> None:
-        try:
-            standing = await self._call_store(self._workspace.read_standing)
-            if is_err(standing):
-                await self._fail(envelope, standing.error.message)
-                return
-            assembled = assemble_context(
-                standing.value,
-                (),
-                now=self._clock(),
-                tz=self._settings.tzinfo,
-                budget=self._settings.context_budget,
-            )
-            if is_err(assembled):
-                await self._fail(envelope, assembled.error.message)
-                return
-            decision = await self._llm.evaluate_event(
-                envelope,
-                assembled.value.stable_prefix,
-                standing.value.proactive_preferences_md,
-            )
-            if is_err(decision):
-                await self._fail(envelope, decision.error.message)
-                return
-            push_payload: PushPayload | None = None
-            async with self._lock_for(envelope.conversation_id):
-                now = self._clock()
-                committed = await self._call_store(
-                    lambda: self._store.finalize_event(
-                        envelope.conversation_id,
-                        envelope.event_id,
-                        decision.value,
-                        received_epoch=received_epoch,
-                        now=now,
-                        policy=self._settings.proactive_policy,
-                    )
-                )
-                if is_err(committed):
-                    await self._fail(envelope, committed.error.message)
+        async with self._event_semaphore:
+            try:
+                standing = await self._call_store(self._workspace.read_standing)
+                if is_err(standing):
+                    await self._fail(envelope, standing.error.message)
                     return
-                result = committed.value
-                if result.action is EventAction.SPEAK and result.message is not None:
-                    self._publish(_message_item(result.message))
-                    push_payload = PushPayload(
-                        conversation_id=envelope.conversation_id,
-                        title=standing.value.soul.name,
-                        body=result.message.content[:200],
-                        url=f"/?c={quote(envelope.conversation_id, safe='')}",
-                        tag=f"proactive:{envelope.event_id}",
-                        event_id=envelope.event_id,
-                    )
-                else:
-                    self._publish(_event_item(result.record))
-            if push_payload is not None:
-                try:
-                    await self._deliverer.deliver(push_payload)
-                except Exception as exc:
-                    self._logger.log(
-                        LogEntry(
-                            LogLevel.ERROR,
-                            "push_delivery_failed",
-                            redact_secrets(
-                                f"{type(exc).__name__}: {exc}", self._redactions
-                            ),
-                            "PUSH_FAILED",
+                assembled = assemble_context(
+                    standing.value,
+                    (),
+                    now=self._clock(),
+                    tz=self._settings.tzinfo,
+                    budget=self._settings.context_budget,
+                )
+                if is_err(assembled):
+                    await self._fail(envelope, assembled.error.message)
+                    return
+                decision = await self._llm.evaluate_event(
+                    envelope,
+                    assembled.value.stable_prefix,
+                    standing.value.proactive_preferences_md,
+                )
+                if is_err(decision):
+                    await self._fail(envelope, decision.error.message)
+                    return
+                notice: ProactiveNotice | None = None
+                async with self._lock_for(envelope.conversation_id):
+                    now = self._clock()
+                    committed = await self._call_store(
+                        lambda: self._store.finalize_event(
+                            envelope.conversation_id,
+                            envelope.event_id,
+                            decision.value,
+                            received_epoch=received_epoch,
+                            now=now,
+                            policy=self._settings.proactive_policy,
                         )
                     )
-        except Exception as exc:
-            await self._fail(envelope, f"{type(exc).__name__}: {exc}")
+                    if is_err(committed):
+                        await self._fail(envelope, committed.error.message)
+                        return
+                    result = committed.value
+                    if (
+                        result.action is EventAction.SPEAK
+                        and result.message is not None
+                    ):
+                        self._publish(_message_item(result.message))
+                        notice = ProactiveNotice(
+                            conversation_id=envelope.conversation_id,
+                            speaker_name=standing.value.soul.name,
+                            content=result.message.content,
+                            event_id=envelope.event_id,
+                            created_at=result.message.created_at,
+                        )
+                    else:
+                        self._publish(_event_item(result.record))
+                if notice is not None and self._proactive_channel is not None:
+                    try:
+                        await self._proactive_channel.deliver(notice)
+                    except Exception as exc:
+                        self._logger.log(
+                            LogEntry(
+                                LogLevel.ERROR,
+                                "proactive_delivery_failed",
+                                redact_secrets(
+                                    f"{type(exc).__name__}: {exc}", self._redactions
+                                ),
+                                "PROACTIVE_DELIVERY_FAILED",
+                            )
+                        )
+            except Exception as exc:
+                await self._fail(envelope, f"{type(exc).__name__}: {exc}")
 
     async def _fail(self, envelope: EventEnvelope, reason: str) -> None:
         message = sanitize_single_line(redact_secrets(reason, self._redactions))[:500]
@@ -835,14 +884,6 @@ class CharacterEngine:
         self, *, limit: int = 100
     ) -> Result[tuple[ConversationSummary, ...], AppError]:
         return self._store.list_conversations(limit=limit)
-
-    def save_push_subscription(
-        self, subscription: PushSubscription
-    ) -> Result[None, AppError]:
-        return self._store.upsert_push_subscription(subscription)
-
-    def delete_push_subscription(self, endpoint: str) -> Result[bool, AppError]:
-        return self._store.delete_push_subscription(endpoint)
 
     def get_event(self, event_id: str) -> Result[EventRecord | None, AppError]:
         return self._store.get_event(event_id)
@@ -895,7 +936,9 @@ class CharacterEngine:
             return loaded
         standing, compaction, history = loaded.value
         pending_notes = await self._call_store(
-            lambda: self._store.list_pending_notes(conversation_id, limit=5)
+            lambda: self._store.list_pending_notes(
+                conversation_id, limit=MAX_CONTEXT_EVENTS
+            )
         )
         if is_err(pending_notes):
             return pending_notes
@@ -942,23 +985,26 @@ class CharacterEngine:
         return self._store.reset_conversation(conversation_id)
 
     async def aclose(self) -> None:
-        tasks = tuple(self._tasks)
+        tasks: tuple[
+            asyncio.Task[None] | asyncio.Task[Result[TurnOutcome, AppError]], ...
+        ] = (*self._tasks, *self._turn_tasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._turn_tasks.clear()
         self._post_turn_tasks.clear()
         for group in self._subscribers.values():
             for queue in group:
-                if queue.full():
-                    while not queue.empty():
-                        queue.get_nowait()
+                while not queue.empty():
+                    queue.get_nowait()
                 queue.put_nowait(None)
         self._subscribers.clear()
         await self._llm.aclose()
         await self._embeddings.aclose()
-        await self._deliverer.aclose()
+        if self._proactive_channel is not None:
+            await self._proactive_channel.aclose()
 
 
 def _audit_op(action: MemoryOpAction) -> MemoryAuditOp:

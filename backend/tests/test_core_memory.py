@@ -1,6 +1,7 @@
 import hashlib
 import math
 from datetime import UTC, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from flow_res import Ok
 
@@ -20,6 +21,7 @@ from my_agents.core.memory import (
     format_daily_compaction_digest,
     format_daily_demotions,
     format_daily_extraction,
+    format_prompt_date,
     memory_kind_for_path,
     normalize_memory_rel_path,
     parse_soul,
@@ -886,3 +888,14 @@ def test_rank_and_pack_returns_empty_for_no_candidates() -> None:
 
 def test_core_memory_max_chars_is_documented_budget() -> None:
     assert CORE_MEMORY_MAX_CHARS == 4096
+
+
+def test_format_prompt_date_uses_utc_by_default_and_respects_timezone() -> None:
+    value = datetime(2026, 5, 1, 20, 0, tzinfo=UTC)
+    assert format_prompt_date(value) == "2026-05-01"
+
+    tokyo = ZoneInfo("Asia/Tokyo")
+    before_midnight = datetime(2026, 5, 1, 14, 59, tzinfo=UTC)
+    after_midnight = datetime(2026, 5, 1, 15, 0, tzinfo=UTC)
+    assert format_prompt_date(before_midnight, tokyo) == "2026-05-01"
+    assert format_prompt_date(after_midnight, tokyo) == "2026-05-02"

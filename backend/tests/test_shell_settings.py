@@ -14,6 +14,7 @@ from my_agents.core.types import (
 )
 from my_agents.shell.settings import (
     DEFAULT_LLM_BASE_URL,
+    DEFAULT_TIMEZONE,
     Settings,
     load_settings,
 )
@@ -33,7 +34,10 @@ def test_settings_defaults_expose_paths_and_budget_properties(tmp_path: Path) ->
     assert settings.embedding_model is None
     assert settings.embedding_base_url is None
     assert settings.embedding_api_key is None
-    assert settings.prompt_timezone == "Asia/Tokyo"
+    assert settings.timezone == DEFAULT_TIMEZONE
+    assert settings.event_max_concurrency == 4
+    assert settings.llm_timeout_seconds == 60.0
+    assert settings.llm_max_retries == 2
     assert settings.context_input_budget_tokens == 16000
     assert settings.compaction_trigger_tokens == 6000
     assert settings.recall_token_budget == 1500
@@ -46,7 +50,9 @@ def test_settings_defaults_expose_paths_and_budget_properties(tmp_path: Path) ->
     assert settings.tzinfo == ZoneInfo("Asia/Tokyo")
     assert isinstance(settings.tzinfo, tzinfo)
     assert settings.context_budget == ContextBudget(16000, 6000, 1500, 4096)
-    assert settings.proactive_policy == ProactivePolicy(5, 22, 7, 10)
+    assert settings.proactive_policy == ProactivePolicy(
+        5, 22, 7, 10, tz=ZoneInfo("Asia/Tokyo")
+    )
     assert isinstance(settings.mcp_servers, Ok)
     assert settings.mcp_servers.value == ()
     assert settings.web_dist_dir is None
@@ -73,7 +79,7 @@ def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> Non
             "EMBEDDING_BASE_URL": "https://embed.example/v1/",
             "EMBEDDING_API_KEY": "embed-secret",
             "DATA_DIR": str(tmp_path / "app"),
-            "PROMPT_TIMEZONE": "UTC",
+            "TIMEZONE": "UTC",
             "CONTEXT_INPUT_BUDGET_TOKENS": "9000",
             "COMPACTION_TRIGGER_TOKENS": "4000",
             "RECALL_TOKEN_BUDGET": "900",
@@ -94,7 +100,7 @@ def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> Non
     assert settings.embedding_api_key is not None
     assert settings.embedding_api_key.get_secret_value() == "embed-secret"
     assert settings.db_path == tmp_path / "app" / "state.db"
-    assert settings.prompt_timezone == "UTC"
+    assert settings.timezone == "UTC"
     assert settings.tzinfo.utcoffset(None) is not None
     assert settings.context_budget == ContextBudget(9000, 4000, 900, 2048)
     assert settings.proactive_daily_cap == 9
@@ -111,7 +117,7 @@ def test_settings_blank_values_fall_back_and_resolved_secrets_prefer_embedding(
         LLM_API_KEY="llm-key",
         EMBEDDING_BASE_URL=" ",
         EMBEDDING_API_KEY=" ",
-        PROMPT_TIMEZONE="Europe/Berlin",
+        TIMEZONE="Europe/Berlin",
         LOG_PATH=" ",
         WEB_DIST_DIR=" ",
     )
@@ -140,18 +146,62 @@ def test_settings_blank_values_fall_back_and_resolved_secrets_prefer_embedding(
     assert resolved_override.get_secret_value() == "embed-key"
 
 
-def test_settings_prompt_timezone_rejects_blank_and_unknown_values() -> None:
+def test_settings_timezone_defaults_and_rejects_unknown_values() -> None:
+    assert _settings(TIMEZONE="  ").timezone == DEFAULT_TIMEZONE
+    assert _settings(TIMEZONE=None).timezone == DEFAULT_TIMEZONE
+    assert _settings(TIMEZONE="Asia/Tokyo").tzinfo == ZoneInfo("Asia/Tokyo")
+
     with pytest.raises(ValidationError, match="Unknown IANA timezone"):
-        _settings(PROMPT_TIMEZONE="")
-    with pytest.raises(ValidationError, match="Unknown IANA timezone"):
-        _settings(PROMPT_TIMEZONE="Mars/Olympus")
+        _settings(TIMEZONE="Mars/Olympus")
+    with pytest.raises(ValidationError, match="Timezone must be an IANA timezone name"):
+        _settings(TIMEZONE=123)
 
     error = assert_err(
-        load_settings(env={"PROMPT_TIMEZONE": "Nowhere/Land"}),
+        load_settings(env={"TIMEZONE": "Nowhere/Land"}),
         kind=AppErrorKind.VALIDATION,
-        message_contains="Invalid setting 'PROMPT_TIMEZONE'",
+        message_contains="Invalid setting 'TIMEZONE'",
     )
     assert "Unknown IANA timezone" in error.message
+
+
+def test_settings_event_max_concurrency_is_positive_and_parsed() -> None:
+    concurrency = load_settings(env={"EVENT_MAX_CONCURRENCY": "8"})
+    assert isinstance(concurrency, Ok)
+    assert concurrency.value.event_max_concurrency == 8
+    assert_err(
+        load_settings(env={"EVENT_MAX_CONCURRENCY": "0"}),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="EVENT_MAX_CONCURRENCY",
+    )
+    assert_err(
+        load_settings(env={"EVENT_MAX_CONCURRENCY": "-1"}),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="EVENT_MAX_CONCURRENCY",
+    )
+
+
+def test_settings_llm_timeout_and_retries_validation() -> None:
+    custom = load_settings(env={"LLM_TIMEOUT_SECONDS": "12.5", "LLM_MAX_RETRIES": "0"})
+    assert isinstance(custom, Ok)
+    assert (custom.value.llm_timeout_seconds, custom.value.llm_max_retries) == (12.5, 0)
+
+    higher = load_settings(env={"LLM_TIMEOUT_SECONDS": "5", "LLM_MAX_RETRIES": "4"})
+    assert isinstance(higher, Ok)
+    assert (higher.value.llm_timeout_seconds, higher.value.llm_max_retries) == (5.0, 4)
+
+    for bad_timeout in ("0", "-1.5", "nan", "inf", "bad"):
+        assert_err(
+            load_settings(env={"LLM_TIMEOUT_SECONDS": bad_timeout}),
+            kind=AppErrorKind.VALIDATION,
+            message_contains="LLM_TIMEOUT_SECONDS",
+        )
+
+    for bad_retries in ("-1", "bad"):
+        assert_err(
+            load_settings(env={"LLM_MAX_RETRIES": bad_retries}),
+            kind=AppErrorKind.VALIDATION,
+            message_contains="LLM_MAX_RETRIES",
+        )
 
 
 def test_settings_budget_relations_and_positive_bounds_are_validated() -> None:

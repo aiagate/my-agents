@@ -12,7 +12,7 @@
 | エラー証跡 | error-evidence.md | なし | 不正設定・不正 `SOUL.md`・必須値不足→`Error:`+exit 1 と JSONL の有無 |
 | イベント Webhook | event-webhook.md | なし（内部 MockOpenAIServer） | 202→即時 `event_id`→`speak`/`note`/`ignore`/`failed` の SSE と台帳→`omitted_events` 繰越→`conversation_id` 422→400/404/413/422 |
 | Web サーバ / PWA / MCP | web-server.md | なし（内部 MockOpenAIServer） | `/` PWA と未ビルド時 404 `web_ui_not_built`、`/conversations`、`/context` の SHA 不変、会話分離、注入無害化、外部 FastMCP 呼び出し |
-| Web Push | web-server.md | なし（内部 MockOpenAIServer） | `/push/vapid-public-key` / `/push/subscriptions` の意味検証、VAPID 署名、`aes128gcm`、410 での購読 prune |
+| Web Push | web-server.md | なし（内部 MockOpenAIServer） | `/push/vapid-public-key` / `/push/subscriptions` の意味検証、VAPID 署名、`aes128gcm`、410 での購読 prune、Web Push 無効時も `ProactiveNotice` の投影と SSE が動くこと |
 
 ## 前提
 
@@ -28,7 +28,8 @@
   実行ごとに変える（SKILL.md の Launch を参照）。既定の 8080 番ポートを現在の実行の
   ものと決めつけず、起動した PID の生存と `/health` への応答を確認してから駆動する。
 - 手動レシピでは `DATA_DIR=<tmp>` と `LOG_PATH=<tmp>/app.jsonl` を必ず指定する。
-  `LOG_PATH` が無い場合は no-op logger になり、ログファイルは作られない。
+  `LOG_PATH` が無い場合はログファイルは作られず、`ERROR` だけが
+  `StderrErrorLogger` により stderr へ出る。
 - `DATA_DIR/memory/SOUL.md` の先頭行は `# <name>` でなければ起動できない。空の
   `DATA_DIR` なら既定の `Sora` が作られる。
 - 本番 PWA の `/` を手動確認するときは `(cd web && npm run build)` でビルドするか、

@@ -9,11 +9,13 @@ from uuid import uuid7
 from flow_res import Err, Ok, Result
 from pydantic import TypeAdapter
 
+from my_agents.core.context import MAX_CONTEXT_EVENTS
 from my_agents.core.events import (
     apply_policy,
     sanitize_single_line,
     sanitize_untrusted,
 )
+from my_agents.core.memory import format_prompt_date
 from my_agents.core.types import (
     AppError,
     AppErrorKind,
@@ -24,19 +26,20 @@ from my_agents.core.types import (
     ConversationSummary,
     EventAction,
     EventDecision,
+    EventEnvelope,
     EventRecord,
     EventStatus,
     MemoryAccessStat,
     MemoryAuditRecord,
     MessageOrigin,
     ProactivePolicy,
-    PushSubscription,
     Role,
     TimelineItem,
 )
+from my_agents.shell.push import PushSubscription
 
 type MessageEntry = tuple[Role, MessageOrigin, str, str | None]
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,12 @@ class EventCommit:
     note: str
     record: EventRecord
     message: ChatMessage | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingEvent:
+    envelope: EventEnvelope
+    epoch: int
 
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -99,6 +108,15 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS events_recency
     ON events(conversation_id, received_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS events_pending_notes
+    ON events(conversation_id, action, surfaced_at, occurred_at DESC, event_id DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS events_received
+    ON events(received_at ASC, event_id ASC)
+    WHERE status = 'received'
     """,
     """
     CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -156,6 +174,7 @@ def _storage(message: str) -> AppError:
 _STATE = TypeAdapter(ConversationState)
 _MESSAGE = TypeAdapter(ChatMessage)
 _EVENT = TypeAdapter(EventRecord)
+_PENDING = TypeAdapter(PendingEvent)
 _SUMMARY = TypeAdapter(ConversationSummary)
 _PUSH = TypeAdapter(PushSubscription)
 _TIMELINE = TypeAdapter(TimelineItem)
@@ -178,6 +197,12 @@ def _message(row: sqlite3.Row) -> ChatMessage:
 
 def _event(row: sqlite3.Row) -> EventRecord:
     return _EVENT.validate_python(dict(row))
+
+
+def _pending_event(row: sqlite3.Row) -> PendingEvent:
+    data = dict(row)
+    epoch = data.pop("epoch")
+    return _PENDING.validate_python({"envelope": data, "epoch": epoch})
 
 
 def _conversation_summary(row: sqlite3.Row) -> ConversationSummary:
@@ -240,6 +265,7 @@ class Store:
         self._db = db_path
         self._schema_statements = tuple(schema_statements)
         self._init_error: AppError | None = None
+        self._initialized: bool = False
         if db_path.exists():
             self._init_error = self._prepare()
 
@@ -261,9 +287,7 @@ class Store:
             connection.execute("PRAGMA busy_timeout = 5000")
             if readonly:
                 _require_supported_version(connection)
-            else:
-                with suppress(sqlite3.OperationalError):
-                    connection.execute("PRAGMA journal_mode = WAL")
+            elif not self._initialized:
                 self._initialize(connection)
         except BaseException:
             connection.close()
@@ -271,6 +295,7 @@ class Store:
         return connection
 
     def _initialize(self, connection: sqlite3.Connection) -> None:
+        created = False
         connection.execute("BEGIN IMMEDIATE")
         try:
             row = connection.execute(
@@ -280,7 +305,8 @@ class Store:
             ).fetchone()
             version = int(row[0])
             _check_version(version, int(row[1]))
-            if version != CURRENT_SCHEMA_VERSION:
+            created = version != CURRENT_SCHEMA_VERSION
+            if created:
                 for statement in self._schema_statements:
                     connection.execute(statement)
                 connection.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
@@ -289,6 +315,11 @@ class Store:
             with suppress(sqlite3.Error):
                 connection.execute("ROLLBACK")
             raise
+        # SQLite forbids switching journal_mode inside an open transaction, and WAL persists in the DB header.
+        if created:
+            with suppress(sqlite3.OperationalError):
+                connection.execute("PRAGMA journal_mode = WAL")
+        self._initialized = True
 
     def _read[T](
         self, operation: Callable[[sqlite3.Connection], T], *, empty: T
@@ -310,6 +341,7 @@ class Store:
             return Err(self._init_error)
         try:
             with closing(self._open(readonly=False)) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
                 return Ok(operation(connection))
         except _NotFoundError as exc:
             return Err(AppError(AppErrorKind.NOT_FOUND, str(exc)))
@@ -431,6 +463,21 @@ class Store:
 
         return self._read(run, empty=())
 
+    def append_messages(
+        self,
+        conversation_id: str,
+        entries: Sequence[MessageEntry],
+        now: datetime,
+    ) -> Result[tuple[ChatMessage, ...], AppError]:
+        def run(connection: sqlite3.Connection) -> tuple[ChatMessage, ...]:
+            self._ensure_conversation(connection, conversation_id, now)
+            return tuple(
+                self._insert_message(connection, conversation_id, entry, now)
+                for entry in entries
+            )
+
+        return self._write(run)
+
     def commit_turn(
         self,
         conversation_id: str,
@@ -449,8 +496,9 @@ class Store:
             if surfaced_event_ids:
                 markers = ", ".join("?" for _ in surfaced_event_ids)
                 connection.execute(
-                    f"UPDATE events SET surfaced_at = ? WHERE event_id IN ({markers})",
-                    (_stamp(now), *surfaced_event_ids),
+                    f"UPDATE events SET surfaced_at = ? "
+                    f"WHERE conversation_id = ? AND event_id IN ({markers})",
+                    (_stamp(now), conversation_id, *surfaced_event_ids),
                 )
             for chunk_key in dict.fromkeys(recalled_chunk_keys):
                 connection.execute(
@@ -599,7 +647,7 @@ class Store:
                     ("assistant", MessageOrigin.PROACTIVE, spoken, event_id),
                     now,
                 )
-                today = now.astimezone(UTC).date().isoformat()
+                today = format_prompt_date(now, policy.tz)
                 count = (
                     1
                     if state.proactive_day != today
@@ -669,8 +717,23 @@ class Store:
             empty=None,
         )
 
+    def list_received_events(self) -> Result[tuple[PendingEvent, ...], AppError]:
+        def run(connection: sqlite3.Connection) -> tuple[PendingEvent, ...]:
+            rows = connection.execute(
+                "SELECT e.event_id, e.conversation_id, e.name, e.source, "
+                "e.occurred_at, e.idempotency_key, e.payload_json, c.epoch "
+                "FROM events e "
+                "JOIN conversations c ON c.conversation_id = e.conversation_id "
+                "WHERE e.status = ? "
+                "ORDER BY e.received_at ASC, e.event_id ASC",
+                (EventStatus.RECEIVED.value,),
+            ).fetchall()
+            return tuple(_pending_event(row) for row in rows)
+
+        return self._read(run, empty=())
+
     def list_pending_notes(
-        self, conversation_id: str, *, limit: int = 5
+        self, conversation_id: str, *, limit: int = MAX_CONTEXT_EVENTS
     ) -> Result[tuple[tuple[EventRecord, ...], int], AppError]:
         def run(
             connection: sqlite3.Connection,

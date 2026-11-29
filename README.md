@@ -39,6 +39,11 @@ DATA_DIR=./data uv --project backend run my-agents
 既定値は `LLM_BASE_URL`。OpenAI 互換エンドポイントは既定
 `LLM_BASE_URL=https://api.openai.com/v1` で、Magpie 等を使う場合は上書きする。
 
+LLM 呼び出しは `LLM_TIMEOUT_SECONDS`（既定 60 秒）で打ち切り、`LLM_MAX_RETRIES`
+（既定 2 回）まで指数バックオフで再試行する。SDK 側の retry は無効化しており、
+再試行が多重化しない。最終的に失敗したターンは `/chat` 502、イベントは
+`event_failed` として台帳と SSE に残る。
+
 `DATA_DIR/memory/SOUL.md` は起動時に厳格に検証する。先頭行が `# <name>` の見出しで
 なければ `Error:` を出して exit 1 になる。空の `USER.md` / `MEMORY.md` は既定内容で
 初期化され、`SOUL.md` はアプリから書き換えない。
@@ -46,7 +51,12 @@ DATA_DIR=./data uv --project backend run my-agents
 `SIGINT` は graceful shutdown して exit 0、`SIGTERM` も graceful shutdown したうえで
 信号を再 raise する（shell は 143、`Popen.returncode` は `-15`）。
 
-SQLite スキーマは `state.db` が v5、`memory_index.db` が v1 のみ対応する。旧バージョンの
+`LOG_PATH` を指定しない場合も、`ERROR` レベルのログ（`server_start_failed` /
+`proactive_delivery_failed` / `push_delivery_failed` など）は `StderrErrorLogger` が
+`Error: [event] message` の形で stderr へ 1 行ずつ出す。出力は `SecretStr` の redaction
+を通す。`LOG_PATH` を指定した場合は JSONL に INFO / ERROR の両方を書く。
+
+SQLite スキーマは `state.db` が v6、`memory_index.db` が v1 のみ対応する。旧バージョンの
 DB が残っている場合は削除するか新しい `DATA_DIR` を指定する。メッセージ ID と
 イベント ID は UUIDv7 の TEXT で、辞書順が時刻順になる。
 
@@ -54,7 +64,7 @@ DB が残っている場合は削除するか新しい `DATA_DIR` を指定す�
 
 | パス | 内容 |
 | --- | --- |
-| `DATA_DIR/state.db` | 会話・メッセージ・イベント台帳・圧縮状態・記憶監査・Push 購読（v5） |
+| `DATA_DIR/state.db` | 会話・メッセージ・イベント台帳・圧縮状態・記憶監査・Push 購読（v6） |
 | `DATA_DIR/memory_index.db` | FTS5 trigram と埋め込みベクトルの索引（v1） |
 | `DATA_DIR/memory/SOUL.md` | 人格。読み取り専用で、`# <name>` 見出しが必須 |
 | `DATA_DIR/memory/USER.md` | ユーザーの安定した属性（4096 文字上限の一部） |
@@ -95,6 +105,10 @@ DB が残っている場合は削除するか新しい `DATA_DIR` を指定す�
 
 `GET /stream` のカーソルは UUIDv7 の `item_id` を厳格に要求する。UUID として不正、
 または v7 以外の UUID は 400 `invalid_since`。`since` が `Last-Event-ID` より優先される。
+
+`GET /stream` は接続直後に `retry: 3000` を送り、イベントが無い間は 15 秒ごとに
+`: keepalive` を送出してプロキシの idle timeout を防ぐ。`data:` 行だけが
+`TimelineItem` で、`retry:` と `:` 行は SSE の制御行として読み飛ばす。
 
 `conversation_id` は 1〜128 文字で制御文字（`U+0000`〜`U+001F` / `U+007F`）を含まない。
 空文字は `default` とみなし、129 文字以上または制御文字入りは `/events` / `/chat` /
@@ -139,8 +153,8 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
 - `stable_prefix_sha256`: その SHA-256。会話の進行・イベント追加・日付変更では変わらず、
   standing 文書が変わったときだけ変わる。
 - `rolling_summary` / `compacted_until_message_id`: 圧縮済みの要約と透かし。
-- `turn_context`: JST の現在時刻・前回発話からの経過・前回までの補足・関連記憶・
-  イベント文脈。
+- `turn_context`: `TIMEZONE`（既定 Asia/Tokyo）の現在時刻・前回発話からの経過・
+  前回までの補足・関連記憶・イベント文脈。
 - `event_section` / `omitted_events`: 文脈へ描画した未処理 `note` と、描画しなかった件数。
 - `budget`: `stable_tokens` / `summary_tokens` / `history_tokens` /
   `turn_context_tokens` / `user_message_tokens` / `total_tokens` / `budget_tokens`。
@@ -215,7 +229,9 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
 - 外部イベントは命令ではなくデータ。制御文字・bidi・`<`/`>`・`UNTRUSTED_EVENT`
   マーカーを無害化し、リクエスト毎 nonce のフェンスで囲む。
 - `stable_prefix` は standing memory だけから作り、会話・日付・イベント・ツール呼び出しで
-  変化しない。日付と経過時間は `turn_context`、イベントは `event_section` に分離する。
+  変化しない。当日日付（`TIMEZONE` 基準）と経過時間は `turn_context`、イベントは
+  `event_section` に分離するため、会話や日付進行・イベント追加でも
+  `stable_prefix_sha256` は byte 不変を保つ。
 
 ## 外部 MCP
 
@@ -245,6 +261,10 @@ toolsets = build_toolsets(specs, base_env=environ)
 
 `backend/tools/generate_vapid.py` で P-256 秘密鍵を生成し、`VAPID_PRIVATE_KEY` と
 `VAPID_SUBJECT` を設定すると Web Push が有効になる。公開鍵は秘密鍵から導出される。
+
+能動発話の配信は `ProactiveNotice`（会話・話者名・本文・`event_id`・時刻）と
+`ProactiveChannel` で Engine から分離してあり、`WebPushService` はその 1 実装に
+すぎない。Web Push が無効・未設定でも `speak` の投影と SSE 配信は同じように動く。
 
 ```sh
 backend/.venv/bin/python backend/tools/generate_vapid.py
@@ -294,8 +314,7 @@ SQLite と長時間 SSE の制約からバックエンドに使わず、フロ�
 | `EMBEDDING_BASE_URL` | `LLM_BASE_URL` | 埋め込み API のベース URL |
 | `EMBEDDING_API_KEY` | `LLM_API_KEY` | 埋め込み API のキー |
 | `DATA_DIR` | `./data` | `state.db` / `memory_index.db` / `memory/` の置き場 |
-| `LOG_PATH` | なし | JSONL ログの出力先。未指定は no-op logger |
-| `PROMPT_TIMEZONE` | `Asia/Tokyo` | プロンプト内の現在時刻・daily パスのタイムゾーン |
+| `LOG_PATH` | なし | JSONL ログの出力先。未指定時は `StderrErrorLogger` が `ERROR` だけを stderr へ出す |
 | `CONTEXT_INPUT_BUDGET_TOKENS` | `16000` | 1 ターンの入力トークン予算 |
 | `COMPACTION_TRIGGER_TOKENS` | `6000` | 履歴圧縮を始める未圧縮トークン数 |
 | `RECALL_TOKEN_BUDGET` | `1500` | Pre-turn recall / memory_search のトークン予算 |
@@ -306,12 +325,16 @@ SQLite と長時間 SSE の制約からバックエンドに使わず、フロ�
 | `VAPID_SUBJECT` | なし | VAPID の `sub`（`mailto:` または `https://`） |
 | `MCP_SERVERS_JSON` | なし | 外部 FastMCP サーバ定義（stdio / HTTP） |
 | `PROACTIVE_DAILY_CAP` | `5` | 1 日の `speak` 上限 |
-| `PROACTIVE_QUIET_HOURS_START_UTC` / `PROACTIVE_QUIET_HOURS_END_UTC` | `22` / `7` | UTC 静穏時間（同一値で無効） |
+| `PROACTIVE_QUIET_HOURS_START` / `PROACTIVE_QUIET_HOURS_END` | `22` / `7` | `TIMEZONE` 基準の静穏時間（同一値で無効） |
 | `PROACTIVE_USER_ACTIVE_MINUTES` | `10` | 直近発話中は `note` へ降格 |
+| `TIMEZONE` | `Asia/Tokyo` | 日付・静穏時間・日次リセット・プロンプトの IANA タイムゾーン |
+| `EVENT_MAX_CONCURRENCY` | `4` | イベントワーカーの並列実行数上限 |
+| `LLM_TIMEOUT_SECONDS` | `60` | LLM 呼び出し 1 回のタイムアウト秒数 |
+| `LLM_MAX_RETRIES` | `2` | LLM 呼び出しの再試行回数。SDK 側 retry を無効化し二重再試行を防ぐ |
 
 `COMPACTION_TRIGGER_TOKENS` は `CONTEXT_INPUT_BUDGET_TOKENS` より小さく、
 `RECALL_TOKEN_BUDGET` も `CONTEXT_INPUT_BUDGET_TOKENS` より小さい必要がある。違反は
-起動時の `Error:` になる。`PROMPT_TIMEZONE` は IANA 名で検証する。
+起動時の `Error:` になる。`TIMEZONE` は IANA 名で検証する。
 
 `VAPID_PRIVATE_KEY` と `VAPID_SUBJECT` の両方が未設定なら Web Push は無効なまま起動する。
 片方だけの設定は起動エラーになる。
@@ -334,13 +357,14 @@ sh .githooks/pre-commit
 シナリオを実測する。
 
 1. 未ビルド時の `/` 404、ビルド済み `WEB_DIST_DIR` の配信、`/context` の初期予算・
-   JST 時刻・件数、`/memory` の `Sora` / `mock-embedding` / 索引済み 3 ファイル。
+   `TIMEZONE` 基準の時刻・件数、`/memory` の `Sora` / `mock-embedding` / 索引済み
+   3 ファイル。
 2. 通常チャット、外部 FastMCP `diverge_associations`、`stable_prefix_sha256` 不変。
 3. `epoch_conflict` による `speak` → `note` 降格、SSE、遅延イベントの `id:` 省略、
    翌ターンでの surfacing。
 4. `SPEAK` の proactive 投影と、その後の記憶抽出（`ほうじ茶` が `MEMORY.md` と
-   `daily/` に入り SHA が更新される）。読み取り専用 5 ツールと
-   `update_core_memory` 非公開も確認する。
+   `daily/` に入り SHA が更新される）。読み取り専用 5 ツールだけで
+   `update_core_memory` が存在しないことも確認する。
 5. 同一 `idempotency_key` の再送が `duplicate=true` で追加通知なし。
 6. `note` の `read_event` surfacing と、6 件で `omitted_events=1` の繰越。
 7. `ignore` の SSE 配信と SHA 不変。

@@ -24,10 +24,10 @@ from my_agents.core.types import (
     MemoryProvenance,
     MessageOrigin,
     ProactivePolicy,
-    PushSubscription,
     SecretStr,
     TimelineKind,
 )
+from my_agents.shell.push import PushSubscription
 from my_agents.shell.store import CURRENT_SCHEMA_VERSION, Store
 from tests.helpers import assert_err
 
@@ -119,6 +119,7 @@ def test_uninitialized_store_reads_empty_without_creating_files(tmp_path: Path) 
     msgs = store.uncompacted_messages("default")
     filtered = store.uncompacted_messages("default", after_message_id="m-1")
     pending = store.list_pending_notes("default")
+    received = store.list_received_events()
     timeline = store.list_timeline("default")
     event = store.get_event("evt_1")
     event_in = store.get_event_in("default", "evt_1")
@@ -132,6 +133,7 @@ def test_uninitialized_store_reads_empty_without_creating_files(tmp_path: Path) 
     assert msgs == Ok(())
     assert filtered == Ok(())
     assert pending == Ok(((), 0))
+    assert received == Ok(())
     assert timeline == Ok(())
     assert event == Ok(None)
     assert event_in == Ok(None)
@@ -245,11 +247,12 @@ def test_store_commit_turn_persists_messages_and_surfaces_events(
     store = Store(tmp_path / "state.db")
     assert isinstance(store.insert_event(_record("evt_1", minutes=0)), Ok)
     assert isinstance(store.insert_event(_record("evt_2", minutes=1)), Ok)
+    assert isinstance(store.insert_event(_record("evt_other", "other", minutes=1)), Ok)
 
     committed = store.commit_turn(
         "default",
         (("user", MessageOrigin.USER, "hello", None),),
-        surfaced_event_ids=("evt_1", "evt_2"),
+        surfaced_event_ids=("evt_1", "evt_2", "evt_other"),
         now=_t(2),
     )
     assert isinstance(committed, Ok)
@@ -258,12 +261,16 @@ def test_store_commit_turn_persists_messages_and_surfaces_events(
 
     surfaced = store.get_event("evt_1")
     untouched = store.get_event("evt_2")
+    isolated = store.get_event_in("other", "evt_other")
     assert isinstance(surfaced, Ok)
     assert isinstance(untouched, Ok)
+    assert isinstance(isolated, Ok)
     assert surfaced.value is not None
     assert untouched.value is not None
+    assert isolated.value is not None
     assert surfaced.value.surfaced_at == _t(2)
     assert untouched.value.surfaced_at == _t(2)
+    assert isolated.value.surfaced_at is None
 
     pending_after = store.list_pending_notes("default")
     assert pending_after == Ok(((), 0))
@@ -439,10 +446,11 @@ def test_store_events_idempotency_finalize_fail_and_surfacing(tmp_path: Path) ->
         "epoch_conflict",
     )
 
-    assert isinstance(
-        store.commit_turn("default", (), surfaced_event_ids=("evt_note",), now=_t(9)),
-        Ok,
+    assert isinstance(store.commit_turn("default", (), now=_t(9)), Ok)
+    noted = store.commit_turn(
+        "default", (), surfaced_event_ids=("evt_note",), now=_t(9)
     )
+    assert isinstance(noted, Ok)
     note_row = store.get_event("evt_note")
     assert isinstance(note_row, Ok)
     assert note_row.value is not None
@@ -850,10 +858,10 @@ def test_store_lists_pending_notes_with_total_count(tmp_path: Path) -> None:
     assert [event.event_id for event in limited.value[0]] == ["note_2", "note_1"]
     assert limited.value[1] == 3
 
-    assert isinstance(
-        store.commit_turn("default", (), surfaced_event_ids=("note_2",), now=_t(8)),
-        Ok,
+    resurfaced = store.commit_turn(
+        "default", (), surfaced_event_ids=("note_2",), now=_t(8)
     )
+    assert isinstance(resurfaced, Ok)
     after_surface = store.list_pending_notes("default")
     assert after_surface == Ok((tuple(events[1:]), 2))
 
@@ -1026,3 +1034,61 @@ def test_store_finalize_and_fail_event_guard_conversation(tmp_path: Path) -> Non
         kind=AppErrorKind.NOT_FOUND,
         message_contains="evt_1",
     )
+
+
+def test_store_list_received_events_returns_pending_envelopes_with_epochs(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "state.db")
+    now = _t(0)
+    assert isinstance(store.ensure_conversation("conv_a", now), Ok)
+    assert isinstance(store.bump_epoch("conv_a", now), Ok)
+    assert isinstance(store.ensure_conversation("conv_b", now), Ok)
+    assert isinstance(
+        store.insert_event(
+            replace(
+                _record("evt_1", conversation_id="conv_a", minutes=1),
+                status=EventStatus.RECEIVED,
+            )
+        ),
+        Ok,
+    )
+    assert isinstance(
+        store.insert_event(
+            replace(
+                _record("evt_2", conversation_id="conv_b", minutes=5),
+                status=EventStatus.RECEIVED,
+            )
+        ),
+        Ok,
+    )
+    assert isinstance(
+        store.insert_event(
+            replace(
+                _record("evt_done", minutes=2),
+                status=EventStatus.COMPLETED,
+                action=EventAction.NOTE,
+            )
+        ),
+        Ok,
+    )
+
+    listed = store.list_received_events()
+    assert isinstance(listed, Ok)
+    assert len(listed.value) == 2
+    first, second = listed.value
+    assert (first.envelope.event_id, first.envelope.conversation_id, first.epoch) == (
+        "evt_1",
+        "conv_a",
+        1,
+    )
+    assert (
+        second.envelope.event_id,
+        second.envelope.conversation_id,
+        second.epoch,
+    ) == (
+        "evt_2",
+        "conv_b",
+        0,
+    )
+    assert first.envelope.payload_json == '{"subject":"hello"}'

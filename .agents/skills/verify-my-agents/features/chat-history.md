@@ -8,10 +8,13 @@
 - `GET /timeline?conversation_id=&limit=` は会話メッセージとイベント台帳を統合した
   `TimelineItem`（`item_id` / `kind` / `conversation_id` / `content` / `created_at` /
   `event_id` / `origin`）を返す。`limit` は既定 50 で、SQL で末尾 N 件を選んで
-  `item_id` 昇順に並べる（欠落しない replay 用）。`SPEAK` は 1 件の `turn` だけを投影し、
+  `item_id` 昇順に並べる（欠落しない replay 用）。`/stream` は接続直後に
+  `retry: 3000`、待機中は 15 秒ごとに `: keepalive` を送り、`data:` 行だけが item に
+  なる。`SPEAK` は 1 件の `turn` だけを投影し、
   `action` / `reason` は含まない（`GET /events/{event_id}` で確認する）。
 - `GET /context?conversation_id=` は `stable_prefix` と SHA-256、
-  `rolling_summary`、`compacted_until_message_id`、JST の `turn_context`、
+  `rolling_summary`、`compacted_until_message_id`、`TIMEZONE` 基準の
+  `turn_context`、
   `event_section`、`omitted_events`、`budget`、`counts` を返す。
 - `budget` は `stable_tokens` / `summary_tokens` / `history_tokens` /
   `turn_context_tokens` / `user_message_tokens` / `total_tokens` /
@@ -22,7 +25,7 @@
   すべてで 422 `invalid_conversation_id` になる。`/memory` と `/memory/audit` は
   会話に依存しないため `conversation_id` を取らない。
 - 履歴操作は HTTP API と `POST /reset?conversation_id=` のみ。スラッシュコマンドはない。
-- SQLite スキーマは `state.db` v5（`conversations` / `messages` / `events` /
+- SQLite スキーマは `state.db` v6（`conversations` / `messages` / `events` /
   `push_subscriptions` / `conversation_compactions` / `memory_access_stats` /
   `memory_audit_log`）と `memory_index.db` v1。`messages.message_id` と
   `events.event_id` は UUIDv7 の TEXT で、`SPEAK` の本文は `messages` の
@@ -57,7 +60,7 @@ wait "$pid"    # 0
 - `stable_prefix_sha256` は standing memory（`SOUL.md` / `USER.md` / `MEMORY.md`）が
   変わらなければ、会話ターン進行・日付変更・外部イベント追加・外部ツール呼び出しでは
   変化しない。記憶抽出が `MEMORY.md` を実際に書き換えたときだけ変わる。
-- スキーマは `state.db` v5 / `memory_index.db` v1。旧バージョンは起動時に拒否される
+- スキーマは `state.db` v6 / `memory_index.db` v1。旧バージョンは起動時に拒否される
   ため、検証時は新しい `DATA_DIR` を指定する。
 - `POST /reset` はメッセージとイベントを削除し、epoch を進める。Standing memory は
   会話をまたいで共有されるため削除されない。
