@@ -5,30 +5,27 @@ import {
   ThreadPrimitive,
   useExternalStoreRuntime,
 } from "@assistant-ui/react";
-import type { MessageState, ThreadMessageLike } from "@assistant-ui/react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, Menu, TriangleAlert } from "lucide-react";
-import { useMemo } from "react";
-import { ApiError, getTimeline, sendChat } from "../client/api";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowUp, TriangleAlert } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { ApiError, getTimeline, getVapidPublicKey, sendChat } from "../client/api";
+import { ForegroundNotificationManager } from "../client/notifications";
+import { ConversationStream } from "../client/stream";
 import type { ConnectionStatus, TimelineItem, TimelineResponse } from "../client/types";
 import { MarkdownMessage } from "./Markdown";
-import { insertTimelineItem } from "./timeline";
+import { PushSettings } from "./PushSettings";
+import { mergeTimeline } from "./timeline";
+import { useProactivePush } from "./usePush";
 
-interface ChatShellProps {
-  conversationId: string; connectionStatus: ConnectionStatus; onOpenSidebar: () => void;
-}
+const TIMELINE_KEY = ["timeline"] as const;
+const SEND_KEY = ["send-chat"] as const;
+const STATUS: Record<ConnectionStatus, { label: string; dot: string }> = {
+  connecting: { label: "接続中", dot: "bg-amber-400" },
+  live: { label: "接続済み", dot: "bg-teal-400" },
+  reconnecting: { label: "再接続中", dot: "bg-amber-400 status-pulse" },
+  offline: { label: "オフライン", dot: "bg-rose-400" },
+};
 
-let optimisticSequence = 0;
-function nextOptimisticId(): string {
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.randomUUID === "function"
-  ) {
-    return `optimistic:${crypto.randomUUID()}`;
-  }
-  optimisticSequence += 1;
-  return `optimistic:${Date.now()}-${optimisticSequence}`;
-}
 function describeSendError(cause: unknown): string {
   if (cause instanceof ApiError) {
     return `送信に失敗しました。${cause.message}（${cause.kind} / ${cause.status}）`;
@@ -36,168 +33,159 @@ function describeSendError(cause: unknown): string {
   return "送信に失敗しました。もう一度お試しください。";
 }
 
-const STATUS: Record<ConnectionStatus, { label: string; dot: string }> = {
-  connecting: { label: "接続中", dot: "bg-amber-400" },
-  live: { label: "ライブ", dot: "bg-teal-400" },
-  reconnecting: { label: "再接続中", dot: "bg-amber-400 status-pulse" },
-  offline: { label: "オフライン", dot: "bg-rose-400" },
-};
-const roleFor = (item: TimelineItem): ThreadMessageLike["role"] =>
-  item.kind === "event_failed" ? "system" : item.origin === "user" ? "user" : "assistant";
-const UserText = ({ text }: { text: string }) => (
-  <p className="whitespace-pre-wrap break-words">{text}</p>
-);
 const UserMessage = () => (
   <MessagePrimitive.Root className="flex justify-end">
-    <div className="max-w-[85%] rounded-2xl rounded-br-md border border-violet-glow/25 bg-violet-glow/10 px-4 py-2.5 text-[0.9375rem] leading-relaxed text-ink shadow-[0_1px_0_rgba(255,255,255,0.04)_inset]">
-      <MessagePrimitive.Parts components={{ Text: UserText }} />
+    <div className="max-w-[85%] rounded-2xl rounded-br-md border border-violet-glow/25 bg-violet-glow/10 px-4 py-2.5 text-[0.9375rem] leading-relaxed text-ink">
+      <MessagePrimitive.Parts components={{ Text: ({ text }) => <p className="whitespace-pre-wrap break-words">{text}</p> }} />
     </div>
   </MessagePrimitive.Root>
-);
-const AssistantMessage = () => (
-  <MessagePrimitive.Root className="flex justify-start">
-    <div className="max-w-[92%] rounded-2xl rounded-bl-md border border-line bg-panel-raised px-4 py-3">
-      <MessagePrimitive.Parts components={{ Text: ({ text }) => <MarkdownMessage text={text} /> }} />
-    </div>
-  </MessagePrimitive.Root>
-);
-const SystemNotice = ({ content }: { content: string }) => (
-  <div className="mx-auto flex max-w-[92%] items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-xs text-amber-200/90">
-    <TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
-    <span className="whitespace-pre-wrap break-words">{content}</span>
-  </div>
-);
-const textOf = (message: MessageState): string =>
-  message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-const MessageRow = ({ message }: { message: MessageState }) => {
-  if (message.role === "user") return <UserMessage />;
-  if (message.role === "system") return <SystemNotice content={textOf(message)} />;
-  return <AssistantMessage />;
-};
-const EmptyState = ({ conversationId }: { conversationId: string }) => (
-  <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-    <div
-      aria-hidden="true"
-      className="h-16 w-16 rounded-full bg-[radial-gradient(circle_at_35%_30%,#cfc4ff_0%,#8f7bff_38%,#3b2a86_72%,#0d0f16_100%)] shadow-[0_0_50px_-8px_rgba(143,123,255,0.55)]"
-    />
-    <div className="space-y-1">
-      <p className="text-sm font-medium text-ink">
-        {conversationId === "default" ? "Sora との会話を始めましょう" : `「${conversationId}」の会話を始めましょう`}
-      </p>
-      <p className="text-xs text-ink-muted">
-        メッセージを送るか、Sora からのプロアクティブな声を待ってください。
-      </p>
-    </div>
-  </div>
 );
 
-export function ChatShell({ conversationId, connectionStatus, onOpenSidebar }: ChatShellProps) {
+const AssistantMessage = ({ reaction }: { reaction: boolean }) => (
+  <MessagePrimitive.Root className="flex justify-start">
+    <div className="max-w-[92%] rounded-2xl rounded-bl-md border border-line bg-panel-raised px-4 py-3">
+      <MessagePrimitive.Parts components={{
+        Text: ({ text }) => reaction ? <p className="text-xl">{text}</p> : <MarkdownMessage text={text} />,
+      }} />
+    </div>
+  </MessagePrimitive.Root>
+);
+
+function ErrorNotice({ children }: { children: string }) {
+  return (
+    <p role="alert" className="mx-auto flex w-full max-w-3xl items-start gap-2 px-4 py-2 text-xs text-rose-300">
+      <TriangleAlert size={14} className="shrink-0" aria-hidden="true" />
+      {children}
+    </p>
+  );
+}
+
+export function ChatShell() {
   const queryClient = useQueryClient();
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("connecting");
+  const [working, setWorking] = useState(false);
   const timelineQuery = useQuery({
-    queryKey: ["timeline", conversationId], queryFn: () => getTimeline(conversationId), retry: false,
+    queryKey: TIMELINE_KEY,
+    queryFn: ({ signal }) => getTimeline(signal),
+    structuralSharing: (previous, incoming) =>
+      mergeTimeline(previous as TimelineResponse | undefined, incoming as TimelineResponse),
   });
+  // Fetched ahead of the click so Web Push can subscribe inside the tap task.
+  const vapidQuery = useQuery({
+    queryKey: ["push", "vapid-public-key"],
+    queryFn: getVapidPublicKey,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  const push = useProactivePush(
+    vapidQuery.isLoading ? undefined : (vapidQuery.data ?? { public_key: null }),
+  );
+  useEffect(() => {
+    const notifications = new ForegroundNotificationManager();
+    let stream: ConversationStream | undefined;
+    try {
+      stream = new ConversationStream({
+        onItem: (item) => {
+          if (item.kind === "status") {
+            setWorking(item.content === "working");
+            return;
+          }
+          const previous = queryClient.getQueryData<TimelineResponse>(TIMELINE_KEY);
+          if (previous?.items.some((existing) => existing.item_id === item.item_id)) return;
+          queryClient.setQueryData<TimelineResponse>(TIMELINE_KEY, { items: [item] });
+          notifications.handleItem(item);
+        },
+        onStatusChange: setConnectionStatus,
+        onOpen: () => {
+          void queryClient.invalidateQueries({ queryKey: TIMELINE_KEY });
+        },
+      });
+    } catch {
+      setConnectionStatus("offline");
+    }
+    return () => {
+      stream?.close();
+      notifications.dispose();
+    };
+  }, [queryClient]);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const isSending = useIsMutating({ mutationKey: SEND_KEY }) > 0;
   const mutation = useMutation({
-    mutationFn: (text: string) => sendChat(conversationId, text),
+    mutationKey: SEND_KEY,
+    mutationFn: sendChat,
+    onError: (cause) => setSendError(describeSendError(cause)),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: TIMELINE_KEY });
+    },
   });
   const entries = useMemo(
-    () => (timelineQuery.data?.items ?? []).filter((item) => item.kind === "turn" || item.kind === "event_failed"),
+    () => (timelineQuery.data?.items ?? []).filter((item) => item.kind === "turn" || item.kind === "reaction"),
     [timelineQuery.data],
   );
+  const lastError = timelineQuery.data?.items.filter((item) => item.kind === "error").at(-1);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
   const runtime = useExternalStoreRuntime<TimelineItem>({
     messages: entries,
-    isRunning: mutation.isPending,
+    isRunning: false,
     onNew: async (message) => {
       const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("").trim();
       if (text === "") return;
-      const targetConversation = conversationId;
-      const optimistic: TimelineItem = {
-        item_id: nextOptimisticId(), kind: "turn", conversation_id: targetConversation,
-        content: text, created_at: new Date().toISOString(), event_id: null, origin: "user",
-      };
-      const setTimeline = (
-        update: (previous: TimelineResponse | undefined) => TimelineResponse,
-      ): void => {
-        queryClient.setQueryData<TimelineResponse>(
-          ["timeline", targetConversation],
-          update,
-        );
-      };
-      setTimeline((previous) => insertTimelineItem(previous, optimistic));
-      try {
-        const outcome = await mutation.mutateAsync(text);
-        const reply: TimelineItem = {
-          item_id: outcome.message_id,
-          kind: "turn",
-          conversation_id: targetConversation,
-          content: outcome.reply,
-          created_at: new Date().toISOString(),
-          event_id: null,
-          origin: "reply",
-        };
-        setTimeline((previous) => insertTimelineItem(previous, reply));
-        // The optimistic prompt stays until the canonical refetch replaces it:
-        // if that refetch fails offline, both the prompt and the reply remain.
-        void queryClient.invalidateQueries({ queryKey: ["timeline", targetConversation] });
-        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      } catch (cause) {
-        setTimeline((previous) => ({
-          items: (previous?.items ?? []).filter(
-            (item) => item.item_id !== optimistic.item_id,
-          ),
-        }));
-        void queryClient.invalidateQueries({ queryKey: ["timeline", targetConversation] });
-        throw cause;
-      }
+      setSendError(null);
+      mutation.mutate(text);
     },
-    convertMessage: (item): ThreadMessageLike => ({
+    convertMessage: (item) => ({
       id: item.item_id,
-      role: roleFor(item),
+      role: item.origin === "user" ? "user" : "assistant",
       content: [{ type: "text", text: item.content }],
       createdAt: new Date(item.created_at),
+      metadata: { custom: { reaction: item.kind === "reaction" } },
     }),
   });
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <div className="flex h-full min-h-0 flex-col">
+      <main className="flex h-full min-h-0 flex-col bg-void text-ink">
         <header
-          className="flex items-center gap-3 border-b border-line/80 bg-void/80 px-4 pb-3 backdrop-blur-md"
+          className="flex items-center justify-between gap-3 border-b border-line/80 bg-void/80 px-4 pb-3"
           style={{ paddingTop: "calc(0.75rem + env(safe-area-inset-top))" }}
         >
-          <button
-            type="button" onClick={onOpenSidebar} aria-label="会話一覧を開く"
-            className="rounded-lg border border-line bg-panel p-1.5 text-ink-muted transition hover:text-ink md:hidden"
-          >
-            <Menu size={18} aria-hidden="true" />
-          </button>
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-semibold">
-              {conversationId === "default" ? "Sora" : conversationId}
-            </p>
-            <p className="flex items-center gap-1.5 text-[0.68rem] text-ink-muted">
-              <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 rounded-full ${STATUS[connectionStatus].dot}`} />
+          <div>
+            <h1 className="text-sm font-semibold">Sora</h1>
+            <p role="status" className="flex items-center gap-1.5 text-xs text-ink-muted">
+              <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${STATUS[connectionStatus].dot}`} />
               {STATUS[connectionStatus].label}
+              {connectionStatus === "live" && working ? " · 作業中" : null}
             </p>
           </div>
+          <PushSettings {...push} />
         </header>
+        {lastError && lastError.item_id !== dismissedError ? (
+          <div className="flex items-center gap-3 border-b border-rose-400/25 bg-panel px-4">
+            <ErrorNotice>{lastError.content}</ErrorNotice>
+            <button type="button" className="text-xs text-ink-muted" onClick={() => setDismissedError(lastError.item_id)}>
+              閉じる
+            </button>
+          </div>
+        ) : null}
 
         <ThreadPrimitive.Root className="flex min-h-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport className="flex-1 overflow-y-auto px-4 py-5">
-            {entries.length === 0 && !timelineQuery.isLoading ? <EmptyState conversationId={conversationId} /> : null}
             {timelineQuery.isLoading ? <p className="text-center text-xs text-ink-muted">読み込み中…</p> : null}
-            {timelineQuery.isError ? (
-              <p className="text-center text-xs text-rose-300">タイムラインを取得できませんでした。</p>
+            {timelineQuery.isError ? <ErrorNotice>会話履歴を取得できませんでした。</ErrorNotice> : null}
+            {entries.length === 0 && !timelineQuery.isLoading && !timelineQuery.isError ? (
+              <p className="px-6 py-10 text-center text-sm text-ink-muted">Sora に話しかけてみましょう。</p>
             ) : null}
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
               <ThreadPrimitive.Messages>
-                {({ message }) => <MessageRow key={message.id} message={message} />}
+                {({ message }) => message.role === "user" ? <UserMessage /> : (
+                  <AssistantMessage reaction={message.metadata.custom["reaction"] === true} />
+                )}
               </ThreadPrimitive.Messages>
             </div>
             <ThreadPrimitive.ViewportFooter />
           </ThreadPrimitive.Viewport>
 
           <div
-            className="border-t border-line/80 bg-void/85 px-3 pt-3 backdrop-blur-md"
+            className="border-t border-line/80 bg-void/85 px-3 pt-3"
             style={{
               paddingBottom: "calc(0.75rem + env(safe-area-inset-bottom))",
               paddingLeft: "calc(0.75rem + env(safe-area-inset-left))",
@@ -216,17 +204,11 @@ export function ChatShell({ conversationId, connectionStatus, onOpenSidebar }: C
                 <ArrowUp size={17} strokeWidth={2.5} aria-hidden="true" />
               </ComposerPrimitive.Send>
             </ComposerPrimitive.Root>
-            {mutation.isPending ? (
-              <p className="mx-auto mt-1.5 w-full max-w-3xl text-[0.68rem] text-ink-muted">Sora が考えています…</p>
-            ) : null}
-            {mutation.isError ? (
-              <p className="mx-auto mt-1.5 w-full max-w-3xl text-[0.68rem] text-rose-300">
-                {describeSendError(mutation.error)}
-              </p>
-            ) : null}
+            {isSending ? <p role="status" className="mx-auto mt-1.5 max-w-3xl text-xs text-ink-muted">送信中…</p> : null}
+            {sendError ? <ErrorNotice>{sendError}</ErrorNotice> : null}
           </div>
         </ThreadPrimitive.Root>
-      </div>
+      </main>
     </AssistantRuntimeProvider>
   );
 }

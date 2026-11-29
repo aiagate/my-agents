@@ -1,27 +1,21 @@
 import type { ConnectionStatus, TimelineItem } from "./types";
 export interface ConversationStreamOptions {
-  conversationId: string;
   onItem: (item: TimelineItem) => void;
   onStatusChange?: (status: ConnectionStatus) => void;
-  onReconnect?: () => void;
+  onOpen?: () => void;
 }
 export class ConversationStream {
   private readonly source: EventSource;
-  private opened = false;
   private closed = false;
   constructor(private readonly options: ConversationStreamOptions) {
     options.onStatusChange?.("connecting");
-    const query = new URLSearchParams({ conversation_id: options.conversationId });
-    this.source = new EventSource(`/stream?${query.toString()}`);
+    this.source = new EventSource("/stream");
     this.source.onopen = () => {
       if (this.closed) {
         return;
       }
       this.options.onStatusChange?.("live");
-      if (this.opened) {
-        this.options.onReconnect?.();
-      }
-      this.opened = true;
+      this.options.onOpen?.();
     };
     this.source.onmessage = (event) => {
       this.handleMessage(event);

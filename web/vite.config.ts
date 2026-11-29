@@ -6,7 +6,7 @@ import { VitePWA } from "vite-plugin-pwa";
 const backend = "http://127.0.0.1:8080";
 
 const apiRoutes =
-  "^/(?:health|chat|events|stream|timeline|conversations|push)(?:[/?]|$)";
+  "^/(?:health|chat|stream|timeline|push)(?:[/?]|$)";
 
 export default defineConfig({
   plugins: [

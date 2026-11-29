@@ -6,7 +6,7 @@ import {
   enablePush,
   getCurrentSubscription,
   isIosBrowserNeedingInstall,
-  isProactiveTurn,
+  isProactiveMessage,
   subscriptionMatchesVapidKey,
   syncPushSubscription,
   urlBase64ToUint8Array,
@@ -80,7 +80,6 @@ function proactiveItem(overrides: Partial<TimelineItem> = {}): TimelineItem {
   return {
     item_id: "item-1",
     kind: "turn",
-    conversation_id: "default",
     content: "Sora からのお知らせ",
     created_at: "2025-01-01T00:00:00+00:00",
     event_id: "evt-1",
@@ -107,11 +106,12 @@ afterEach(() => {
   document.title = "";
 });
 
-describe("isProactiveTurn", () => {
-  it("matches only proactive turn messages", () => {
-    expect(isProactiveTurn(proactiveItem())).toBe(true);
-    expect(isProactiveTurn(proactiveItem({ origin: "reply" }))).toBe(false);
-    expect(isProactiveTurn(proactiveItem({ kind: "event" }))).toBe(false);
+describe("isProactiveMessage", () => {
+  it("matches proactive speech and reactions", () => {
+    expect(isProactiveMessage(proactiveItem())).toBe(true);
+    expect(isProactiveMessage(proactiveItem({ kind: "reaction" }))).toBe(true);
+    expect(isProactiveMessage(proactiveItem({ origin: "reply" }))).toBe(false);
+    expect(isProactiveMessage(proactiveItem({ kind: "error" }))).toBe(false);
   });
 });
 
@@ -150,8 +150,7 @@ describe("ForegroundNotificationManager", () => {
     expect(options?.badge).toBe("/icons/icon-192.png");
     expect(options?.tag).toBe("proactive:evt-1");
     expect(options?.data).toEqual({
-      url: "/?c=default",
-      conversationId: "default",
+      url: "/",
     });
 
     manager.handleItem(proactiveItem({ event_id: "evt-2", item_id: "item-2" }));
@@ -245,7 +244,6 @@ describe("syncPushSubscription", () => {
     expect(JSON.parse(String(init.body))).toEqual({
       endpoint: subscription.endpoint,
       keys: { p256dh: "AQID", auth: "BAUG" },
-      conversation_id: null,
     });
   });
 });
@@ -375,7 +373,6 @@ describe("enablePush", () => {
     expect(JSON.parse(String(init.body))).toEqual({
       endpoint: subscription.endpoint,
       keys: { p256dh: "AQID", auth: "BAUG" },
-      conversation_id: null,
     });
   });
 

@@ -1,38 +1,14 @@
-import type { TimelineItem, TimelineResponse } from "../client/types";
+import type { TimelineResponse } from "../client/types";
 
-const OPTIMISTIC_PREFIX = "optimistic:";
-
-const compareItemIds = (left: string, right: string): number => {
-  if (left === right) return 0;
-  return left < right ? -1 : 1;
-};
-
-export function insertTimelineItem(
+export function mergeTimeline(
   previous: TimelineResponse | undefined,
-  item: TimelineItem,
+  incoming: TimelineResponse,
 ): TimelineResponse {
-  const items = previous?.items ?? [];
-  const existingIndex = items.findIndex(
-    (existing) => existing.item_id === item.item_id,
-  );
-  if (existingIndex !== -1) {
-    return {
-      items: items.map((existing, index) =>
-        index === existingIndex ? item : existing,
-      ),
-    };
-  }
-  const hasOptimistic =
-    item.item_id.startsWith(OPTIMISTIC_PREFIX) ||
-    items.some((existing) => existing.item_id.startsWith(OPTIMISTIC_PREFIX));
-  if (hasOptimistic) {
-    // A reply that lands while the user's optimistic prompt is still pending
-    // must stay after it until the canonical /timeline refetch reconciles.
-    return { items: [...items, item] };
+  const items = new Map(previous?.items.map((item) => [item.item_id, item]));
+  for (const item of incoming.items) {
+    items.set(item.item_id, item);
   }
   return {
-    items: [...items, item].sort((left, right) =>
-      compareItemIds(left.item_id, right.item_id),
-    ),
+    items: [...items.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, item]) => item),
   };
 }

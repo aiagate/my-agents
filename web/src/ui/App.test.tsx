@@ -1,16 +1,14 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationSummary, TimelineItem } from "../client/types";
+import type { TimelineItem } from "../client/types";
 import { App } from "./App";
 
 interface ServerState {
-  conversations: ConversationSummary[];
-  timelines: Map<string, TimelineItem[]>;
-  posts: Array<{ conversation_id: string; message: string }>;
+  items: TimelineItem[];
+  posts: Array<{ message: string }>;
   vapidFailure: boolean;
   vapidPublicKey: string | null;
   chatFailure: boolean;
-  timelineFailure: boolean;
   pushDeleteFailure: boolean;
 }
 
@@ -21,109 +19,62 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function summary(
-  conversationId: string,
-  preview: string,
-  overrides: Partial<ConversationSummary> = {},
-): ConversationSummary {
-  return {
-    conversation_id: conversationId,
-    epoch: 1,
-    created_at: "2025-01-01T00:00:00+00:00",
-    updated_at: "2025-01-02T00:00:00+00:00",
-    message_count: 2,
-    event_count: 1,
-    last_message_preview: preview,
-    last_message_origin: "reply",
-    ...overrides,
-  };
-}
-
-function turn(
-  conversationId: string,
+function item(
+  item_id: string,
   origin: TimelineItem["origin"],
   content: string,
-  overrides: Partial<TimelineItem> = {},
+  kind: TimelineItem["kind"] = "turn",
 ): TimelineItem {
-  return {
-    item_id: `${conversationId}-${origin}-${content.slice(0, 8)}`,
-    kind: "turn",
-    conversation_id: conversationId,
-    content,
-    created_at: "2025-01-01T00:00:00+00:00",
-    event_id: null,
-    origin,
-    ...overrides,
-  };
+  return { item_id, kind, content, origin, created_at: "2025-01-01T00:00:00Z", event_id: null };
 }
 
-function installFetch(state: ServerState): ReturnType<typeof vi.fn> {
-  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const raw = typeof input === "string" ? input : input.toString();
-    const url = new URL(raw, "http://localhost");
-    const method = init?.method ?? "GET";
+class FakeEventSource {
+  static instance: FakeEventSource;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
 
-    if (method === "GET" && url.pathname === "/conversations") {
-      return jsonResponse({ conversations: state.conversations });
-    }
-    if (method === "GET" && url.pathname === "/timeline") {
-      if (state.timelineFailure) {
-        return jsonResponse(
-          { error: "storage", message: "timeline unavailable" },
-          500,
-        );
+  constructor(readonly url: string) {
+    FakeEventSource.instance = this;
+  }
+
+  close() {}
+
+  static open() {
+    act(() => FakeEventSource.instance.onopen?.());
+  }
+
+  static deliver(record: TimelineItem) {
+    act(() => FakeEventSource.instance.onmessage?.({ data: JSON.stringify(record) }));
+  }
+}
+
+function installFetch(state: ServerState) {
+  const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+    switch (input) {
+      case "/timeline":
+        return jsonResponse({ items: state.items });
+      case "/push/vapid-public-key":
+        return state.vapidFailure
+          ? jsonResponse({ error: "vapid_error", message: "vapid unavailable" }, 500)
+          : jsonResponse({ public_key: state.vapidPublicKey });
+      case "/push/subscriptions":
+        if (init?.method === "DELETE" && state.pushDeleteFailure) {
+          return jsonResponse({ error: "storage", message: "delete failed" }, 500);
+        }
+        return jsonResponse({ status: "ok" });
+      case "/chat": {
+        const body = JSON.parse(String(init?.body)) as { message: string };
+        state.posts.push(body);
+        if (state.chatFailure) {
+          return jsonResponse({ error: "chat_failed", message: "chat unavailable" }, 500);
+        }
+        const id = String(state.items.length + 1);
+        state.items.push(item(id, "user", body.message));
+        return jsonResponse({ message_id: id }, 202);
       }
-      const id = url.searchParams.get("conversation_id") ?? "default";
-      return jsonResponse({ items: state.timelines.get(id) ?? [] });
+      default:
+        return jsonResponse({ error: "not_found", message: input }, 404);
     }
-    if (method === "GET" && url.pathname === "/push/vapid-public-key") {
-      return state.vapidFailure
-        ? jsonResponse({ error: "vapid_error", message: "vapid unavailable" }, 500)
-        : jsonResponse({ public_key: state.vapidPublicKey });
-    }
-    if (method === "POST" && url.pathname === "/push/subscriptions") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as {
-        endpoint?: string;
-      };
-      return jsonResponse(
-        { status: "subscribed", endpoint: body.endpoint ?? "" },
-        201,
-      );
-    }
-    if (method === "DELETE" && url.pathname === "/push/subscriptions") {
-      return state.pushDeleteFailure
-        ? jsonResponse({ error: "storage", message: "delete failed" }, 500)
-        : jsonResponse({ deleted: true });
-    }
-    if (method === "POST" && url.pathname === "/chat") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as {
-        conversation_id?: string;
-        message?: string;
-      };
-      const conversationId = body.conversation_id ?? "default";
-      const message = body.message ?? "";
-      state.posts.push({ conversation_id: conversationId, message });
-      if (state.chatFailure) {
-        return jsonResponse({ error: "chat_failed", message: "chat unavailable" }, 500);
-      }
-      const items = state.timelines.get(conversationId) ?? [];
-      items.push(turn(conversationId, "user", message));
-      items.push(
-        turn(conversationId, "reply", "Sora の返信", {
-          item_id: `${conversationId}-reply-${state.posts.length}`,
-          created_at: "2025-01-02T00:00:00+00:00",
-        }),
-      );
-      state.timelines.set(conversationId, items);
-      return jsonResponse({
-        conversation_id: conversationId,
-        reply: "Sora の返信",
-        message_id: `${conversationId}-reply-${state.posts.length}`,
-        surfaced_event_ids: [],
-        recalled_chunk_ids: [],
-      });
-    }
-    return jsonResponse({ error: "not_found", message: raw }, 404);
   });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
@@ -166,140 +117,115 @@ function stubBrowser(subscription?: PushSubscription): void {
   vi.stubGlobal("PushManager", class {});
 }
 
+
 let state: ServerState;
 
 beforeEach(() => {
-  window.history.replaceState({}, "", "/");
   stubBrowser();
+  vi.stubGlobal("EventSource", FakeEventSource);
   state = {
-    conversations: [
-      summary("default", "hello there"),
-      summary("work", "plan the week"),
-    ],
-    timelines: new Map([
-      ["default", []],
-      ["work", [turn("work", "reply", "work reply")]],
-    ]),
+    items: [],
     posts: [],
     vapidFailure: false,
     vapidPublicKey: null,
     chatFailure: false,
-    timelineFailure: false,
     pushDeleteFailure: false,
   };
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  window.history.replaceState({}, "", "/");
 });
 
+function send(message: string) {
+  fireEvent.change(screen.getByLabelText("メッセージ"), { target: { value: message } });
+  fireEvent.click(screen.getByLabelText("送信"));
+}
+
 describe("App", () => {
-  it("renders the conversation list from the API", async () => {
-    installFetch(state);
-    render(<App />);
-
-    expect(await screen.findByText("hello there")).toBeInTheDocument();
-    expect(screen.getByText("plan the week")).toBeInTheDocument();
-    expect(screen.getByText(/Sora との会話を始めましょう/)).toBeInTheDocument();
-  });
-
-  it("renders user, reply, and proactive messages as safe Markdown", async () => {
-    state.timelines.set("default", [
-      turn("default", "user", "こんにちは"),
-      turn("default", "reply", "**bold** reply with <script>bad()</script>"),
-      turn("default", "proactive", "プロアクティブな声", {
-        event_id: "evt-9",
-        item_id: "proactive-1",
-      }),
-    ]);
-    installFetch(state);
+  it("renders one history with user speech, safe Markdown, and reactions", async () => {
+    state.items = [
+      item("1", "user", "こんにちは"),
+      item("2", "reply", "**bold** reply with <script>bad()</script>"),
+      item("3", "proactive", "プロアクティブな声"),
+      item("4", "reply", "👋", "reaction"),
+    ];
+    const fetchMock = installFetch(state);
     render(<App />);
 
     expect(await screen.findByText("bold")).toBeInTheDocument();
     expect(screen.getByText("こんにちは")).toBeInTheDocument();
     expect(screen.getByText("プロアクティブな声")).toBeInTheDocument();
-    expect(screen.queryByText("proactive")).toBeNull();
+    expect(screen.getByText("👋")).toBeInTheDocument();
     expect(screen.getByText(/<script>bad\(\)<\/script>/)).toBeInTheDocument();
     expect(document.querySelector(".prose script")).toBeNull();
-    expect((window as unknown as { __pwned?: boolean }).__pwned).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledWith("/timeline", { signal: expect.any(AbortSignal) });
+    expect(FakeEventSource.instance.url).toBe("/stream");
   });
 
-  it("renders no proactive badge and keeps the user message before the reply", async () => {
+  it("accepts a correction while Sora is working and renders only delivered replies", async () => {
     installFetch(state);
     render(<App />);
+    FakeEventSource.open();
 
-    expect(await screen.findByText("plan the week")).toBeInTheDocument();
-    expect(screen.queryByText("proactive")).toBeNull();
+    send("明日の天気は？");
+    expect(await screen.findByText("明日の天気は？")).toBeInTheDocument();
+    FakeEventSource.deliver(item("status-working", null, "working", "status"));
+    expect(screen.getByRole("status")).toHaveTextContent("作業中");
 
-    const input = await screen.findByLabelText("メッセージ");
-    fireEvent.change(input, { target: { value: "新しい質問" } });
-    fireEvent.click(screen.getByLabelText("送信"));
+    send("京都のほうね");
+    expect(await screen.findByText("京都のほうね")).toBeInTheDocument();
+    expect(state.posts).toEqual([{ message: "明日の天気は？" }, { message: "京都のほうね" }]);
 
-    const replyEl = await screen.findByText("Sora の返信");
-    const userEl = screen.getByText("新しい質問");
-    expect(
-      Boolean(
-        userEl.compareDocumentPosition(replyEl) & Node.DOCUMENT_POSITION_FOLLOWING,
-      ),
-    ).toBe(true);
+    const reply = item("3", "reply", "京都のほうですね", "turn");
+    FakeEventSource.deliver(reply);
+    FakeEventSource.deliver(reply);
+    FakeEventSource.deliver(item("4", "reply", "👍", "reaction"));
+    FakeEventSource.deliver(item("status-idle", null, "idle", "status"));
+
+    expect(await screen.findAllByText("京都のほうですね")).toHaveLength(1);
+    expect(screen.getByText("👍")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("接続済み");
+    expect(screen.getByRole("status")).not.toHaveTextContent("作業中");
   });
 
-  it("sends a message through the chat API and shows the reply", async () => {
+  it("recovers missed messages when the stream reconnects", async () => {
+    state.items = [item("1", "user", "前の発言")];
     installFetch(state);
     render(<App />);
+    expect(await screen.findByText("前の発言")).toBeInTheDocument();
 
-    const input = await screen.findByLabelText("メッセージ");
-    fireEvent.change(input, { target: { value: "新しい質問" } });
-    fireEvent.click(screen.getByLabelText("送信"));
+    FakeEventSource.open();
+    state.items.push(item("2", "proactive", "画面を閉じている間の声"));
+    FakeEventSource.open();
 
-    await waitFor(() => {
-      expect(state.posts).toEqual([
-        { conversation_id: "default", message: "新しい質問" },
-      ]);
-    });
-    expect(await screen.findByText("Sora の返信")).toBeInTheDocument();
-    expect(screen.getByText("新しい質問")).toBeInTheDocument();
+    expect(await screen.findByText("画面を閉じている間の声")).toBeInTheDocument();
+    expect(screen.getAllByText("前の発言")).toHaveLength(1);
   });
 
-  it("rolls back the optimistic message when sending fails", async () => {
+  it("shows a background failure outside the conversation while keeping the reply", async () => {
+    state.items = [item("1", "reply", "既存の返信")];
+    installFetch(state);
+    render(<App />);
+    expect(await screen.findByText("既存の返信")).toBeInTheDocument();
+
+    FakeEventSource.deliver(item("2", null, "記憶を更新できませんでした", "error"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("記憶を更新できませんでした");
+    expect(screen.getByText("既存の返信")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reports a send failure without adding a conversation message", async () => {
     state.chatFailure = true;
     installFetch(state);
     render(<App />);
 
-    const input = await screen.findByLabelText("メッセージ");
-    fireEvent.change(input, { target: { value: "失敗する質問" } });
-    fireEvent.click(screen.getByLabelText("送信"));
+    send("失敗する質問");
 
-    expect(await screen.findByText(/送信に失敗しました/)).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.queryByText("失敗する質問")).not.toBeInTheDocument();
-    });
-    expect(state.posts).toEqual([
-      { conversation_id: "default", message: "失敗する質問" },
-    ]);
-  });
-
-  it("switches conversations and syncs the ?c= query", async () => {
-    installFetch(state);
-    render(<App />);
-
-    await screen.findByText("plan the week");
-    fireEvent.click(screen.getByRole("button", { name: /work/ }));
-
-    await waitFor(() => {
-      expect(window.location.search).toBe("?c=work");
-    });
-    expect(await screen.findByText("work reply")).toBeInTheDocument();
-  });
-
-  it("opens the conversation named by ?c= on first render", async () => {
-    window.history.replaceState({}, "", "/?c=work");
-    installFetch(state);
-    render(<App />);
-
-    expect(await screen.findByText("work reply")).toBeInTheDocument();
-    expect(screen.getAllByText("work").length).toBeGreaterThan(0);
+    expect(await screen.findByRole("alert")).toHaveTextContent("chat unavailable");
+    expect(screen.queryByText("失敗する質問")).not.toBeInTheDocument();
+    expect(state.posts).toEqual([{ message: "失敗する質問" }]);
   });
 
   it("falls back to tab notifications when the VAPID fetch fails", async () => {
@@ -309,38 +235,6 @@ describe("App", () => {
 
     expect(await screen.findByText("通知オフ")).toBeInTheDocument();
     expect(screen.queryByText("通知を確認中…")).not.toBeInTheDocument();
-  });
-
-  it("keeps the sent message and reply when the timeline refetch fails", async () => {
-    state.timelines.set("default", [turn("default", "reply", "既存の返信")]);
-    installFetch(state);
-    render(<App />);
-    await screen.findByText("既存の返信");
-    state.timelineFailure = true;
-
-    const input = await screen.findByLabelText("メッセージ");
-    fireEvent.change(input, { target: { value: "オフラインの質問" } });
-    fireEvent.click(screen.getByLabelText("送信"));
-
-    expect(await screen.findByText("Sora の返信")).toBeInTheDocument();
-    expect(
-      await screen.findByText("タイムラインを取得できませんでした。"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("オフラインの質問")).toBeInTheDocument();
-    expect(screen.getByText("既存の返信")).toBeInTheDocument();
-  });
-
-  it("does not push a history entry when the active conversation is selected again", async () => {
-    window.history.replaceState({}, "", "/?c=work");
-    installFetch(state);
-    const pushState = vi.spyOn(window.history, "pushState");
-    render(<App />);
-
-    await screen.findByText("work reply");
-    fireEvent.click(screen.getByRole("button", { name: /work/ }));
-
-    expect(pushState).not.toHaveBeenCalled();
-    expect(window.location.search).toBe("?c=work");
   });
 
   it("re-registers a matching push subscription on load", async () => {
@@ -368,7 +262,6 @@ describe("App", () => {
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({
       endpoint: subscription.endpoint,
       keys: { p256dh: "AQID", auth: "BAUG" },
-      conversation_id: null,
     });
   });
 
@@ -395,9 +288,8 @@ describe("App", () => {
     const fetchMock = installFetch(state);
 
     render(<App />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "通知をオフにする" }),
-    );
+    fireEvent.click(screen.getByText("通知"));
+    fireEvent.click(await screen.findByRole("button", { name: "通知をオフにする" }));
 
     expect(await screen.findByText("通知の設定に失敗")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "再試行" }));

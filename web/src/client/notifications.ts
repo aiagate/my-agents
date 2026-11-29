@@ -3,8 +3,8 @@ import type { TimelineItem } from "./types";
 export const APP_TITLE = "Sora";
 export const PERSONA_TITLE = "Sora";
 const ICON = "/icons/icon-192.png";
-export function isProactiveTurn(item: TimelineItem): boolean {
-  return item.kind === "turn" && item.origin === "proactive";
+export function isProactiveMessage(item: TimelineItem): boolean {
+  return (item.kind === "turn" || item.kind === "reaction") && item.origin === "proactive";
 }
 export function urlBase64ToUint8Array(
   base64Url: string,
@@ -41,7 +41,7 @@ export class ForegroundNotificationManager {
     return document.visibilityState === "hidden";
   }
   handleItem(item: TimelineItem): void {
-    if (this.disposed || !this.isHidden() || !isProactiveTurn(item)) return;
+    if (this.disposed || !this.isHidden() || !isProactiveMessage(item)) return;
     this.unread += 1;
     this.updateTitle();
     void this.showNotification(item).catch(() => undefined);
@@ -74,8 +74,7 @@ export class ForegroundNotificationManager {
       badge: ICON,
       tag: `proactive:${item.event_id ?? item.item_id}`,
       data: {
-        url: `/?c=${encodeURIComponent(item.conversation_id)}`,
-        conversationId: item.conversation_id,
+        url: "/",
       },
     });
   }
@@ -130,7 +129,6 @@ export async function syncPushSubscription(
   await registerPushSubscription({
     endpoint: subscription.endpoint,
     keys: subscriptionKeys(subscription),
-    conversation_id: null,
   });
 }
 export function subscriptionMatchesVapidKey(

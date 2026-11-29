@@ -1,6 +1,5 @@
 import type {
   ChatResponse,
-  ConversationListResponse,
   PushSubscriptionRequest,
   TimelineResponse,
   VapidPublicKeyResponse,
@@ -42,49 +41,16 @@ function jsonInit(method: string, body: unknown): RequestInit {
     body: JSON.stringify(body),
   };
 }
-export async function listConversations(
-  limit = 100,
-  signal?: AbortSignal,
-): Promise<ConversationListResponse> {
-  const data = await requestJson<ConversationListResponse | null>(
-    `/conversations?limit=${encodeURIComponent(String(limit))}`,
-    { signal },
-  );
-  if (data === null || !Array.isArray(data.conversations)) {
-    throw new ApiError(
-      "invalid_response",
-      "Conversation list response was malformed.",
-      200,
-    );
-  }
-  return data;
-}
-export async function getTimeline(
-  conversationId: string,
-  limit = 60,
-  signal?: AbortSignal,
-): Promise<TimelineResponse> {
-  const query = new URLSearchParams({
-    conversation_id: conversationId,
-    limit: String(limit),
-  });
-  const data = await requestJson<TimelineResponse | null>(
-    `/timeline?${query.toString()}`,
-    { signal },
-  );
+export async function getTimeline(signal?: AbortSignal): Promise<TimelineResponse> {
+  const data = await requestJson<TimelineResponse | null>("/timeline", { signal });
   if (data === null || !Array.isArray(data.items)) {
     throw new ApiError("invalid_response", "Timeline response was malformed.", 200);
   }
   return data;
 }
-export function sendChat(
-  conversationId: string,
-  message: string,
-): Promise<ChatResponse> {
-  return requestJson<ChatResponse>(
-    "/chat",
-    jsonInit("POST", { conversation_id: conversationId, message }),
-  );
+
+export function sendChat(message: string): Promise<ChatResponse> {
+  return requestJson<ChatResponse>("/chat", jsonInit("POST", { message }));
 }
 export function getVapidPublicKey(): Promise<VapidPublicKeyResponse> {
   return requestJson<VapidPublicKeyResponse>("/push/vapid-public-key");

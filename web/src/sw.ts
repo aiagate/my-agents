@@ -3,7 +3,7 @@ import type { PrecacheEntry } from "workbox-precaching";
 declare let self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<PrecacheEntry | string>;
 };
-precacheAndRoute(self.__WB_MANIFEST, { ignoreURLParametersMatching: [/^c$/] });
+precacheAndRoute(self.__WB_MANIFEST);
 const DEFAULT_TITLE = "Sora";
 const ICON = "/icons/icon-192.png";
 interface PushPayload {
@@ -11,11 +11,9 @@ interface PushPayload {
   body: string;
   url: string;
   tag: string | undefined;
-  conversationId: string;
 }
 interface NotificationData {
   url: string;
-  conversationId: string;
 }
 const asString = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
@@ -30,19 +28,14 @@ function parsePayload(data: PushMessageData | null): PushPayload {
   } catch {
     // Non-JSON pushes still surface their raw text as the body.
   }
-  const conversationId = asString(record["conversation_id"]) ?? "default";
   return {
     title: asString(record["title"]) ?? DEFAULT_TITLE,
     body: asString(record["body"]) ?? "",
-    url: asString(record["url"]) ?? `/?c=${encodeURIComponent(conversationId)}`,
+    url: asString(record["url"]) ?? "/",
     tag: asString(record["tag"]),
-    conversationId,
   };
 }
-async function openConversation(
-  targetUrl: string,
-  conversationId: string,
-): Promise<void> {
+async function focusApp(targetUrl: string): Promise<void> {
   const windows = await self.clients.matchAll({
     type: "window",
     includeUncontrolled: true,
@@ -55,7 +48,6 @@ async function openConversation(
     return;
   }
   await client.focus();
-  client.postMessage({ type: "OPEN_CONVERSATION", conversationId });
 }
 self.addEventListener("install", () => {
   void self.skipWaiting();
@@ -85,7 +77,6 @@ self.addEventListener("push", (event) => {
         badge: ICON,
         data: {
           url: payload.url,
-          conversationId: payload.conversationId,
         } satisfies NotificationData,
       });
     })(),
@@ -93,6 +84,6 @@ self.addEventListener("push", (event) => {
 });
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const data = (event.notification.data ?? { url: "/", conversationId: "default" }) as NotificationData;
-  event.waitUntil(openConversation(data.url, data.conversationId));
+  const data = (event.notification.data ?? { url: "/" }) as NotificationData;
+  event.waitUntil(focusApp(data.url));
 });

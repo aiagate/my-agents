@@ -45,7 +45,6 @@ function item(overrides: Partial<TimelineItem> = {}): TimelineItem {
   return {
     item_id: "item-1",
     kind: "turn",
-    conversation_id: "default",
     content: "hello",
     created_at: "2025-01-01T00:00:00+00:00",
     event_id: null,
@@ -58,14 +57,13 @@ function createStream(
   overrides: {
     onItem?: (value: TimelineItem) => void;
     onStatusChange?: (status: ConnectionStatus) => void;
-    onReconnect?: () => void;
+    onOpen?: () => void;
   } = {},
 ): ConversationStream {
   return new ConversationStream({
-    conversationId: "default",
     onItem: overrides.onItem ?? (() => undefined),
     onStatusChange: overrides.onStatusChange,
-    onReconnect: overrides.onReconnect,
+    onOpen: overrides.onOpen,
   });
 }
 
@@ -79,13 +77,13 @@ afterEach(() => {
 });
 
 describe("ConversationStream", () => {
-  it("opens the native stream with the conversation id and reports live", () => {
+  it("opens the native stream and reports live", () => {
     const statuses: ConnectionStatus[] = [];
     createStream({ onStatusChange: (value) => statuses.push(value) });
 
     expect(FakeEventSource.instances).toHaveLength(1);
     expect(FakeEventSource.instances[0]?.url).toBe(
-      "/stream?conversation_id=default",
+      "/stream",
     );
     expect(statuses).toEqual(["connecting"]);
 
@@ -110,12 +108,12 @@ describe("ConversationStream", () => {
     expect(received).toHaveLength(1);
   });
 
-  it("relies on the native reconnect and fires onReconnect on the next open", () => {
+  it("relies on the native reconnect and fires onOpen on each open", () => {
     const statuses: ConnectionStatus[] = [];
-    const onReconnect = vi.fn();
+    const onOpen = vi.fn();
     createStream({
       onStatusChange: (value) => statuses.push(value),
-      onReconnect,
+      onOpen,
     });
     const source = FakeEventSource.instances[0];
     source?.open();
@@ -127,10 +125,10 @@ describe("ConversationStream", () => {
 
     source?.open();
     expect(statuses).toEqual(["connecting", "live", "reconnecting", "live"]);
-    expect(onReconnect).toHaveBeenCalledTimes(1);
+    expect(onOpen).toHaveBeenCalledTimes(2);
 
     source?.open();
-    expect(onReconnect).toHaveBeenCalledTimes(2);
+    expect(onOpen).toHaveBeenCalledTimes(3);
   });
 
   it("reports offline when the browser is offline", () => {
@@ -152,20 +150,6 @@ describe("ConversationStream", () => {
 
     source?.fail(FakeEventSource.CLOSED);
     expect(statuses).toEqual(["connecting", "live", "offline"]);
-  });
-
-  it("does not refetch when a retry before the first open finally opens", () => {
-    const onReconnect = vi.fn();
-    createStream({ onReconnect });
-    const source = FakeEventSource.instances[0];
-
-    source?.fail();
-    source?.open();
-    expect(onReconnect).not.toHaveBeenCalled();
-
-    source?.fail();
-    source?.open();
-    expect(onReconnect).toHaveBeenCalledTimes(1);
   });
 
   it("stops handling events after close", () => {
