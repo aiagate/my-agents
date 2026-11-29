@@ -3,16 +3,22 @@
 ## Sub-features
 
 - `my-agents` は CLI フラグも位置引数も持たない。設定は `LLM_MODEL` / `LLM_API_KEY` /
-  `DATA_DIR` / `LOG_PATH` / `SERVER_HOST` / `SERVER_PORT` などの環境変数か `.env` で渡す。
+  `EMBEDDING_MODEL` / `DATA_DIR` / `LOG_PATH` / `SERVER_HOST` / `SERVER_PORT` などの
+  環境変数か `.env` で渡す。
 - `LOG_PATH` を指定すると、起動時に空ファイルを 0600 で作り、以後 JSONL を追記する:
-  - LLM 呼び出し成功: `chat_completed` / `event_evaluated`（INFO、1 呼び出し 1 行）
+  - LLM 呼び出し成功: `chat_completed` / `event_evaluated` / `memory_extracted` /
+    `history_compacted`（INFO、1 呼び出し 1 行）
   - lifespan 起動失敗（MCP 接続失敗時）: `server_start_failed`（ERROR）
 - `LOG_PATH` を指定しない場合は no-op logger で、ファイルは作られない。
 - `LOG_PATH` に書けないパスを指定すると `Error: cannot open log file: ...` で exit 1。
-- `DATA_DIR` は `core.md` と `state.db` の置き場。DB パスの個別上書きはない。
-- `PERSONA_PATH` は JSON オブジェクトで、`name` / `introduction` / `dialogue_policy` /
-  `boundaries` は文字列だけを受け付ける（数値・bool・配列は拒否）。不正時は
-  `Error: Invalid persona field '<field>': ...` で exit 1。
+- `DATA_DIR` は `state.db` / `memory_index.db` / `memory/` の置き場。DB パスの個別
+  上書きはない。`DATA_DIR/memory/` には `SOUL.md` / `USER.md` / `MEMORY.md` と
+  `daily/` / `notes/` が作られる。
+- `SOUL.md` は先頭行が `# <name>` の見出しでなければ
+  `Error: Soul document needs a '# <name>' heading.` で exit 1。空文字も拒否する。
+- `PROMPT_TIMEZONE` は IANA 名で検証し、不正なら `Error:` + exit 1。
+  `COMPACTION_TRIGGER_TOKENS` < `CONTEXT_INPUT_BUDGET_TOKENS` と
+  `RECALL_TOKEN_BUDGET` < `CONTEXT_INPUT_BUDGET_TOKENS` も起動時に検証する。
 - 起動するとそのまま ASGI サーバが待ち受ける。停止は `SIGINT`（exit 0）または
   `SIGTERM`（shell は 143、`Popen.returncode` は `-15`）。
 
@@ -32,6 +38,7 @@ Launch 手順で `SERVER_HOST` / `SERVER_PORT` / `DATA_DIR` / `LOG_PATH` を決�
     pid=$!
     # /health が {"status":"ok","service":"my-agents"} を返し、kill -0 "$pid" が成功するまで待つ
     curl -s "http://127.0.0.1:$SERVER_PORT/health"
+    curl -s "http://127.0.0.1:$SERVER_PORT/memory"
     kill -INT "$pid"; wait "$pid"      # 0
     # 正常な LLM 呼び出し後は <tmp>/app.jsonl に chat_completed / event_evaluated が増える
 
@@ -51,5 +58,7 @@ stdout/stderr と exit code（SIGINT 0 / SIGTERM 143）を
   （JSONL は毎行 flush されるので通常は残る）。
 - `LOG_PATH` を指定しなければログファイルは作られない。検証で
   「ログが出ない」を失敗と誤認しないよう、必ず明示する。
-- 実行ごとに `DATA_DIR` を分ける。同じ `DATA_DIR` を共有すると前回の会話・イベントが
-  証跡に混ざる。
+- 実行ごとに `DATA_DIR` を分ける。同じ `DATA_DIR` を共有すると前回の会話・イベント・
+  記憶が証跡に混ざる。
+- `EMBEDDING_MODEL` が無いと `Error: EMBEDDING_MODEL is required to build the
+  embedding provider.` で exit 1。`LLM_MODEL` / `LLM_API_KEY` だけでは起動しない。

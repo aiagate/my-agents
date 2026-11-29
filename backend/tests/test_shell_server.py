@@ -19,31 +19,33 @@ from starlette.testclient import TestClient
 
 from my_agents.core.context import AssembledContext
 from my_agents.core.types import (
-    DEFAULT_PERSONA,
     AppError,
     AppErrorKind,
     ChatMessage,
+    CompactionOutput,
     ConversationSummary,
     EventAction,
     EventDecision,
     EventEnvelope,
     EventRecord,
-    MemoryBlocks,
+    IndexSyncStats,
+    MemoryAuditRecord,
+    MemoryExtractionPlan,
+    MessageOrigin,
     PushPayload,
     PushSubscription,
+    StandingMemory,
     TimelineItem,
     TimelineKind,
 )
+from my_agents.shell.embeddings import EmbeddingProvider
 from my_agents.shell.engine import CharacterEngine
 from my_agents.shell.llm import ChatReply
 from my_agents.shell.logger import IAppLogger, LogEntry
+from my_agents.shell.memory_index import MemoryIndex
+from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import ProactiveDeliverer
-from my_agents.shell.server import (
-    MAX_BODY_BYTES,
-    create_app,
-    main,
-    serve,
-)
+from my_agents.shell.server import MAX_BODY_BYTES, create_app, main, serve
 from my_agents.shell.settings import load_settings
 from my_agents.shell.store import Store
 
@@ -79,27 +81,46 @@ _CONTEXT_KEYS = {
     "epoch",
     "stable_prefix",
     "stable_prefix_sha256",
-    "dynamic_section",
+    "rolling_summary",
+    "compacted_until_message_id",
+    "turn_context",
     "event_section",
+    "recalled_chunks",
+    "budget",
     "omitted_events",
     "counts",
-    "memory_chars",
+}
+
+_BUDGET_KEYS = {
+    "stable_tokens",
+    "summary_tokens",
+    "history_tokens",
+    "turn_context_tokens",
+    "user_message_tokens",
+    "total_tokens",
+    "budget_tokens",
 }
 
 _MEMORY_KEYS = {
-    "conversation_id",
-    "user",
-    "relationship",
-    "arc",
-    "chars",
-    "counts",
+    "soul_name",
+    "user_md",
+    "memory_md",
+    "proactive_preferences_md",
+    "core_chars",
+    "core_max_chars",
+    "indexed_files",
+    "indexed_chunks",
+    "embedding_model",
 }
 
 _COUNT_KEYS = {"messages", "events"}
 
+_STREAM_NAME = "_stream"
+
 _ENV = {
     "LLM_MODEL": "gpt-4o-mini",
     "LLM_API_KEY": "sk-test-key",
+    "EMBEDDING_MODEL": "text-embedding-3-small",
     "DATA_DIR": "/tmp/my-agents-server-test",
 }
 
@@ -131,12 +152,24 @@ class _SpyLogger(IAppLogger):
         self.closed = True
 
 
+class _FakeEmbeddings:
+    @property
+    def model(self) -> str:
+        return "fake-embed"
+
+    async def embed(
+        self, texts: Sequence[str]
+    ) -> Result[tuple[tuple[float, ...], ...], AppError]:
+        return Ok(tuple((float(len(text)), 1.0) for text in texts))
+
+    async def aclose(self) -> None:
+        return None
+
+
 class _FakeLlm:
     def __init__(self) -> None:
         self.start_result: Result[None, AppError] = Ok(None)
-        self.chat_result: Result[ChatReply, AppError] = Ok(
-            ChatReply("server reply", ())
-        )
+        self.chat_result: Result[ChatReply, AppError] = Ok(ChatReply("server reply"))
         self.eval_result: Result[EventDecision, AppError] = Ok(
             EventDecision(
                 action=EventAction.NOTE, message="", note="noted", reason="info"
@@ -153,17 +186,41 @@ class _FakeLlm:
         self,
         conversation_id: str,
         user_text: str,
-        history: Sequence[ChatMessage],
         context: AssembledContext,
     ) -> Result[ChatReply, AppError]:
-        del conversation_id, user_text, history, context
+        del conversation_id, user_text, context
         return self.chat_result
 
     async def evaluate_event(
-        self, envelope: EventEnvelope, stable_prefix: str
+        self,
+        envelope: EventEnvelope,
+        stable_prefix: str,
+        proactive_preferences_md: str,
     ) -> Result[EventDecision, AppError]:
-        del envelope, stable_prefix
+        del envelope, stable_prefix, proactive_preferences_md
         return self.eval_result
+
+    async def extract_memories(
+        self,
+        *,
+        user_text: str,
+        assistant_text: str | None,
+        standing: StandingMemory,
+        note_index: str,
+        now: datetime,
+        tz,
+    ) -> Result[MemoryExtractionPlan, AppError]:
+        del user_text, assistant_text, standing, note_index, now, tz
+        return Ok(MemoryExtractionPlan())
+
+    async def compact_history(
+        self,
+        *,
+        previous_summary: str,
+        messages: Sequence[ChatMessage],
+    ) -> Result[CompactionOutput, AppError]:
+        del previous_summary, messages
+        return Ok(CompactionOutput(summary="compacted"))
 
 
 class _KeyDeliverer:
@@ -186,11 +243,10 @@ class _FaultStore(Store):
     def __init__(
         self,
         db_path: Path,
-        memory_path: Path,
         *,
         failures: dict[str, AppError] | None = None,
     ) -> None:
-        super().__init__(db_path, memory_path)
+        super().__init__(db_path)
         self.failures: dict[str, AppError] = dict(failures or {})
 
     def get_event(self, event_id: str) -> Result[EventRecord | None, AppError]:
@@ -227,23 +283,87 @@ class _FaultStore(Store):
             return Err(failure)
         return super().reset_conversation(conversation_id)
 
+    def list_memory_audit(
+        self, *, limit: int = 50
+    ) -> Result[tuple[MemoryAuditRecord, ...], AppError]:
+        failure = self.failures.get("list_memory_audit")
+        if failure is not None:
+            return Err(failure)
+        return super().list_memory_audit(limit=limit)
 
-def _build_engine(tmp_path: Path, *, deliverer: ProactiveDeliverer | None = None):
-    settings = load_settings(env={"DATA_DIR": str(tmp_path)})
-    assert isinstance(settings, Ok)
-    store = _FaultStore(settings.value.db_path, settings.value.core_memory_path)
+
+class _FaultWorkspace(MemoryWorkspace):
+    def __init__(self, root: Path, *, error: AppError | None = None) -> None:
+        super().__init__(root)
+        self.error = error
+        self.fail_at: int | None = None
+        self.calls = 0
+
+    def read_standing(self) -> Result[StandingMemory, AppError]:
+        self.calls += 1
+        if self.fail_at == self.calls and self.error is not None:
+            return Err(self.error)
+        return super().read_standing()
+
+
+class _FaultIndex(MemoryIndex):
+    def __init__(self, db_path: Path, *, error: AppError | None = None) -> None:
+        super().__init__(db_path)
+        self.error = error
+
+    async def rebuild(
+        self,
+        workspace: MemoryWorkspace,
+        embeddings: EmbeddingProvider,
+        *,
+        tz,
+        now: datetime,
+    ) -> Result[IndexSyncStats, AppError]:
+        del workspace, embeddings, tz, now
+        if self.error is not None:
+            return Err(self.error)
+        return Ok(IndexSyncStats(1, 2, 2))
+
+
+def _settings(tmp_path: Path):
+    loaded = load_settings(
+        env={
+            "DATA_DIR": str(tmp_path),
+            "PROACTIVE_QUIET_HOURS_START_UTC": "0",
+            "PROACTIVE_QUIET_HOURS_END_UTC": "0",
+            "PROACTIVE_USER_ACTIVE_MINUTES": "0",
+        }
+    )
+    assert isinstance(loaded, Ok)
+    return loaded.value
+
+
+def _build_engine(
+    tmp_path: Path,
+    *,
+    deliverer: ProactiveDeliverer | None = None,
+    store: _FaultStore | None = None,
+    workspace: MemoryWorkspace | None = None,
+    index: MemoryIndex | None = None,
+):
+    settings = _settings(tmp_path)
+    resolved_store = store or _FaultStore(settings.db_path)
+    resolved_workspace = workspace or MemoryWorkspace(settings.memory_dir)
+    resolved_index = index or MemoryIndex(settings.memory_index_path)
     llm = _FakeLlm()
     logger = _SpyLogger()
     engine = CharacterEngine(
-        store,
+        resolved_store,
+        resolved_workspace,
+        resolved_index,
+        _FakeEmbeddings(),
         llm,
-        settings.value,
-        DEFAULT_PERSONA,
+        settings,
         logger,
         clock=lambda: datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
         deliverer=deliverer,
     )
-    return engine, store, llm, logger
+    return engine, resolved_store, llm, logger
 
 
 def _assert_error(
@@ -266,11 +386,6 @@ def test_health_index_events_chat_timeline_context_memory_and_reset(
     tmp_path: Path,
 ) -> None:
     engine, store, _llm, _logger = _build_engine(tmp_path)
-    assert isinstance(
-        store.update_memory(lambda _blocks: Ok(MemoryBlocks(user="green tea"))),
-        Ok,
-    )
-
     with TestClient(create_app(engine)) as client:
         assert client.get("/health").json() == {"status": "ok", "service": "my-agents"}
         index = client.get("/")
@@ -303,6 +418,7 @@ def test_health_index_events_chat_timeline_context_memory_and_reset(
         assert chat_res.status_code == HTTPStatus.OK
         assert chat_res.json()["reply"] == "server reply"
         assert chat_res.json()["conversation_id"] == "default"
+        assert chat_res.json()["recalled_chunk_ids"] == []
 
         default_chat = client.post(
             "/chat", json={"message": "hello", "conversation_id": 123}
@@ -344,12 +460,14 @@ def test_health_index_events_chat_timeline_context_memory_and_reset(
         ctx = client.get("/context").json()
         assert set(ctx) == _CONTEXT_KEYS
         assert set(ctx["counts"]) == _COUNT_KEYS
+        assert set(ctx["budget"]) == _BUDGET_KEYS
         assert ctx["counts"]["events"] == 2
+        assert ctx["recalled_chunks"] == []
         mem = client.get("/memory").json()
         assert set(mem) == _MEMORY_KEYS
-        assert set(mem["counts"]) == _COUNT_KEYS
-        assert mem["user"] == "green tea"
-        assert mem["chars"] == len("green tea")
+        assert mem["soul_name"] == "Sora"
+        assert mem["core_max_chars"] == 4096
+        assert mem["indexed_files"] >= 3
 
         detail = client.get(f"/events/{event_id}")
         assert detail.status_code == HTTPStatus.OK
@@ -373,6 +491,29 @@ def test_health_index_events_chat_timeline_context_memory_and_reset(
         )
         store.failures.clear()
 
+        reindex = client.post("/memory/reindex")
+        assert reindex.status_code == HTTPStatus.OK
+        assert set(reindex.json()) == {
+            "indexed_files",
+            "indexed_chunks",
+            "embedded_chunks",
+        }
+        audit = client.get("/memory/audit")
+        assert audit.status_code == HTTPStatus.OK
+        assert audit.json() == {"items": []}
+        audit_zero = client.get("/memory/audit?limit=0")
+        assert audit_zero.json() == {"items": []}
+        _assert_error(
+            client.get("/memory/audit?limit=bad"),
+            status=HTTPStatus.BAD_REQUEST,
+            error="invalid_limit",
+        )
+        _assert_error(
+            client.post("/memory/reindex", content=b"x" * (MAX_BODY_BYTES + 1)),
+            status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            error="payload_too_large",
+        )
+
         store.failures["reset_conversation"] = AppError(
             AppErrorKind.STORAGE, "reset failed"
         )
@@ -384,6 +525,50 @@ def test_health_index_events_chat_timeline_context_memory_and_reset(
         reset = client.post("/reset")
         assert reset.status_code == HTTPStatus.OK
         assert reset.json()["deleted_messages"] == 4
+
+
+def test_memory_and_audit_endpoint_errors(tmp_path: Path) -> None:
+    standing_error = AppError(AppErrorKind.STORAGE, "standing failed")
+    fault = _FaultWorkspace(tmp_path / "mem" / "memory", error=standing_error)
+    engine, _store, _llm, _logger = _build_engine(tmp_path / "mem", workspace=fault)
+    fault.fail_at = 2
+    with TestClient(create_app(engine)) as client:
+        _assert_error(
+            client.get("/memory"),
+            status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            error="storage",
+            message_contains="standing failed",
+        )
+
+    audit_store = _FaultStore(
+        tmp_path / "audit" / "state.db",
+        failures={"list_memory_audit": AppError(AppErrorKind.STORAGE, "audit failed")},
+    )
+    audit_engine, _store, _llm, _logger = _build_engine(
+        tmp_path / "audit", store=audit_store
+    )
+    with TestClient(create_app(audit_engine)) as client:
+        _assert_error(
+            client.get("/memory/audit"),
+            status=HTTPStatus.INTERNAL_SERVER_ERROR,
+            error="storage",
+            message_contains="audit failed",
+        )
+
+    reindex_engine, _store, _llm, _logger = _build_engine(
+        tmp_path / "reindex",
+        index=_FaultIndex(
+            tmp_path / "reindex" / "memory_index.db",
+            error=AppError(AppErrorKind.LLM, "reindex failed"),
+        ),
+    )
+    with TestClient(create_app(reindex_engine)) as client:
+        _assert_error(
+            client.post("/memory/reindex"),
+            status=HTTPStatus.BAD_GATEWAY,
+            error="llm",
+            message_contains="reindex failed",
+        )
 
 
 def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -> None:
@@ -532,46 +717,83 @@ def test_lifespan_start_failure_logs_and_serve_delegates_to_uvicorn(
     assert calls[0][1:] == ("127.0.0.1", 8123, "warning", 5)
 
 
-def test_main_reports_settings_persona_and_engine_failures(
-    tmp_path: Path, capsys
-) -> None:
+def test_main_reports_settings_and_engine_failures(tmp_path: Path, capsys) -> None:
     assert main(env={"SERVER_PORT": "bad"}) == 1
     assert "SERVER_PORT" in capsys.readouterr().err
 
-    missing_persona = tmp_path / "missing.json"
+    assert main(env={**_ENV, "DATA_DIR": str(tmp_path), "EMBEDDING_MODEL": ""}) == 1
+    assert "EMBEDDING_MODEL is required" in capsys.readouterr().err
+
     assert (
         main(
             env={
                 **_ENV,
                 "DATA_DIR": str(tmp_path),
-                "PERSONA_PATH": str(missing_persona),
-            },
+                "LLM_API_KEY": "",
+                "EMBEDDING_API_KEY": "",
+            }
         )
         == 1
     )
-    assert "Cannot read persona" in capsys.readouterr().err
+    assert "EMBEDDING_API_KEY or LLM_API_KEY" in capsys.readouterr().err
 
-    bad_persona = tmp_path / "persona.json"
-    bad_persona.write_text("[]", encoding="utf-8")
     assert (
         main(
             env={
                 **_ENV,
                 "DATA_DIR": str(tmp_path),
-                "PERSONA_PATH": str(bad_persona),
+                "LLM_API_KEY": "",
+                "EMBEDDING_API_KEY": "embed-key",
+            }
+        )
+        == 1
+    )
+    assert "LLM_API_KEY is required" in capsys.readouterr().err
+
+    assert (
+        main(
+            env={
+                **_ENV,
+                "DATA_DIR": str(tmp_path),
+                "LLM_API_KEY": "k",
+                "MCP_SERVERS_JSON": "{",
+            }
+        )
+        == 1
+    )
+    assert "MCP_SERVERS_JSON" in capsys.readouterr().err
+
+
+def test_main_reports_invalid_soul_and_push_configuration(
+    tmp_path: Path, capsys
+) -> None:
+    bad_root = tmp_path / "bad-soul" / "memory"
+    bad_root.mkdir(parents=True)
+    (bad_root / "SOUL.md").write_text("No heading\n", encoding="utf-8")
+    assert main(env={**_ENV, "DATA_DIR": str(tmp_path / "bad-soul")}) == 1
+    assert "needs a '# <name>' heading" in capsys.readouterr().err
+
+    assert (
+        main(
+            env={
+                **_ENV,
+                "DATA_DIR": str(tmp_path),
+                "VAPID_SUBJECT": "mailto:ops@example.com",
             },
         )
         == 1
     )
-    assert "Persona must be a JSON object." in capsys.readouterr().err
-
-    assert main(env={**_ENV, "DATA_DIR": str(tmp_path), "LLM_API_KEY": ""}) == 1
-    assert "LLM_API_KEY is required." in capsys.readouterr().err
+    assert "VAPID_PRIVATE_KEY is required" in capsys.readouterr().err
 
 
-def test_main_reports_log_path_open_failure(tmp_path: Path, capsys) -> None:
+def test_main_reports_log_path_and_memory_init_failure(tmp_path: Path, capsys) -> None:
     assert main(env={**_ENV, "DATA_DIR": str(tmp_path), "LOG_PATH": str(tmp_path)}) == 1
     assert "Error: cannot open log file:" in capsys.readouterr().err
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    assert main(env={**_ENV, "DATA_DIR": str(blocker)}) == 1
+    assert "Cannot initialize memory directory" in capsys.readouterr().err
 
 
 def test_main_uses_log_path_and_starts_the_server(tmp_path: Path) -> None:
@@ -604,10 +826,12 @@ def test_main_uses_log_path_and_starts_the_server(tmp_path: Path) -> None:
     assert log_path.read_text(encoding="utf-8") == ""
 
 
-def test_main_uses_noop_logger_when_log_path_is_unset(
-    tmp_path: Path,
-) -> None:
-    with patch("my_agents.shell.server.serve"):
+def test_main_uses_noop_logger_and_default_web_dist(tmp_path: Path) -> None:
+    outputs: list[str] = []
+    with (
+        patch("my_agents.shell.server.serve"),
+        patch.object(Path, "is_file", return_value=True),
+    ):
         assert (
             main(
                 env={
@@ -616,24 +840,11 @@ def test_main_uses_noop_logger_when_log_path_is_unset(
                     "SERVER_HOST": "127.0.0.1",
                     "SERVER_PORT": "8123",
                 },
-                write_output=lambda _text: None,
+                write_output=outputs.append,
             )
             == 0
         )
-
-
-def test_main_reports_push_configuration_failure(tmp_path: Path, capsys) -> None:
-    assert (
-        main(
-            env={
-                **_ENV,
-                "DATA_DIR": str(tmp_path),
-                "VAPID_SUBJECT": "mailto:ops@example.com",
-            },
-        )
-        == 1
-    )
-    assert "VAPID_PRIVATE_KEY is required" in capsys.readouterr().err
+    assert outputs == ["my-agents listening on http://127.0.0.1:8123"]
 
 
 def test_main_uses_process_environment_when_env_is_omitted(
@@ -1052,8 +1263,7 @@ class _ScriptedEngine(CharacterEngine):
 @pytest.mark.anyio
 async def test_stream_helper_deduplicates_replay_and_handles_errors() -> None:
     server_module = importlib.import_module("my_agents.shell.server")
-    stream_name = "_stream"
-    stream_fn = getattr(server_module, stream_name)
+    stream_fn = getattr(server_module, _STREAM_NAME)
     now = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
     first = TimelineItem(
         TimelineKind.TURN,
@@ -1106,8 +1316,7 @@ async def test_stream_helper_deduplicates_replay_and_handles_errors() -> None:
 @pytest.mark.anyio
 async def test_stream_helper_skips_equal_and_marks_late_events_without_id() -> None:
     server_module = importlib.import_module("my_agents.shell.server")
-    stream_name = "_stream"
-    stream_fn = getattr(server_module, stream_name)
+    stream_fn = getattr(server_module, _STREAM_NAME)
     now = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
     first = TimelineItem(
         TimelineKind.TURN,
@@ -1147,7 +1356,7 @@ def test_conversation_id_validation_across_routes(tmp_path: Path) -> None:
     bad_values = ("x" * 129, "bad\x01id", "bad\x7fid")
     with TestClient(create_app(engine)) as client:
         for value in bad_values:
-            for path in ("/timeline", "/context", "/memory"):
+            for path in ("/timeline", "/context"):
                 response = client.get(path, params={"conversation_id": value})
                 assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
                 assert response.json() == {"error": "invalid_conversation_id"}
@@ -1178,3 +1387,28 @@ def test_conversation_id_validation_across_routes(tmp_path: Path) -> None:
             "/chat", json={"message": "hi", "conversation_id": 123}
         )
         assert defaulted_chat.json()["conversation_id"] == "default"
+
+
+def test_event_worker_publishes_to_timeline(tmp_path: Path) -> None:
+    engine, _store, llm, _logger = _build_engine(tmp_path / "worker")
+    llm.eval_result = Ok(
+        EventDecision(
+            action=EventAction.SPEAK,
+            message="notice",
+            note="urgent",
+            reason="important",
+        )
+    )
+    with TestClient(create_app(engine)) as client:
+        accepted = client.post(
+            "/events", json={"name": "alarm.high", "idempotency_key": "worker-1"}
+        )
+        assert accepted.status_code == HTTPStatus.ACCEPTED
+        event_id = accepted.json()["event_id"]
+        time.sleep(0.2)
+        detail = client.get(f"/events/{event_id}")
+        assert detail.status_code == HTTPStatus.OK
+        assert detail.json()["action"] == "speak"
+        timeline = client.get("/timeline").json()["items"]
+        assert any(item["origin"] == "proactive" for item in timeline)
+    assert MessageOrigin.PROACTIVE.value == "proactive"

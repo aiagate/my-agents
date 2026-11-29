@@ -2,17 +2,24 @@
 
 ## Sub-features
 
-- `POST /chat` に `{conversation_id, message}` を送ると 1 応答が返る。
+- `POST /chat` に `{conversation_id, message}` を送ると 1 応答が返る。応答は
+  `conversation_id` / `reply` / `message_id` / `surfaced_event_ids` /
+  `recalled_chunk_ids` を持つ。
 - ユーザー発話と応答が `messages` テーブルに保存され、次回の履歴に載る。
-- 実行には `LLM_MODEL` / `LLM_API_KEY`（既定 `LLM_BASE_URL=https://api.openai.com/v1`）を使う。
+- 実行には `LLM_MODEL` / `LLM_API_KEY`（既定 `LLM_BASE_URL=https://api.openai.com/v1`）と
+  埋め込み設定を使う。`EMBEDDING_MODEL` が無いと起動できない。
 - `surfaced_event_ids` は実際に `event_section` へ描画した未処理 `note` の id だけを返す。
   5 件・2400 文字を超えて描画しなかった分は `surfaced_at` を付けず、`GET /context` の
   `omitted_events` に数えて翌ターンへ繰り越す。
+- `recalled_chunk_ids` は Pre-turn Push で文脈に載せた記憶チャンクの id を返す。
+  索引が空なら空配列になる。
 - `conversation_id` は 1〜128 文字で制御文字を含まない。違反は 422
   `invalid_conversation_id`。
-- 未処理の `note` イベント文脈（`event_section`）がある間は `update_core_memory`
-  ツールを公開しない（イベント由来の記憶汚染を防ぐ）。`SPEAK` 済みイベントは文脈に
-  再合流しないため、記憶更新を恒久的に妨げない。
+- チャット用ツールは `read_event` / `memory_list` / `memory_search` / `memory_grep` /
+  `memory_read` の 5 つの読み取り専用ツールだけである。`update_core_memory` は存在
+  しない。記憶の更新はターン後の Trusted Pipeline が行う。
+- 外部イベントを文脈に含むターンでもツール一覧は変わらない。記憶抽出は
+  ユーザーメッセージだけを信頼し、アシスタントの返答を除外する。
 
 ## How to get to it (user POV)
 
@@ -33,21 +40,24 @@ curl -s -X POST "http://127.0.0.1:$SERVER_PORT/chat" \
   -H 'content-type: application/json' \
   -d '{"message":"こんにちは。このサーバが何をするものか一文で答えて。"}'
 curl -s "http://127.0.0.1:$SERVER_PORT/timeline?conversation_id=default"
+curl -s "http://127.0.0.1:$SERVER_PORT/context?conversation_id=default"
 kill -INT "$pid"
 wait "$pid"    # 0
 ```
 
-`reply` が空でないこと、`/timeline` に user / assistant の 2 件が載ることを
-証跡にする。
+`reply` が空でないこと、`/timeline` に user / reply の 2 件が載ること、
+`/context` の `budget.total_tokens` が `budget_tokens` 以下であることを証跡にする。
 
 ## Gotchas
 
 - `LLM_API_KEY` または `LLM_MODEL` が未設定だと、設定ロード自体は成功した後に
   engine 初期化で `Error:` を出して exit 1 になる（error-evidence.md）。
+- `EMBEDDING_MODEL` も起動時必須。`EMBEDDING_API_KEY` を省略すると `LLM_API_KEY` を
+  使うが、別プロバイダなら明示する。
+- 埋め込み API が失敗すると `/chat` は 502 を返す。FTS5 だけのフォールバックはない。
 - 検証では `DATA_DIR` を必ず tmp に向ける。既定の `./data` は使わない。
 - 証明対象は「`reply` が空でない・stderr に Error が出ない・`/timeline` に
   メッセージが残る」で、応答品質は判定しない。
-- モデル失敗時は `/chat` が 502 と `{error, message}` を返す。失敗と回復を
-  決定的に検証したい場合は単体テストまたは `backend/tools/e2e_event_chat.py` を使う。
-- 未処理の `note` イベント文脈のある会話では `update_core_memory` が公開されない。
-  記憶更新の検証はイベントのない会話で行う。
+- 記憶保存は `/chat` の応答では完了しない。ターン後の非同期抽出を待つため、
+  保存確認は `GET /memory` または `GET /memory/audit` をポーリングする
+  （core-memory.md）。

@@ -1,7 +1,8 @@
-import json
 from collections.abc import Mapping
+from datetime import tzinfo as TzInfo
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import dotenv_values
 from flow_res import Err, Ok, Result
@@ -10,15 +11,15 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
-    StrictStr,
     ValidationError,
+    field_validator,
+    model_validator,
 )
 
 from my_agents.core.types import (
-    DEFAULT_PERSONA,
     AppError,
     AppErrorKind,
-    CharacterPersona,
+    ContextBudget,
     ProactivePolicy,
     SecretStr,
 )
@@ -70,10 +71,14 @@ class Settings(BaseModel):
     llm_model: Annotated[str | None, BeforeValidator(_blank_to_none)] = None
     llm_base_url: Annotated[str, BeforeValidator(_llm_base_url)] = DEFAULT_LLM_BASE_URL
     llm_api_key: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = None
+    embedding_model: Annotated[str | None, BeforeValidator(_blank_to_none)] = None
+    embedding_base_url: Annotated[str | None, BeforeValidator(_blank_to_none)] = None
+    embedding_api_key: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = (
+        None
+    )
     data_dir: Annotated[Path, BeforeValidator(_data_dir)] = Field(
         default_factory=_default_data_dir
     )
-    persona_path: Annotated[Path | None, BeforeValidator(_optional_path)] = None
     mcp_servers_json: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = (
         None
     )
@@ -83,7 +88,11 @@ class Settings(BaseModel):
     proactive_quiet_hours_start_utc: Annotated[int, Field(ge=0, le=23)] = 22
     proactive_quiet_hours_end_utc: Annotated[int, Field(ge=0, le=23)] = 7
     proactive_user_active_minutes: Annotated[int, Field(ge=0)] = 10
-    recent_messages_limit: Annotated[int, Field(gt=0)] = 30
+    prompt_timezone: str = "Asia/Tokyo"
+    context_input_budget_tokens: Annotated[int, Field(gt=0)] = 16000
+    compaction_trigger_tokens: Annotated[int, Field(gt=0)] = 6000
+    recall_token_budget: Annotated[int, Field(gt=0)] = 1500
+    core_memory_max_chars: Annotated[int, Field(gt=0)] = 4096
     log_path: Annotated[Path | None, BeforeValidator(_optional_path)] = None
     web_dist_dir: Annotated[Path | None, BeforeValidator(_optional_path)] = None
     vapid_private_key: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = (
@@ -91,13 +100,62 @@ class Settings(BaseModel):
     )
     vapid_subject: Annotated[str | None, BeforeValidator(_blank_to_none)] = None
 
+    @field_validator("prompt_timezone")
+    @classmethod
+    def _validate_prompt_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Unknown IANA timezone: {value!r}") from exc
+        return value
+
+    @model_validator(mode="after")
+    def _validate_budgets(self) -> Self:
+        if self.compaction_trigger_tokens >= self.context_input_budget_tokens:
+            raise ValueError(
+                "COMPACTION_TRIGGER_TOKENS must be less than "
+                "CONTEXT_INPUT_BUDGET_TOKENS."
+            )
+        if self.recall_token_budget >= self.context_input_budget_tokens:
+            raise ValueError(
+                "RECALL_TOKEN_BUDGET must be less than CONTEXT_INPUT_BUDGET_TOKENS."
+            )
+        return self
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "state.db"
 
     @property
-    def core_memory_path(self) -> Path:
-        return self.data_dir / "core.md"
+    def memory_index_path(self) -> Path:
+        return self.data_dir / "memory_index.db"
+
+    @property
+    def memory_dir(self) -> Path:
+        return self.data_dir / "memory"
+
+    @property
+    def resolved_embedding_base_url(self) -> str:
+        return self.embedding_base_url or self.llm_base_url
+
+    @property
+    def resolved_embedding_api_key(self) -> SecretStr | None:
+        if self.embedding_api_key is not None:
+            return self.embedding_api_key
+        return self.llm_api_key
+
+    @property
+    def tzinfo(self) -> TzInfo:
+        return ZoneInfo(self.prompt_timezone)
+
+    @property
+    def context_budget(self) -> ContextBudget:
+        return ContextBudget(
+            self.context_input_budget_tokens,
+            self.compaction_trigger_tokens,
+            self.recall_token_budget,
+            self.core_memory_max_chars,
+        )
 
     @property
     def proactive_policy(self) -> ProactivePolicy:
@@ -143,54 +201,3 @@ def load_settings(
             location = ".".join(str(part) for part in error["loc"]) or "settings"
             messages.append(f"Invalid setting '{location}': {error['msg']}")
         return Err(AppError(AppErrorKind.VALIDATION, "; ".join(messages)))
-
-
-class _PersonaInput(BaseModel):
-    model_config = ConfigDict(extra="ignore", frozen=True)
-
-    name: StrictStr | None = None
-    introduction: StrictStr | None = None
-    dialogue_policy: StrictStr | None = None
-    boundaries: StrictStr | None = None
-
-
-def load_persona(path: Path | None) -> Result[CharacterPersona, AppError]:
-    if path is None:
-        return Ok(DEFAULT_PERSONA)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        return Err(AppError(AppErrorKind.VALIDATION, f"Cannot read persona: {exc}"))
-    if not isinstance(data, dict):
-        return Err(AppError(AppErrorKind.VALIDATION, "Persona must be a JSON object."))
-    try:
-        parsed = _PersonaInput.model_validate(data)
-    except ValidationError as exc:
-        first = exc.errors()[0]
-        location = ".".join(str(part) for part in first["loc"]) or "persona"
-        return Err(
-            AppError(
-                AppErrorKind.VALIDATION,
-                f"Invalid persona field '{location}': {first['msg']}",
-            )
-        )
-    return Ok(
-        CharacterPersona(
-            name=DEFAULT_PERSONA.name if parsed.name is None else parsed.name,
-            introduction=(
-                DEFAULT_PERSONA.introduction
-                if parsed.introduction is None
-                else parsed.introduction
-            ),
-            dialogue_policy=(
-                DEFAULT_PERSONA.dialogue_policy
-                if parsed.dialogue_policy is None
-                else parsed.dialogue_policy
-            ),
-            boundaries=(
-                DEFAULT_PERSONA.boundaries
-                if parsed.boundaries is None
-                else parsed.boundaries
-            ),
-        )
-    )

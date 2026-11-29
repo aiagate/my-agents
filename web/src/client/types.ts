@@ -32,7 +32,7 @@ export interface ChatResponse {
   reply: string;
   message_id: string;
   surfaced_event_ids: string[];
-  memory_updates: string[];
+  recalled_chunk_ids: string[];
 }
 export type ConnectionStatus = "connecting" | "live" | "reconnecting" | "offline";
 export interface ConversationListResponse {

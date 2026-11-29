@@ -37,15 +37,13 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
-from my_agents.core.memory import memory_char_count
 from my_agents.core.types import (
     AppError,
     AppErrorKind,
-    CharacterPersona,
-    MemorySnapshot,
     PushSubscription,
     TimelineItem,
 )
+from my_agents.shell.embeddings import OpenAIEmbeddingProvider
 from my_agents.shell.engine import CharacterEngine
 from my_agents.shell.llm import Llm, static_secrets
 from my_agents.shell.logger import (
@@ -57,8 +55,10 @@ from my_agents.shell.logger import (
     write_stderr,
     write_stdout,
 )
+from my_agents.shell.memory_index import MemoryIndex
+from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import WebPushDeliverer
-from my_agents.shell.settings import Settings, load_persona, load_settings
+from my_agents.shell.settings import Settings, load_settings
 from my_agents.shell.store import Store
 
 MAX_BODY_BYTES = 64 * 1024
@@ -108,16 +108,6 @@ def _to_json(value: object) -> object:
             return value.isoformat()
         case StrEnum():
             return value.value
-        case MemorySnapshot():
-            blocks = value.blocks
-            return {
-                "conversation_id": value.conversation_id,
-                "user": blocks.user,
-                "relationship": blocks.relationship,
-                "arc": blocks.arc,
-                "chars": memory_char_count(blocks),
-                "counts": _to_json(value.counts),
-            }
         case _ if is_dataclass(value):
             return {
                 field.name: _to_json(getattr(value, field.name))
@@ -446,17 +436,24 @@ def create_app(
             return JSONResponse({"error": "not_found"}, status_code=404)
         return JSONResponse(_to_json(result.value))
 
-    async def memory(request: Request) -> Response:
-        conversation_id = _valid_conversation_id(
-            request.query_params.get("conversation_id", "default")
-        )
-        if conversation_id is None:
-            return _invalid_conversation()
-        result = await asyncio.to_thread(
-            engine.get_memory_snapshot,
-            conversation_id,
-        )
+    async def memory(_request: Request) -> Response:
+        result = await asyncio.to_thread(engine.get_memory_snapshot)
         return _ok(result)
+
+    async def memory_reindex(request: Request) -> Response:
+        guarded = await _guard(request)
+        if isinstance(guarded, JSONResponse):
+            return guarded
+        result = await engine.reindex_memory()
+        return _ok(result)
+
+    async def memory_audit(request: Request) -> Response:
+        try:
+            limit = int(request.query_params.get("limit", "50"))
+        except ValueError:
+            return JSONResponse({"error": "invalid_limit"}, status_code=400)
+        result = await asyncio.to_thread(engine.list_memory_audit, limit=limit)
+        return _collection("items", result)
 
     async def reset(request: Request) -> Response:
         guarded = await _guard(request)
@@ -549,6 +546,8 @@ def create_app(
         Route("/context", context, methods=["GET"]),
         Route("/events/{event_id}", event_detail, methods=["GET"]),
         Route("/memory", memory, methods=["GET"]),
+        Route("/memory/reindex", memory_reindex, methods=["POST"]),
+        Route("/memory/audit", memory_audit, methods=["GET"]),
         Route("/reset", reset, methods=["POST"]),
         Route("/push/vapid-public-key", vapid_public_key, methods=["GET"]),
         Route("/push/subscriptions", subscribe_push, methods=["POST"]),
@@ -622,14 +621,32 @@ def _web_dist_dir(settings: Settings) -> Path | None:
 
 def _engine(
     settings: Settings,
-    persona: CharacterPersona,
     logger: IAppLogger,
     *,
     base_env: Mapping[str, str],
     redactions: Sequence[SecretStr] = (),
 ) -> CharacterEngine:
-    store = Store(settings.db_path, settings.core_memory_path)
-    llm = Llm.from_settings(settings, store=store, logger=logger, base_env=base_env)
+    store = Store(settings.db_path)
+    workspace = MemoryWorkspace(settings.memory_dir)
+    initialized = workspace.ensure_initialized()
+    if is_err(initialized):
+        raise RuntimeError(initialized.error.message)
+    standing = workspace.read_standing()
+    if is_err(standing):
+        raise RuntimeError(standing.error.message)
+    memory_index = MemoryIndex(settings.memory_index_path)
+    embeddings = OpenAIEmbeddingProvider.from_settings(settings, redactions=redactions)
+    if is_err(embeddings):
+        raise RuntimeError(embeddings.error.message)
+    llm = Llm.from_settings(
+        settings,
+        store=store,
+        workspace=workspace,
+        memory_index=memory_index,
+        embeddings=embeddings.value,
+        logger=logger,
+        base_env=base_env,
+    )
     if is_err(llm):
         raise RuntimeError(llm.error.message)
     deliverer = WebPushDeliverer.from_settings(settings, store=store, logger=logger)
@@ -637,9 +654,11 @@ def _engine(
         raise RuntimeError(deliverer.error.message)
     return CharacterEngine(
         store,
+        workspace,
+        memory_index,
+        embeddings.value,
         llm.value,
         settings,
-        persona,
         logger,
         deliverer=deliverer.value,
         redactions=redactions,
@@ -659,18 +678,16 @@ def run_server(
         return 1
     settings = loaded.value
     redactions = static_secrets(settings)
+    resolved_embedding_key = settings.resolved_embedding_api_key
+    if resolved_embedding_key is not None:
+        redactions = (*redactions, resolved_embedding_key)
     logger = _try_logger(settings.log_path, write_error, redactions=redactions)
     if logger is None:
         return 1
     try:
-        persona = load_persona(settings.persona_path)
-        if is_err(persona):
-            write_error(f"Error: {persona.error.message}")
-            return 1
         try:
             engine = _engine(
                 settings,
-                persona.value,
                 logger,
                 base_env=resolved_env,
                 redactions=redactions,

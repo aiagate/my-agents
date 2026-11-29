@@ -22,6 +22,7 @@ _CORE_PURE_MODULES = frozenset(
         "json",
         "math",
         "operator",
+        "posixpath",
         "re",
         "types",
         "typing",

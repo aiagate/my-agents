@@ -131,7 +131,7 @@ def _deliverer(
         VAPID_PRIVATE_KEY=private_key or _vapid_private(),
         VAPID_SUBJECT=subject,
     )
-    store = Store(settings.db_path, settings.core_memory_path)
+    store = Store(settings.db_path)
     logger = _SpyLogger()
     result = WebPushDeliverer.from_settings(
         settings, store=store, logger=logger, http_client=client
@@ -176,7 +176,7 @@ async def test_noop_deliverer_and_default_client(tmp_path: Path) -> None:
     )
     configured = WebPushDeliverer.from_settings(
         settings,
-        store=Store(settings.db_path, settings.core_memory_path),
+        store=Store(settings.db_path),
         logger=_SpyLogger(),
     )
     assert isinstance(configured, Ok)
@@ -190,7 +190,7 @@ async def test_from_settings_returns_noop_when_unconfigured(tmp_path: Path) -> N
     settings = _settings(tmp_path)
     result = WebPushDeliverer.from_settings(
         settings,
-        store=Store(settings.db_path, settings.core_memory_path),
+        store=Store(settings.db_path),
         logger=_SpyLogger(),
     )
     assert isinstance(result, Ok)
@@ -228,7 +228,7 @@ def test_from_settings_rejects_partial_or_invalid_configuration(
     settings = _settings(tmp_path, **overrides)
     result = WebPushDeliverer.from_settings(
         settings,
-        store=Store(settings.db_path, settings.core_memory_path),
+        store=Store(settings.db_path),
         logger=_SpyLogger(),
     )
     error = assert_err(result, kind=AppErrorKind.VALIDATION, message_contains=message)
@@ -250,7 +250,7 @@ def test_from_settings_rejects_non_ec_material(tmp_path: Path) -> None:
     assert_err(
         WebPushDeliverer.from_settings(
             settings,
-            store=Store(settings.db_path, settings.core_memory_path),
+            store=Store(settings.db_path),
             logger=_SpyLogger(),
         ),
         kind=AppErrorKind.VALIDATION,
@@ -316,7 +316,7 @@ async def test_deliver_logs_subscription_read_failure(tmp_path: Path) -> None:
         VAPID_SUBJECT="mailto:ops@example.com",
     )
     calls = _Calls()
-    store = _FaultStore(settings.db_path, settings.core_memory_path)
+    store = _FaultStore(settings.db_path)
     result = WebPushDeliverer.from_settings(
         settings, store=store, logger=logger, http_client=_client(calls)
     )

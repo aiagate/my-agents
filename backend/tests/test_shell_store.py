@@ -1,4 +1,3 @@
-import errno
 import sqlite3
 import subprocess
 import sys
@@ -9,17 +8,20 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
-from flow_res import Err, Ok
+from flow_res import Ok
 
 from my_agents.core.types import (
-    AppError,
     AppErrorKind,
+    CompactionState,
     ConversationCounts,
     EventAction,
     EventDecision,
     EventRecord,
     EventStatus,
-    MemoryBlocks,
+    MemoryAccessStat,
+    MemoryAuditOp,
+    MemoryAuditRecord,
+    MemoryProvenance,
     MessageOrigin,
     ProactivePolicy,
     PushSubscription,
@@ -28,6 +30,16 @@ from my_agents.core.types import (
 )
 from my_agents.shell.store import CURRENT_SCHEMA_VERSION, Store
 from tests.helpers import assert_err
+
+_TABLES = {
+    "conversations",
+    "conversation_compactions",
+    "events",
+    "memory_access_stats",
+    "memory_audit_log",
+    "messages",
+    "push_subscriptions",
+}
 
 
 def _t(minutes: int = 0, *, days: int = 0) -> datetime:
@@ -61,6 +73,27 @@ def _record(
     )
 
 
+def _audit(
+    revision_id: str,
+    minutes: int = 0,
+    *,
+    op: MemoryAuditOp = MemoryAuditOp.APPEND,
+    provenance: MemoryProvenance = MemoryProvenance.USER_TURN,
+    source_turn_id: str | None = "turn_1",
+) -> MemoryAuditRecord:
+    return MemoryAuditRecord(
+        revision_id=revision_id,
+        target_path="MEMORY.md",
+        op=op,
+        before_text="",
+        after_text=f"- {revision_id}",
+        source_turn_id=source_turn_id,
+        provenance=provenance,
+        reason="test",
+        created_at=_t(minutes),
+    )
+
+
 _CONCURRENT_INIT_SCRIPT = """
 import sys
 from datetime import UTC, datetime
@@ -70,7 +103,7 @@ from flow_res import Ok
 
 from my_agents.shell.store import Store
 
-store = Store(Path(sys.argv[1]), Path(sys.argv[2]))
+store = Store(Path(sys.argv[1]))
 result = store.ensure_conversation("default", datetime(2026, 5, 1, tzinfo=UTC))
 if not isinstance(result, Ok):
     print(result.error.message, file=sys.stderr)
@@ -80,34 +113,33 @@ if not isinstance(result, Ok):
 
 def test_uninitialized_store_reads_empty_without_creating_files(tmp_path: Path) -> None:
     db_path = tmp_path / "missing.db"
-    mem_path = tmp_path / "core.md"
-    store = Store(db_path, mem_path)
+    store = Store(db_path)
 
     state = store.get_state("default")
-    msgs = store.recent_messages("default", limit=10)
+    msgs = store.uncompacted_messages("default")
+    filtered = store.uncompacted_messages("default", after_message_id="m-1")
     pending = store.list_pending_notes("default")
     timeline = store.list_timeline("default")
     event = store.get_event("evt_1")
     event_in = store.get_event_in("default", "evt_1")
     counts = store.counts("default")
-    memory = store.read_memory()
+    compaction = store.get_compaction("default")
+    stats = store.list_memory_access_stats()
+    audit = store.list_memory_audit()
 
     assert isinstance(state, Ok)
     assert state.value.epoch == 0
-    assert isinstance(msgs, Ok)
-    assert msgs.value == ()
+    assert msgs == Ok(())
+    assert filtered == Ok(())
     assert pending == Ok(((), 0))
     assert timeline == Ok(())
-    assert isinstance(event, Ok)
-    assert event.value is None
-    assert isinstance(event_in, Ok)
-    assert event_in.value is None
-    assert isinstance(counts, Ok)
-    assert counts.value == ConversationCounts(0, 0)
-    assert isinstance(memory, Ok)
-    assert memory.value == MemoryBlocks()
+    assert event == Ok(None)
+    assert event_in == Ok(None)
+    assert counts == Ok(ConversationCounts(0, 0))
+    assert compaction == Ok(None)
+    assert stats == Ok({})
+    assert audit == Ok(())
     assert not db_path.exists()
-    assert not mem_path.exists()
 
 
 def test_read_only_open_does_not_initialize_existing_empty_database(
@@ -115,7 +147,7 @@ def test_read_only_open_does_not_initialize_existing_empty_database(
 ) -> None:
     db_path = tmp_path / "empty.db"
     db_path.touch()
-    store = Store(db_path, tmp_path / "core.md")
+    store = Store(db_path)
 
     assert_err(
         store.get_state("default"),
@@ -130,7 +162,7 @@ def test_read_only_open_does_not_initialize_existing_empty_database(
 
 
 def test_store_messages_epochs_and_reset_isolation(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
     ensured = store.ensure_conversation("default", _t(0))
     assert isinstance(ensured, Ok)
     assert ensured.value.epoch == 0
@@ -139,31 +171,42 @@ def test_store_messages_epochs_and_reset_isolation(tmp_path: Path) -> None:
     assert isinstance(bumped, Ok)
     assert (bumped.value.epoch, bumped.value.last_user_activity_at) == (1, _t(1))
 
-    appended = store.append_messages(
+    committed = store.commit_turn(
         "default",
         (
             ("user", MessageOrigin.USER, "first", None),
             ("assistant", MessageOrigin.REPLY, "second", None),
             ("assistant", MessageOrigin.PROACTIVE, "third", "evt_1"),
         ),
-        _t(2),
+        now=_t(2),
     )
-    assert isinstance(appended, Ok)
-    assert len(appended.value) == 3
-    assert all(UUID(message.message_id).version == 7 for message in appended.value)
-    assert len({message.message_id for message in appended.value}) == 3
+    assert isinstance(committed, Ok)
+    assert len(committed.value) == 3
+    assert all(UUID(message.message_id).version == 7 for message in committed.value)
+    assert len({message.message_id for message in committed.value}) == 3
+    assert [message.content for message in committed.value] == [
+        "first",
+        "second",
+        "third",
+    ]
 
-    zero = store.recent_messages("default", limit=0)
-    assert isinstance(zero, Ok)
-    assert zero.value == ()
+    everything = store.uncompacted_messages("default")
+    assert isinstance(everything, Ok)
+    assert [message.content for message in everything.value] == [
+        "first",
+        "second",
+        "third",
+    ]
 
-    recent = store.recent_messages("default", limit=2)
-    assert isinstance(recent, Ok)
-    assert [m.content for m in recent.value] == ["second", "third"]
+    after_second = store.uncompacted_messages(
+        "default", after_message_id=committed.value[1].message_id
+    )
+    assert isinstance(after_second, Ok)
+    assert [message.content for message in after_second.value] == ["third"]
 
     assert isinstance(
-        store.append_messages(
-            "other", (("user", MessageOrigin.USER, "keep me", None),), _t(3)
+        store.commit_turn(
+            "other", (("user", MessageOrigin.USER, "keep me", None),), now=_t(3)
         ),
         Ok,
     )
@@ -174,20 +217,149 @@ def test_store_messages_epochs_and_reset_isolation(tmp_path: Path) -> None:
     assert isinstance(counts, Ok)
     assert counts.value == ConversationCounts(messages=3, events=1)
 
+    assert isinstance(
+        store.save_compaction(
+            CompactionState(
+                "default", "summary", committed.value[1].message_id, 2, _t(3)
+            )
+        ),
+        Ok,
+    )
+
     deleted = store.reset_conversation("default")
     assert isinstance(deleted, Ok)
     assert deleted.value == 3
 
     after_reset = store.get_state("default")
-    other_msgs = store.recent_messages("other", limit=10)
+    other_msgs = store.uncompacted_messages("other")
     assert isinstance(after_reset, Ok)
     assert (after_reset.value.epoch, after_reset.value.proactive_count_today) == (2, 0)
     assert isinstance(other_msgs, Ok)
     assert [m.content for m in other_msgs.value] == ["keep me"]
+    assert store.get_compaction("default") == Ok(None)
+
+
+def test_store_commit_turn_persists_messages_and_surfaces_events(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "state.db")
+    assert isinstance(store.insert_event(_record("evt_1", minutes=0)), Ok)
+    assert isinstance(store.insert_event(_record("evt_2", minutes=1)), Ok)
+
+    committed = store.commit_turn(
+        "default",
+        (("user", MessageOrigin.USER, "hello", None),),
+        surfaced_event_ids=("evt_1", "evt_2"),
+        now=_t(2),
+    )
+    assert isinstance(committed, Ok)
+    assert [message.content for message in committed.value] == ["hello"]
+    assert committed.value[0].created_at == _t(2)
+
+    surfaced = store.get_event("evt_1")
+    untouched = store.get_event("evt_2")
+    assert isinstance(surfaced, Ok)
+    assert isinstance(untouched, Ok)
+    assert surfaced.value is not None
+    assert untouched.value is not None
+    assert surfaced.value.surfaced_at == _t(2)
+    assert untouched.value.surfaced_at == _t(2)
+
+    pending_after = store.list_pending_notes("default")
+    assert pending_after == Ok(((), 0))
+
+
+def test_store_compaction_roundtrip_and_overwrite(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    assert store.get_compaction("default") == Ok(None)
+
+    first = CompactionState(
+        "default", "summary v1", "01960000-0000-7000-8000-000000000001", 2, _t(0)
+    )
+    assert store.save_compaction(first) == Ok(None)
+    assert store.get_compaction("default") == Ok(first)
+
+    second = CompactionState(
+        "default", "summary v2", "01960000-0000-7000-8000-000000000002", 5, _t(4)
+    )
+    assert store.save_compaction(second) == Ok(None)
+    assert store.get_compaction("default") == Ok(second)
+
+    other = CompactionState("other", "other summary", "m-9", 1, _t(5))
+    assert store.save_compaction(other) == Ok(None)
+    assert store.get_compaction("default") == Ok(second)
+    assert store.get_compaction("other") == Ok(other)
+
+
+def test_store_memory_access_stats_count_recalls_once_per_turn(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    assert store.list_memory_access_stats() == Ok({})
+
+    assert isinstance(
+        store.commit_turn(
+            "default",
+            (),
+            recalled_chunk_keys=("chunk_a", "chunk_a", "chunk_b"),
+            now=_t(0),
+        ),
+        Ok,
+    )
+    first_stats = store.list_memory_access_stats()
+    assert isinstance(first_stats, Ok)
+    assert {
+        key: (stat.access_count, stat.last_accessed_at)
+        for key, stat in first_stats.value.items()
+    } == {"chunk_a": (1, _t(0)), "chunk_b": (1, _t(0))}
+
+    assert isinstance(
+        store.commit_turn("default", (), recalled_chunk_keys=("chunk_a",), now=_t(7)),
+        Ok,
+    )
+    second_stats = store.list_memory_access_stats()
+    assert isinstance(second_stats, Ok)
+    assert second_stats.value["chunk_a"] == MemoryAccessStat("chunk_a", 2, _t(7))
+    assert second_stats.value["chunk_b"] == MemoryAccessStat("chunk_b", 1, _t(0))
+
+
+def test_store_memory_audit_appends_and_lists_newest_first(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    assert store.append_memory_audit(()) == Ok(None)
+    assert store.list_memory_audit() == Ok(())
+    assert store.list_memory_audit(limit=0) == Ok(())
+
+    records = (
+        _audit("rev_1", 0, op=MemoryAuditOp.DELETE, source_turn_id=None),
+        _audit("rev_2", 1),
+        _audit(
+            "rev_3",
+            2,
+            op=MemoryAuditOp.REWRITE,
+            provenance=MemoryProvenance.COMPACTION,
+        ),
+    )
+    assert store.append_memory_audit(records) == Ok(None)
+
+    listed = store.list_memory_audit()
+    assert isinstance(listed, Ok)
+    assert [record.revision_id for record in listed.value] == [
+        "rev_3",
+        "rev_2",
+        "rev_1",
+    ]
+    assert listed.value[0] == records[2]
+    assert listed.value[2].op is MemoryAuditOp.DELETE
+    assert listed.value[2].source_turn_id is None
+    assert listed.value[0].provenance is MemoryProvenance.COMPACTION
+
+    limited = store.list_memory_audit(limit=2)
+    assert isinstance(limited, Ok)
+    assert [record.revision_id for record in limited.value] == ["rev_3", "rev_2"]
+
+    assert store.list_memory_audit(limit=-1) == Ok(())
 
 
 def test_store_events_idempotency_finalize_fail_and_surfacing(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
     policy = ProactivePolicy(5, 0, 0, 0)
     rec = _record("evt_1", key="same-key")
     first = store.insert_event(rec)
@@ -220,8 +392,7 @@ def test_store_events_idempotency_finalize_fail_and_surfacing(tmp_path: Path) ->
     assert isinstance(loaded, Ok)
     assert loaded.value is not None
     assert loaded.value.surfaced_at == _t(5)
-    assert isinstance(wrong_conv, Ok)
-    assert wrong_conv.value is None
+    assert wrong_conv == Ok(None)
 
     assert isinstance(store.insert_event(_record("evt_3", minutes=6)), Ok)
     same_day_speak = store.finalize_event(
@@ -268,8 +439,10 @@ def test_store_events_idempotency_finalize_fail_and_surfacing(tmp_path: Path) ->
         "epoch_conflict",
     )
 
-    assert isinstance(store.mark_surfaced((), _t(9)), Ok)
-    assert isinstance(store.mark_surfaced(("evt_note",), _t(9)), Ok)
+    assert isinstance(
+        store.commit_turn("default", (), surfaced_event_ids=("evt_note",), now=_t(9)),
+        Ok,
+    )
     note_row = store.get_event("evt_note")
     assert isinstance(note_row, Ok)
     assert note_row.value is not None
@@ -295,113 +468,11 @@ def test_store_events_idempotency_finalize_fail_and_surfacing(tmp_path: Path) ->
     assert [item.item_id for item in failed_items] == ["evt_fail"]
 
 
-def test_store_memory_lock_atomic_writes_and_error_handling(tmp_path: Path) -> None:
-    mem_path = tmp_path / "core.md"
-    store = Store(tmp_path / "state.db", mem_path)
-
-    assert isinstance(
-        store.update_memory(
-            lambda _blocks: Ok(
-                MemoryBlocks(user="tea", relationship="warm", arc="active")
-            )
-        ),
-        Ok,
-    )
-    mem_path.write_text(
-        "preamble ignored\n## user\ncoffee\n## relationship\ncalm\n",
-        encoding="utf-8",
-    )
-    parsed = store.read_memory()
-    assert isinstance(parsed, Ok)
-    assert parsed.value == MemoryBlocks(user="coffee", relationship="calm", arc="")
-
-    rejected = store.update_memory(
-        lambda _b: Err(AppError(AppErrorKind.VALIDATION, "bad edit"))
-    )
-    assert_err(rejected, kind=AppErrorKind.VALIDATION, message_contains="bad edit")
-
-    assert isinstance(
-        store.update_memory(
-            lambda blocks: Ok(
-                MemoryBlocks(
-                    user=blocks.user + "!",
-                    relationship=blocks.relationship,
-                    arc=blocks.arc,
-                )
-            )
-        ),
-        Ok,
-    )
-    assert store.read_memory() == Ok(
-        MemoryBlocks(user="coffee!", relationship="calm", arc="")
-    )
-
-    with patch(
-        "tempfile.NamedTemporaryFile",
-        side_effect=OSError(errno.EACCES, "no tmp"),
-    ):
-        assert_err(
-            store.update_memory(lambda _blocks: Ok(MemoryBlocks(user="x"))),
-            kind=AppErrorKind.STORAGE,
-            message_contains="no tmp",
-        )
-
-    with patch.object(Path, "read_text", side_effect=OSError(errno.EACCES, "denied")):
-        assert_err(
-            store.read_memory(), kind=AppErrorKind.STORAGE, message_contains="denied"
-        )
-        assert_err(
-            store.update_memory(lambda b: Ok(b)),
-            kind=AppErrorKind.STORAGE,
-            message_contains="denied",
-        )
-
-    with patch("os.fsync", side_effect=OSError(errno.EIO, "disk full")):
-        assert_err(
-            store.update_memory(lambda _blocks: Ok(MemoryBlocks(user="x"))),
-            kind=AppErrorKind.STORAGE,
-            message_contains="disk full",
-        )
-    assert not any(path.name.startswith("tmp") for path in tmp_path.iterdir())
-
-    with patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks")):
-        assert_err(
-            store.update_memory(lambda _blocks: Ok(MemoryBlocks(user="x"))),
-            kind=AppErrorKind.STORAGE,
-            message_contains="no locks",
-        )
-
-
-def test_store_memory_reports_unicode_failures_and_cleans_temporary_files(
-    tmp_path: Path,
-) -> None:
-    bad_memory = tmp_path / "bad.md"
-    bad_memory.write_bytes(b"\xca")
-    bad_store = Store(tmp_path / "bad.db", bad_memory)
-    assert_err(
-        bad_store.read_memory(),
-        kind=AppErrorKind.STORAGE,
-        message_contains="can't decode",
-    )
-
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
-    assert isinstance(
-        store.update_memory(lambda _blocks: Ok(MemoryBlocks(user="ok"))),
-        Ok,
-    )
-    assert_err(
-        store.update_memory(lambda _blocks: Ok(MemoryBlocks(user="\ud800"))),
-        kind=AppErrorKind.STORAGE,
-        message_contains="surrogates not allowed",
-    )
-    assert not any(path.name.startswith("tmp") for path in tmp_path.iterdir())
-
-
 def test_store_rejects_incompatible_schema_and_corrupt_rows(tmp_path: Path) -> None:
     bad_ver_db = tmp_path / "old.db"
     with closing(sqlite3.connect(bad_ver_db)) as conn:
         conn.execute("CREATE TABLE legacy (id TEXT)")
-    bad_store = Store(bad_ver_db, tmp_path / "core1.md")
+    bad_store = Store(bad_ver_db)
     assert_err(
         bad_store.get_state("default"),
         kind=AppErrorKind.STORAGE,
@@ -414,9 +485,9 @@ def test_store_rejects_incompatible_schema_and_corrupt_rows(tmp_path: Path) -> N
     )
 
     corrupt_db = tmp_path / "corrupt.db"
-    good_store = Store(corrupt_db, tmp_path / "core2.md")
+    good_store = Store(corrupt_db)
     assert isinstance(good_store.ensure_conversation("default", _t()), Ok)
-    reopened = Store(corrupt_db, tmp_path / "core2.md")
+    reopened = Store(corrupt_db)
     assert isinstance(reopened.get_state("default"), Ok)
     with closing(sqlite3.connect(corrupt_db)) as conn:
         conn.execute(
@@ -427,7 +498,7 @@ def test_store_rejects_incompatible_schema_and_corrupt_rows(tmp_path: Path) -> N
         )
         conn.commit()
     assert_err(
-        good_store.recent_messages("default", limit=5),
+        good_store.uncompacted_messages("default"),
         kind=AppErrorKind.STORAGE,
         message_contains="Input should be 'user' or 'assistant'",
     )
@@ -442,12 +513,12 @@ def test_store_rejects_incompatible_schema_and_corrupt_rows(tmp_path: Path) -> N
         )
         conn.commit()
     assert_err(
-        good_store.recent_messages("default", limit=5),
+        good_store.uncompacted_messages("default"),
         kind=AppErrorKind.STORAGE,
         message_contains="created_at",
     )
 
-    readonly_missing = Store(tmp_path / "unwritable" / "x.db", tmp_path / "c.md")
+    readonly_missing = Store(tmp_path / "unwritable" / "x.db")
     with patch("sqlite3.connect", side_effect=sqlite3.OperationalError("locked")):
         assert_err(
             readonly_missing.ensure_conversation("default", _t()),
@@ -458,7 +529,7 @@ def test_store_rejects_incompatible_schema_and_corrupt_rows(tmp_path: Path) -> N
 
 def test_late_incompatible_schema_returns_storage_error(tmp_path: Path) -> None:
     db_path = tmp_path / "state.db"
-    store = Store(db_path, tmp_path / "core.md")
+    store = Store(db_path)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("CREATE TABLE legacy (id TEXT)")
         conn.execute("PRAGMA user_version = 1")
@@ -487,7 +558,6 @@ def test_mid_ddl_failure_rolls_back_atomically_and_recovers(tmp_path: Path) -> N
     db_path = tmp_path / "state.db"
     store = Store(
         db_path,
-        tmp_path / "core.md",
         schema_statements=("CREATE TABLE probe (id INTEGER)", "NOT_A_STATEMENT"),
     )
     failure = store.ensure_conversation("default", _t())
@@ -502,9 +572,7 @@ def test_mid_ddl_failure_rolls_back_atomically_and_recovers(tmp_path: Path) -> N
     assert tables == []
     assert version == 0
 
-    recovered = Store(db_path, tmp_path / "core.md").ensure_conversation(
-        "default", _t(1)
-    )
+    recovered = Store(db_path).ensure_conversation("default", _t(1))
     assert isinstance(recovered, Ok)
     assert recovered.value.conversation_id == "default"
     with closing(sqlite3.connect(db_path)) as conn:
@@ -516,21 +584,21 @@ def test_mid_ddl_failure_rolls_back_atomically_and_recovers(tmp_path: Path) -> N
             )
         }
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-    assert names == {"conversations", "messages", "events", "push_subscriptions"}
+    assert names == _TABLES
     assert version == CURRENT_SCHEMA_VERSION
 
 
-def test_v4_database_missing_table_returns_storage_error_without_recreating(
+def test_v5_database_missing_table_returns_storage_error_without_recreating(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "state.db"
-    store = Store(db_path, tmp_path / "core.md")
+    store = Store(db_path)
     assert isinstance(store.ensure_conversation("default", _t()), Ok)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("DROP TABLE events")
         conn.commit()
 
-    corrupted = Store(db_path, tmp_path / "other.md")
+    corrupted = Store(db_path)
     assert_err(
         corrupted.insert_event(_record("evt_1")),
         kind=AppErrorKind.STORAGE,
@@ -544,63 +612,56 @@ def test_v4_database_missing_table_returns_storage_error_without_recreating(
                 "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
             )
         }
-    assert tables == {"conversations", "messages", "push_subscriptions"}
+    assert tables == _TABLES - {"events"}
 
 
-def test_initialized_v4_database_skips_ddl_on_normal_writes(tmp_path: Path) -> None:
+def test_initialized_v5_database_skips_ddl_on_normal_writes(tmp_path: Path) -> None:
     db_path = tmp_path / "state.db"
-    store = Store(db_path, tmp_path / "core.md")
+    store = Store(db_path)
     assert isinstance(store.ensure_conversation("default", _t()), Ok)
-    reopened = Store(
-        db_path,
-        tmp_path / "core.md",
-        schema_statements=("NOT_A_STATEMENT",),
-    )
-    appended = reopened.append_messages(
+    reopened = Store(db_path, schema_statements=("NOT_A_STATEMENT",))
+    committed = reopened.commit_turn(
         "default",
         (("user", MessageOrigin.USER, "hello", None),),
-        _t(1),
+        now=_t(1),
     )
-    assert isinstance(appended, Ok)
-    assert [message.content for message in appended.value] == ["hello"]
-    persisted = store.recent_messages("default", limit=1)
+    assert isinstance(committed, Ok)
+    assert [message.content for message in committed.value] == ["hello"]
+    persisted = store.uncompacted_messages("default")
     assert isinstance(persisted, Ok)
-    assert persisted.value[0].content == "hello"
+    assert [message.content for message in persisted.value] == ["hello"]
 
 
 def test_store_lists_conversations_with_counts_preview_and_order(
     tmp_path: Path,
 ) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
 
     empty = store.list_conversations()
     zero = store.list_conversations(limit=0)
     negative = store.list_conversations(limit=-1)
-    assert isinstance(empty, Ok)
-    assert empty.value == ()
-    assert isinstance(zero, Ok)
-    assert zero.value == ()
-    assert isinstance(negative, Ok)
-    assert negative.value == ()
+    assert empty == Ok(())
+    assert zero == Ok(())
+    assert negative == Ok(())
 
     assert isinstance(store.ensure_conversation("alpha", _t(0)), Ok)
     assert isinstance(store.ensure_conversation("beta", _t(0)), Ok)
     assert isinstance(store.ensure_conversation("aardvark", _t(0)), Ok)
     assert isinstance(store.ensure_conversation("gamma", _t(0)), Ok)
     assert isinstance(
-        store.append_messages(
+        store.commit_turn(
             "alpha",
             (("user", MessageOrigin.USER, "  hello\n\tworld  ", None),),
-            _t(1),
+            now=_t(1),
         ),
         Ok,
     )
     assert isinstance(store.insert_event(_record("evt_alpha", "alpha", minutes=2)), Ok)
     assert isinstance(
-        store.append_messages(
+        store.commit_turn(
             "gamma",
             (("assistant", MessageOrigin.PROACTIVE, "later", "evt_g"),),
-            _t(3),
+            now=_t(3),
         ),
         Ok,
     )
@@ -634,11 +695,9 @@ def test_store_lists_conversations_with_counts_preview_and_order(
 
 
 def test_store_push_subscriptions_upsert_list_and_delete(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
 
-    uninitialized = store.list_push_subscriptions()
-    assert isinstance(uninitialized, Ok)
-    assert uninitialized.value == ()
+    assert store.list_push_subscriptions() == Ok(())
 
     global_sub = PushSubscription(
         endpoint="https://push.example.com/a",
@@ -715,19 +774,13 @@ def test_concurrent_first_time_initialization_from_two_processes(
     db_path = tmp_path / "state.db"
     processes = [
         subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                _CONCURRENT_INIT_SCRIPT,
-                str(db_path),
-                str(tmp_path / f"core-{index}.md"),
-            ],
+            [sys.executable, "-c", _CONCURRENT_INIT_SCRIPT, str(db_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             cwd=tmp_path,
         )
-        for index in range(2)
+        for _ in range(2)
     ]
     outputs = [process.communicate(timeout=30) for process in processes]
     assert [process.returncode for process in processes] == [0, 0]
@@ -747,13 +800,12 @@ def test_concurrent_first_time_initialization_from_two_processes(
     assert integrity == "ok"
     assert version == CURRENT_SCHEMA_VERSION
     assert conversations == 1
-    assert tables == {"conversations", "messages", "events", "push_subscriptions"}
+    assert tables == _TABLES
 
 
 def test_store_lists_pending_notes_with_total_count(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
-    empty = store.list_pending_notes("default")
-    assert empty == Ok(((), 0))
+    store = Store(tmp_path / "state.db")
+    assert store.list_pending_notes("default") == Ok(((), 0))
 
     for index in range(3):
         assert isinstance(
@@ -798,25 +850,27 @@ def test_store_lists_pending_notes_with_total_count(tmp_path: Path) -> None:
     assert [event.event_id for event in limited.value[0]] == ["note_2", "note_1"]
     assert limited.value[1] == 3
 
-    assert isinstance(store.mark_surfaced(("note_2",), _t(8)), Ok)
+    assert isinstance(
+        store.commit_turn("default", (), surfaced_event_ids=("note_2",), now=_t(8)),
+        Ok,
+    )
     after_surface = store.list_pending_notes("default")
-    assert isinstance(after_surface, Ok)
-    assert after_surface.value[1] == 2
+    assert after_surface == Ok((tuple(events[1:]), 2))
 
 
 def test_store_timeline_union_orders_filters_and_caps(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
     assert store.list_timeline("default") == Ok(())
     assert store.list_timeline("default", limit=0) == Ok(())
 
     assert isinstance(store.ensure_conversation("default", _t(0)), Ok)
-    appended = store.append_messages(
+    appended = store.commit_turn(
         "default",
         (
             ("user", MessageOrigin.USER, "first", None),
             ("assistant", MessageOrigin.REPLY, "second", None),
         ),
-        _t(0),
+        now=_t(0),
     )
     assert isinstance(appended, Ok)
     note = replace(
@@ -871,7 +925,7 @@ def test_store_timeline_union_orders_filters_and_caps(tmp_path: Path) -> None:
 
 
 def test_store_upsert_conversations_and_event_collisions(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
     ensured = store.ensure_conversation("default", _t(0))
     again = store.ensure_conversation("default", _t(1))
     assert isinstance(ensured, Ok)
@@ -897,7 +951,7 @@ def test_store_upsert_conversations_and_event_collisions(tmp_path: Path) -> None
 
 def test_store_insert_event_not_found_and_missing_rows(tmp_path: Path) -> None:
     db_path = tmp_path / "state.db"
-    store = Store(db_path, tmp_path / "core.md")
+    store = Store(db_path)
     assert isinstance(store.ensure_conversation("default", _t(0)), Ok)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute(
@@ -934,7 +988,7 @@ def test_store_insert_event_not_found_and_missing_rows(tmp_path: Path) -> None:
 
 def test_store_conversation_upserts_report_missing_rows(tmp_path: Path) -> None:
     db_path = tmp_path / "state.db"
-    store = Store(db_path, tmp_path / "core.md")
+    store = Store(db_path)
     assert isinstance(store.ensure_conversation("seed", _t(0)), Ok)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("DELETE FROM conversations")
@@ -956,7 +1010,7 @@ def test_store_conversation_upserts_report_missing_rows(tmp_path: Path) -> None:
 
 
 def test_store_finalize_and_fail_event_guard_conversation(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = Store(tmp_path / "state.db")
     assert isinstance(store.insert_event(_record("evt_1")), Ok)
     missing = store.finalize_event(
         "other",
@@ -972,42 +1026,3 @@ def test_store_finalize_and_fail_event_guard_conversation(tmp_path: Path) -> Non
         kind=AppErrorKind.NOT_FOUND,
         message_contains="evt_1",
     )
-
-
-def test_store_memory_preserves_custom_sections_and_preamble(tmp_path: Path) -> None:
-    mem_path = tmp_path / "core.md"
-    store = Store(tmp_path / "state.db", mem_path)
-    mem_path.write_text(
-        "intro text\n"
-        "## user\nold user\n"
-        "## custom\ncustom body\nline 2\n"
-        "## relationship\nold rel\n"
-        "## arc\nold arc\n"
-        "## trailing\ntail\n",
-        encoding="utf-8",
-    )
-    assert isinstance(
-        store.update_memory(lambda blocks: Ok(replace(blocks, user="new user"))), Ok
-    )
-    rendered = mem_path.read_text(encoding="utf-8")
-    assert "intro text" in rendered
-    assert "## user\nnew user" in rendered
-    assert "## custom\ncustom body\nline 2" in rendered
-    assert "## relationship\nold rel" in rendered
-    assert "## arc\nold arc" in rendered
-    assert "## trailing\ntail" in rendered
-    assert rendered.index("## custom") < rendered.index("## relationship")
-    assert store.read_memory() == Ok(
-        MemoryBlocks(user="new user", relationship="old rel", arc="old arc")
-    )
-
-    mem_path.write_text("# preamble only\n## custom\nkeep\n", encoding="utf-8")
-    assert isinstance(
-        store.update_memory(lambda blocks: Ok(replace(blocks, arc="new arc"))), Ok
-    )
-    rendered = mem_path.read_text(encoding="utf-8")
-    assert "# preamble only" in rendered
-    assert "## custom\nkeep" in rendered
-    assert "## arc\nnew arc" in rendered
-    assert "## user\n" in rendered
-    assert "## relationship\n" in rendered

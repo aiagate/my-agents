@@ -1,6 +1,6 @@
 ---
 name: verify-my-agents
-description: Verifies the my-agents headless server end to end. Use when checking the chat API, core memory, server startup, error reporting, the Web UI, the event/context API, or MCP wiring of this repository before shipping.
+description: Verifies the my-agents headless server end to end. Use when checking the chat API, memory layer, server startup, error reporting, the Web UI, the event/context API, or MCP wiring of this repository before shipping.
 ---
 
 # verify-my-agents
@@ -23,9 +23,13 @@ my-agents ヘッドレスサーバの実機検証スキル。単体・配線テ�
 - 駆動ごとに `DATA_DIR` と `LOG_PATH` を tmp の検証用ディレクトリへ向ける。
   既定パス `./data` は検証に使わない。`LOG_PATH` を指定しなければログファイルは
   作られない（no-op logger）。
-- `.env` または環境変数に `LLM_MODEL` と `LLM_API_KEY` が必要（E2E スクリプトの
+- `.env` または環境変数に `LLM_MODEL` / `LLM_API_KEY` / `EMBEDDING_MODEL` が必要。
+  `EMBEDDING_API_KEY` を省略すると `LLM_API_KEY` を使う。E2E スクリプト
   `backend/tools/e2e_event_chat.py` 自体は内部に `MockOpenAIServer` を立てるため
-  外部 API キー不要）。
+  外部 API キー不要。
+- `DATA_DIR/memory/SOUL.md` は先頭行が `# <name>` の見出しでなければ起動できない。
+  検証では空の `DATA_DIR` を使い、既定の `Sora` で起動するか、`# Persona` などの
+  有効な `SOUL.md` を置いてから起動する。
 
 ### ポートと環境の分離
 
@@ -48,7 +52,8 @@ done
 export SERVER_HOST=127.0.0.1 SERVER_PORT
 export DATA_DIR="$tmp_dir"
 export LOG_PATH="$tmp_dir/app.jsonl"
-unset PERSONA_PATH MCP_SERVERS_JSON WEB_DIST_DIR VAPID_PRIVATE_KEY VAPID_SUBJECT
+unset MCP_SERVERS_JSON WEB_DIST_DIR VAPID_PRIVATE_KEY VAPID_SUBJECT
+unset PERSONA_PATH RECENT_MESSAGES_LIMIT
 
 transcript="artifacts/verify/$run_id/server.txt"
 uv --project backend run my-agents >"$transcript" 2>&1 &
@@ -95,11 +100,16 @@ Drive の前に全項目を確認する。1 つでも崩れたら Drive に入�
 1. ゼロフラグで起動でき、`/health` が
    `{"status": "ok", "service": "my-agents"}` を返す。`$transcript` の listening 行が
    同じポートを指す。
-2. 設定が読める（`LLM_MODEL` / `LLM_API_KEY` に不正値がない）。
+2. 設定が読める（`LLM_MODEL` / `LLM_API_KEY` / `EMBEDDING_MODEL` に不正値がない）。
+   `COMPACTION_TRIGGER_TOKENS` < `CONTEXT_INPUT_BUDGET_TOKENS` と
+   `RECALL_TOKEN_BUDGET` < `CONTEXT_INPUT_BUDGET_TOKENS` を満たす。
 3. `LOG_PATH` を指定した起動で空ファイル（0600）が作られ、正常な LLM 呼び出しで
-   `chat_completed` / `event_evaluated` が追記される。設定ロードに失敗した場合は
-   ログファイル自体が作られず `Error:` で exit 1 になる（error-evidence.md）。
-4. `(cd backend && PATH="$PWD/.venv/bin:$PATH" python tools/e2e_event_chat.py)` が
+   `chat_completed` / `event_evaluated` / `memory_extracted` が追記される。設定ロードに
+   失敗した場合はログファイル自体が作られず `Error:` で exit 1 になる
+   （error-evidence.md）。
+4. `DATA_DIR/memory/` に `SOUL.md` / `USER.md` / `MEMORY.md` と `daily/` / `notes/` が
+   でき、`GET /memory` が `soul_name` / `embedding_model` / `indexed_files >= 3` を返す。
+5. `(cd backend && PATH="$PWD/.venv/bin:$PATH" python tools/e2e_event_chat.py)` が
    exit 0 で `scenario_1`〜`scenario_16` を出力する。
 
 ## Drive
@@ -128,11 +138,16 @@ event-webhook / web-server。各レシピは HTTP API・Web UI または
   `{"endpoint":"..."}` を受けて 200 `{"deleted":true}` を返す。`endpoint` は資格情報・
   fragment・不正 port を持たず https（loopback は http 可）、`p256dh` は 65 byte、
   `auth` は 16 byte を要求し、違反は 422 `invalid_subscription`。
-- `GET /context?conversation_id=default` が `stable_prefix_sha256` と
-  `counts`（`messages` / `events`）を返す。SHA は stable prefix の入力
-  （`core.md`、`PERSONA_PATH`、指示文）が変わらなければ、イベント前・後・チャット後・
-  外部ツール呼び出し後で不変。`update_core_memory` が `core.md` を実際に書き換えた
-  場合は変わる（拒否された更新では変わらない）。
+- `GET /context?conversation_id=default` が `stable_prefix_sha256`、JST の
+  `turn_context`、`budget`、`counts`（`messages` / `events`）を返す。SHA は standing
+  memory（`SOUL.md` / `USER.md` / `MEMORY.md`）が変わらなければ、イベント前・後・
+  チャット後・外部ツール呼び出し後・日付変更後で不変。記憶抽出が `MEMORY.md` を
+  実際に書き換えた場合だけ変わる。
+- `GET /memory` が `soul_name` / `user_md` / `memory_md` /
+  `proactive_preferences_md` / `core_chars` / `core_max_chars` / `indexed_files` /
+  `indexed_chunks` / `embedding_model` を返す。`conversation_id` は取らない。
+- `GET /memory/audit?limit=` が `target_path` / `op` / `before_text` / `after_text` /
+  `source_turn_id` / `provenance` / `reason` を持つ監査項目を返す。
 - `/timeline` と `/stream` は同じ `TimelineItem`
   （`item_id` / `kind` / `conversation_id` / `content` / `created_at` / `event_id` /
   `origin`）を返す。`/timeline` の `limit` は末尾 N 件を昇順で返し、`/stream` は
@@ -154,7 +169,9 @@ event-webhook / web-server。各レシピは HTTP API・Web UI または
 `artifacts/verify/<run-id>/` に保存する:
 
 - トランスクリプト全文（コマンド・stdout/stderr・exit code）
-- core.md のスナップショット（`<name>-core.md`）
+- `DATA_DIR/memory/` のスナップショット（`SOUL.md` / `USER.md` / `MEMORY.md` /
+  `daily/` / `notes/`）
+- `memory_index.db` の索引統計（`GET /memory` と `POST /memory/reindex` の応答）
 - JSONL ログ（`<name>-log.jsonl`）
 - 手動駆動のレシピは同名の .txt に保存
 

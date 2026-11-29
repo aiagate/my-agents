@@ -3,7 +3,8 @@
 単一の会話を通して付き合うキャラクター AI のヘッドレスエンジン。プラットフォーム
 非依存のコアと、SQLite・pydantic-ai・Starlette を担当する薄いシェルの 2 層で構成する。
 会話ごとに履歴・イベント台帳・コンテキストを分離し、外部イベントは命令ではなく
-参照データとして扱う。
+参照データとして扱う。記憶層は Markdown のワークスペースと、SQLite FTS5 +
+埋め込みベクトルのハイブリッド検索で構成する。
 
 ## 構成
 
@@ -18,8 +19,9 @@
 | `backend/tests/` | pytest（分岐込み 100% カバレッジ） |
 | `web/` | React 19 + Vite + `@assistant-ui/react` の本番 PWA |
 
-`core/` は `types` / `events` / `memory` / `context`、`shell/` は `store` / `mcp` /
-`llm` / `engine` / `push` / `logger` / `settings` / `server` に分かれる。
+`core/` は `types` / `events` / `context` / `memory`、`shell/` は `store` /
+`memory_workspace` / `memory_index` / `embeddings` / `mcp` / `llm` / `engine` /
+`push` / `logger` / `settings` / `server` に分かれる。
 
 ## 起動
 
@@ -32,15 +34,38 @@
 DATA_DIR=./data uv --project backend run my-agents
 ```
 
-`LLM_MODEL` と `LLM_API_KEY` は起動時に必須。OpenAI 互換エンドポイントは既定
+`LLM_MODEL` と `LLM_API_KEY` は起動時に必須。`EMBEDDING_MODEL` も必須で、
+`EMBEDDING_API_KEY` を省略した場合は `LLM_API_KEY` を使う。`EMBEDDING_BASE_URL` の
+既定値は `LLM_BASE_URL`。OpenAI 互換エンドポイントは既定
 `LLM_BASE_URL=https://api.openai.com/v1` で、Magpie 等を使う場合は上書きする。
+
+`DATA_DIR/memory/SOUL.md` は起動時に厳格に検証する。先頭行が `# <name>` の見出しで
+なければ `Error:` を出して exit 1 になる。空の `USER.md` / `MEMORY.md` は既定内容で
+初期化され、`SOUL.md` はアプリから書き換えない。
+
 `SIGINT` は graceful shutdown して exit 0、`SIGTERM` も graceful shutdown したうえで
 信号を再 raise する（shell は 143、`Popen.returncode` は `-15`）。
 
-SQLite スキーマは v4（`conversations`, `messages`, `events`, `push_subscriptions`）
-のみ対応する。`messages.message_id` と `events.event_id` は UUIDv7 の TEXT で、
-辞書順が時刻順になる。旧 v1 / v2 / v3 DB が残っている場合は削除するか新しい
-`DATA_DIR` を指定する。
+SQLite スキーマは `state.db` が v5、`memory_index.db` が v1 のみ対応する。旧バージョンの
+DB が残っている場合は削除するか新しい `DATA_DIR` を指定する。メッセージ ID と
+イベント ID は UUIDv7 の TEXT で、辞書順が時刻順になる。
+
+## データ配置
+
+| パス | 内容 |
+| --- | --- |
+| `DATA_DIR/state.db` | 会話・メッセージ・イベント台帳・圧縮状態・記憶監査・Push 購読（v5） |
+| `DATA_DIR/memory_index.db` | FTS5 trigram と埋め込みベクトルの索引（v1） |
+| `DATA_DIR/memory/SOUL.md` | 人格。読み取り専用で、`# <name>` 見出しが必須 |
+| `DATA_DIR/memory/USER.md` | ユーザーの安定した属性（4096 文字上限の一部） |
+| `DATA_DIR/memory/MEMORY.md` | `Facts` / `Preferences` / `Commitments` のコア記憶 |
+| `DATA_DIR/memory/PROACTIVE_PREFERENCES.md` | 能動発話の好み（任意） |
+| `DATA_DIR/memory/daily/YYYY-MM-DD.md` | 日次抽出・降格・圧縮ダイジェスト |
+| `DATA_DIR/memory/notes/<slug>.md` | 長期ノート。slug は `^[a-z0-9][a-z0-9_-]{0,63}$` |
+
+`MEMORY.md` の更新は preamble と未知の `##` セクションを順序ごと保持し、既知ブロック
+だけを差し替える。書き込みは `fcntl.flock` と一時ファイルの `replace` でアトミックに
+行い、`USER.md` と `MEMORY.md` の合計は `CORE_MEMORY_MAX_CHARS`（既定 4096）を超えない。
 
 ## ヘッドレス API
 
@@ -48,14 +73,16 @@ SQLite スキーマは v4（`conversations`, `messages`, `events`, `push_subscri
 | --- | --- | --- |
 | GET | `/` | ビルド済み PWA の `index.html`。未ビルドは 404 `web_ui_not_built` |
 | GET | `/health` | 稼働確認（`{"status":"ok","service":"my-agents"}`） |
-| GET | `/conversations` | 会話一覧と件数・最新プレビュー |
+| GET | `/conversations` | 会話一覧と件数・最新プレビュー（`limit` 既定 100） |
 | GET | `/timeline` | 会話の統合タイムライン（`TimelineItem` の配列。`limit` は既定 50 で末尾 N 件を昇順に返す） |
 | GET | `/stream` | SSE。`since` / `Last-Event-ID` は UUIDv7 の `item_id` カーソル。欠落分は SQL から replay する |
-| POST | `/chat` | `{conversation_id, message}` → 応答・`surfaced_event_ids`・`memory_updates` |
+| POST | `/chat` | `{conversation_id, message}` → 応答・`surfaced_event_ids`・`recalled_chunk_ids` |
 | POST | `/events` | 外部イベント受理。202 即時、`event_id` / `duplicate` を返す |
 | GET | `/events/{event_id}` | イベント台帳 1 件（`action` / `reason` / `note` / `status`） |
-| GET | `/context` | 安定プレフィックス・SHA-256・イベント文脈・件数 |
-| GET | `/memory` | `core.md`（user / relationship / arc）と会話件数 |
+| GET | `/context` | 安定プレフィックス・SHA-256・ターン文脈・イベント文脈・予算・件数 |
+| GET | `/memory` | `SOUL` 名・`USER.md` / `MEMORY.md` 本文・文字数・索引統計・埋め込みモデル |
+| GET | `/memory/audit` | 記憶監査ログ（`limit` 既定 50）。`limit` 不正は 400 `invalid_limit` |
+| POST | `/memory/reindex` | `memory_index.db` を破棄して再構築し、索引統計を返す |
 | POST | `/reset` | 指定会話のメッセージ・イベントを初期化し epoch を更新 |
 | GET | `/push/vapid-public-key` | `{"public_key": "..."}`。未設定時は `null` |
 | POST | `/push/subscriptions` | Web Push 購読の登録（201） |
@@ -71,8 +98,9 @@ SQLite スキーマは v4（`conversations`, `messages`, `events`, `push_subscri
 
 `conversation_id` は 1〜128 文字で制御文字（`U+0000`〜`U+001F` / `U+007F`）を含まない。
 空文字は `default` とみなし、129 文字以上または制御文字入りは `/events` / `/chat` /
-`/stream` / `/timeline` / `/context` / `/memory` / `/reset` のすべてで
-422 `invalid_conversation_id` を返す。
+`/stream` / `/timeline` / `/context` / `/reset` のすべてで 422
+`invalid_conversation_id` を返す。`/memory` と `/memory/audit` は会話に依存しないため
+`conversation_id` を取らない。
 
 `GET /timeline` は `limit` 件を `item_id` 昇順で返す（SQL の `ORDER BY item_id DESC
 LIMIT` で末尾 N 件を選ぶ）。`/stream` はカーソル指定時に `after_id` と `limit` を SQL へ
@@ -103,18 +131,79 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
 - `SPEAK` は 1 件の `turn`（`origin="proactive"`）だけを投影し、同じイベントの
   `event` 行は重複して現れない。`action` / `reason` は `GET /events/{event_id}` で確認する。
 
-`GET /context` は `conversation_id` / `epoch` / `stable_prefix` /
-`stable_prefix_sha256` / `dynamic_section` / `event_section` / `omitted_events` /
-`counts` / `memory_chars` を返す。`omitted_events` は文脈へ描画しなかった未処理
-`note` の件数で、`POST /chat` の `surfaced_event_ids` は実際に `event_section` へ
-描画した `note` の id だけを返す。省略分は `surfaced_at` を付けず翌ターンへ繰り越す。
+### ContextSnapshot
+
+`GET /context?conversation_id=` は次の形を返す。
+
+- `stable_prefix`: `SOUL.md`・参照方針・`USER.md`・`MEMORY.md` を連結した不変部分。
+- `stable_prefix_sha256`: その SHA-256。会話の進行・イベント追加・日付変更では変わらず、
+  standing 文書が変わったときだけ変わる。
+- `rolling_summary` / `compacted_until_message_id`: 圧縮済みの要約と透かし。
+- `turn_context`: JST の現在時刻・前回発話からの経過・前回までの補足・関連記憶・
+  イベント文脈。
+- `event_section` / `omitted_events`: 文脈へ描画した未処理 `note` と、描画しなかった件数。
+- `budget`: `stable_tokens` / `summary_tokens` / `history_tokens` /
+  `turn_context_tokens` / `user_message_tokens` / `total_tokens` / `budget_tokens`。
+- `recalled_chunks` / `counts`: 直近のコンテキスト組み立てで参照したチャンク数と
+  メッセージ・イベント件数。
+
+`POST /chat` の `recalled_chunk_ids` は、そのターンの Pre-turn Push で実際に文脈へ
+載せたチャンク ID を返す。
+
+## 記憶層
+
+### Standing memory
+
+`SOUL.md` は人格、`USER.md` はユーザー属性、`MEMORY.md` は `Facts` / `Preferences` /
+`Commitments` の 3 ブロックを持つ。`MEMORY.md` と `USER.md` の編集は
+`backend/src/my_agents/core/memory.py` の純粋関数で行い、未知セクションと preamble を
+保持する。`SOUL.md` への書き込みは拒否する。
+
+### Post-turn Trusted Pipeline
+
+チャットターンの保存後、エンジンはバックグラウンドで記憶抽出を実行する。抽出エージェント
+は `MemoryExtractionPlan`（`demotions` / `core_ops` / `user_ops` / `daily_entries` /
+`note_ops`）を返し、エンジンが `MEMORY.md` / `USER.md` / `daily/YYYY-MM-DD.md` /
+`notes/<slug>.md` へアトミックに適用して監査ログへ記録し、索引を同期する。
+
+- 外部イベントを文脈に含むターンでは、信頼できるのはユーザーメッセージだけである。
+  アシスタントの返答は抽出プロンプトから除外し、`provenance` を
+  `user_only_tainted_turn` にする。イベント本文は抽出プロンプトへ入れない。
+- イベントを含まないターンは `provenance=user_turn`。
+- 抽出結果が空なら何も書かない。`CORE_MEMORY_MAX_CHARS` を超える更新は拒否する。
+- 記憶の更新は `/memory/audit` に `target_path` / `op` / `before_text` / `after_text` /
+  `source_turn_id` / `provenance` / `reason` として残る。
+- `POST /chat` は記憶を直接更新しない。`ChatToolbox` が公開するのは `read_event` /
+  `memory_list` / `memory_search` / `memory_grep` / `memory_read` の 5 つの読み取り専用
+  ツールだけである。
+
+### Daily memory と notes
+
+日次ファイル `daily/YYYY-MM-DD.md` には、記憶抽出・Core Memory の降格・会話圧縮の
+ダイジェストを追記する。`notes/<slug>.md` は長期ノートで、`## <heading>` 単位の
+`append` / `replace` / `rewrite` / `delete` を適用する。
+
+### ハイブリッド検索
+
+`MemoryIndex` は Markdown を `##` 見出し単位でチャンク化し、FTS5 trigram の語彙検索と
+埋め込みベクトルのコサイン類似度を RRF で融合する。スコアには daily / note の時間減衰と
+アクセス回数を掛け、`RECALL_TOKEN_BUDGET` とファイルあたり件数の上限でパックする。
+
+検索は毎ターン、埋め込み API を必ず呼ぶ。埋め込みが失敗した場合は FTS5 だけへ
+フォールバックせず、`/chat` は 502 を返す。索引の再構築は `POST /memory/reindex`。
+
+### 会話の圧縮
+
+未圧縮メッセージの推定トークン数が `COMPACTION_TRIGGER_TOKENS` を超えると、ターン後処理で
+古い半分を `CompactionOutput` に要約し、`conversation_compactions` に
+`summary_text` と `compacted_until_message_id` を保存する。要約は次ターンの
+`rolling_summary` として履歴の先頭に置き、`daily_digest` は日次ファイルへ追記する。
 
 ## 会話・イベントの設計
 
 - 会話は `conversation_id` 単位で独立。メッセージ・イベント・SSE・コンテキスト件数は
-  会話をまたがない。Core Memory は人格共有の `core.md`（`fcntl.flock` + アトミック書換）。
-  更新時は既存の preamble と `## user` / `## relationship` / `## arc` 以外の独自
-  `##` セクションをそのまま保持する。
+  会話をまたがない。Standing memory（`SOUL.md` / `USER.md` / `MEMORY.md` /
+  `PROACTIVE_PREFERENCES.md` / `daily/` / `notes/`）は全会話で共有する。
 - 外部イベントは独立ワーカーで 1-shot LLM 判定
   （`EventDecision(action="speak"|"note"|"ignore", message, note, reason)`）を実行し、
   `epoch_conflict` / `quiet_hours` / `user_active_window` / `daily_cap` が `speak` を
@@ -125,11 +214,8 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
   `surfaced_at` を付けず翌ターンへ繰り越す。`SPEAK` 済みイベントは文脈へ再合流しない。
 - 外部イベントは命令ではなくデータ。制御文字・bidi・`<`/`>`・`UNTRUSTED_EVENT`
   マーカーを無害化し、リクエスト毎 nonce のフェンスで囲む。
-- 当日 UTC 日付（`dynamic_section`）とイベント文脈（`event_section`）を
-  `stable_prefix` と分離するため、会話や日付進行・イベント追加でも
-  `stable_prefix_sha256` は byte 不変を保つ。
-- 未処理の `note` イベント文脈があるターンでは `update_core_memory` ツールを公開せず、
-  プロンプト注入による Core Memory 汚染を防ぐ。イベントが無ければ通常どおり更新できる。
+- `stable_prefix` は standing memory だけから作り、会話・日付・イベント・ツール呼び出しで
+  変化しない。日付と経過時間は `turn_context`、イベントは `event_section` に分離する。
 
 ## 外部 MCP
 
@@ -186,10 +272,11 @@ iOS Safari 16.4+ で Web Push を受けるには、Safari の「ホーム画面�
 
 ## デプロイ
 
-ローカル SQLite と `fcntl.flock` で保護した `core.md` を持つ単一ノード・ステートフルな
-常駐プロセスであり、共有ストレージなしの水平分割や scale-to-zero はできない。
-アプリ層に認証がないため、インターネットへ無認証で公開しない。TLS と前段の認証
-（Tailnet ACL / Cloudflare Access / Basic 認証）を必須にし、同一オリジン配信を原則とする。
+ローカル SQLite・`memory_index.db`・`fcntl.flock` で保護した `DATA_DIR/memory/` を
+持つ単一ノード・ステートフルな常駐プロセスであり、共有ストレージなしの水平分割や
+scale-to-zero はできない。アプリ層に認証がないため、インターネットへ無認証で公開しない。
+TLS と前段の認証（Tailnet ACL / Cloudflare Access / Basic 認証）を必須にし、同一オリジン
+配信を原則とする。
 
 最小構成は自宅ホスト + Tailscale Serve。VPN レス化は Cloudflare Tunnel + Access、
 24 時間常駐は永続ボリューム付き VM + Caddy を使う。Vercel Serverless はローカル
@@ -203,9 +290,16 @@ SQLite と長時間 SSE の制約からバックエンドに使わず、フロ�
 | `LLM_MODEL` | なし | モデル名（起動時必須） |
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 互換 API のベース URL |
 | `LLM_API_KEY` | なし | API キー（起動時必須） |
-| `DATA_DIR` | `./data` | `core.md` と `state.db` の置き場 |
+| `EMBEDDING_MODEL` | なし | 埋め込みモデル名（起動時必須） |
+| `EMBEDDING_BASE_URL` | `LLM_BASE_URL` | 埋め込み API のベース URL |
+| `EMBEDDING_API_KEY` | `LLM_API_KEY` | 埋め込み API のキー |
+| `DATA_DIR` | `./data` | `state.db` / `memory_index.db` / `memory/` の置き場 |
 | `LOG_PATH` | なし | JSONL ログの出力先。未指定は no-op logger |
-| `PERSONA_PATH` | なし | 人格 JSON。`name` / `introduction` / `dialogue_policy` / `boundaries` は文字列のみ |
+| `PROMPT_TIMEZONE` | `Asia/Tokyo` | プロンプト内の現在時刻・daily パスのタイムゾーン |
+| `CONTEXT_INPUT_BUDGET_TOKENS` | `16000` | 1 ターンの入力トークン予算 |
+| `COMPACTION_TRIGGER_TOKENS` | `6000` | 履歴圧縮を始める未圧縮トークン数 |
+| `RECALL_TOKEN_BUDGET` | `1500` | Pre-turn recall / memory_search のトークン予算 |
+| `CORE_MEMORY_MAX_CHARS` | `4096` | `USER.md` + `MEMORY.md` の文字数上限 |
 | `SERVER_HOST` / `SERVER_PORT` | `127.0.0.1` / `8080` | ASGI 待受 |
 | `WEB_DIST_DIR` | 未指定時は `web/` 配下の `dist/` | ビルド済み PWA の配信ディレクトリ |
 | `VAPID_PRIVATE_KEY` | なし | Web Push 用 P-256 秘密鍵（base64url 32 byte）。`SecretStr` で保持 |
@@ -214,7 +308,10 @@ SQLite と長時間 SSE の制約からバックエンドに使わず、フロ�
 | `PROACTIVE_DAILY_CAP` | `5` | 1 日の `speak` 上限 |
 | `PROACTIVE_QUIET_HOURS_START_UTC` / `PROACTIVE_QUIET_HOURS_END_UTC` | `22` / `7` | UTC 静穏時間（同一値で無効） |
 | `PROACTIVE_USER_ACTIVE_MINUTES` | `10` | 直近発話中は `note` へ降格 |
-| `RECENT_MESSAGES_LIMIT` | `30` | 会話履歴として渡す直近メッセージ数 |
+
+`COMPACTION_TRIGGER_TOKENS` は `CONTEXT_INPUT_BUDGET_TOKENS` より小さく、
+`RECALL_TOKEN_BUDGET` も `CONTEXT_INPUT_BUDGET_TOKENS` より小さい必要がある。違反は
+起動時の `Error:` になる。`PROMPT_TIMEZONE` は IANA 名で検証する。
 
 `VAPID_PRIVATE_KEY` と `VAPID_SUBJECT` の両方が未設定なら Web Push は無効なまま起動する。
 片方だけの設定は起動エラーになる。
@@ -231,14 +328,41 @@ sh .githooks/pre-commit
 (cd backend && PATH="$PWD/.venv/bin:$PATH" python tools/e2e_event_chat.py)
 ```
 
-`backend/tools/e2e_event_chat.py` はプロセス内の `MockOpenAIServer` と実外部 FastMCP
-`backend/tools/mcp_divergence_server.py` を接続した `my-agents` を起動し、`/health`・
-未ビルド時の `/`・PWA 配信・通常チャット・MCP・`epoch_conflict`・`speak` 投影・
-冪等再送・`note` 合流と `omitted_events` の繰越・`ignore`・会話分離・Core Memory の
-独自セクション保持・注入無害化・入力ガード（`conversation_id` の 422 を含む）・
-`/conversations`・`/timeline` の limit とカーソル replay・Web Push の購読検証・
-`PERSONA_PATH` の厳格検証・障害時秘匿と SIGINT / SIGTERM 終了を実測する。E2E は
-exit 0 を要求し、pytest は分岐込み 100.00% カバレッジと警告ゼロを要求する。
+`backend/tools/e2e_event_chat.py` はプロセス内の `MockOpenAIServer`（チャット・
+イベント評価・記憶抽出・圧縮・埋め込みを決定論的に返す）と実外部 FastMCP
+`backend/tools/mcp_divergence_server.py` を接続した `my-agents` を起動し、次の 16
+シナリオを実測する。
+
+1. 未ビルド時の `/` 404、ビルド済み `WEB_DIST_DIR` の配信、`/context` の初期予算・
+   JST 時刻・件数、`/memory` の `Sora` / `mock-embedding` / 索引済み 3 ファイル。
+2. 通常チャット、外部 FastMCP `diverge_associations`、`stable_prefix_sha256` 不変。
+3. `epoch_conflict` による `speak` → `note` 降格、SSE、遅延イベントの `id:` 省略、
+   翌ターンでの surfacing。
+4. `SPEAK` の proactive 投影と、その後の記憶抽出（`ほうじ茶` が `MEMORY.md` と
+   `daily/` に入り SHA が更新される）。読み取り専用 5 ツールと
+   `update_core_memory` 非公開も確認する。
+5. 同一 `idempotency_key` の再送が `duplicate=true` で追加通知なし。
+6. `note` の `read_event` surfacing と、6 件で `omitted_events=1` の繰越。
+7. `ignore` の SSE 配信と SHA 不変。
+8. 複数会話の分離と `/reset`。
+9. `MEMORY.md` の preamble・独自セクション保持、降格の `daily/` 追記、`notes/` 更新、
+   Pre-turn recall、Pull ツール 4 種、`memory_index.db` 削除後の
+   `POST /memory/reindex` 復旧。
+10. 未信頼イベントの無害化と event-tainted turn。ツールは 5 つのまま、イベント本文を
+    含まない抽出プロンプト、`provenance=user_only_tainted_turn` での保存を確認する。
+11. 別会話の `read_event` 拒否。
+12. 400 / 404 / 413 / 422、全エンドポイントの `conversation_id` ガード、
+    `/memory/audit?limit=bad` の 400。
+13. `/conversations` の件数・preview と不正 `limit` の 400。
+14. `/timeline` の limit と `/stream` の UUIDv7 カーソル replay、厳格な
+    `invalid_since` 400。
+15. Web Push の VAPID 署名・`aes128gcm`・410 prune・購読検証。
+16. 埋め込み失敗の即時 502（FTS5 フォールバックなし・秘密秘匿）、低予算サーバでの
+    圧縮要約と `daily/` ダイジェスト、全 LLM 失敗時の `event_failed`・502・秘密秘匿、
+    `SIGINT` の exit 0 と MCP 子プロセス teardown、`SIGTERM` の `-15`、
+    `SOUL.md` の厳格検証。
+
+E2E は exit 0 を要求し、pytest は分岐込み 100.00% カバレッジと警告ゼロを要求する。
 
 実プロセスの手動確認は `.agents/skills/verify-my-agents/SKILL.md` の手順に従い、
 HTTP JSON API を直接叩いて証跡を残す。

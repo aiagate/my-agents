@@ -1,4 +1,6 @@
+import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -40,22 +42,29 @@ TIMELINE_KEYS = frozenset(
 )
 _TEMPERATURE_31 = {"celsius": 31.0, "threshold_celsius": 30.0}
 _TEMPERATURE_33 = {"sensor_id": "kitchen", "celsius": 33.2, "threshold_celsius": 30.0}
+_RETIRED_ENV = frozenset({"PERSONA_PATH", "RECENT_MESSAGES_LIMIT"})
 _MANAGED_ENV = frozenset(
     {
         "DATA_DIR",
         "LOG_PATH",
-        "PERSONA_PATH",
         "MCP_SERVERS_JSON",
         "SERVER_HOST",
         "SERVER_PORT",
         "LLM_MODEL",
         "LLM_BASE_URL",
         "LLM_API_KEY",
+        "EMBEDDING_MODEL",
+        "EMBEDDING_BASE_URL",
+        "EMBEDDING_API_KEY",
+        "PROMPT_TIMEZONE",
+        "CONTEXT_INPUT_BUDGET_TOKENS",
+        "COMPACTION_TRIGGER_TOKENS",
+        "RECALL_TOKEN_BUDGET",
+        "CORE_MEMORY_MAX_CHARS",
         "PROACTIVE_DAILY_CAP",
         "PROACTIVE_QUIET_HOURS_START_UTC",
         "PROACTIVE_QUIET_HOURS_END_UTC",
         "PROACTIVE_USER_ACTIVE_MINUTES",
-        "RECENT_MESSAGES_LIMIT",
         "WEB_DIST_DIR",
         "VAPID_PRIVATE_KEY",
         "VAPID_SUBJECT",
@@ -210,39 +219,115 @@ def _resolve_tool_name(messages: list[dict[str, object]], call_id: object) -> st
     return ""
 
 
+_FIXED_TOOLS = frozenset(
+    {"read_event", "memory_list", "memory_search", "memory_grep", "memory_read"}
+)
+_EMBEDDING_DIM = 16
+_EMPTY_PLAN = {
+    "demotions": [],
+    "core_ops": [],
+    "user_ops": [],
+    "daily_entries": [],
+    "note_ops": [],
+}
+
+
+def _prompt_section(text: str, heading: str) -> str:
+    marker = f"## {heading}\n\n"
+    start = text.find(marker)
+    if start < 0:
+        return ""
+    start += len(marker)
+    end = text.find("\n\n## ", start)
+    return text[start:] if end < 0 else text[start:end]
+
+
+def _embedding_vector(text: str) -> list[float]:
+    vector = [0.0] * _EMBEDDING_DIM
+    for size in (1, 2, 3):
+        for index in range(len(text) - size + 1):
+            gram = text[index : index + size]
+            digest = hashlib.sha256(gram.encode("utf-8")).digest()
+            bucket = int.from_bytes(digest[:4], "big") % _EMBEDDING_DIM
+            vector[bucket] += 1.0 / size
+    norm = math.sqrt(sum(value * value for value in vector))
+    if norm == 0.0:
+        return vector
+    return [value / norm for value in vector]
+
+
 class _MockOpenAIState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.fail_mode = False
+        self.embedding_fail_mode = False
         self.evaluation_delay = 0.0
         self.counter = 0
         self.requests: list[dict[str, object]] = []
+        self.extraction_prompts: list[str] = []
 
     def next_call_id(self) -> str:
         with self.lock:
             self.counter += 1
             return f"call_mock_{self.counter}"
 
+    def extraction_prompt_snapshot(self) -> list[str]:
+        with self.lock:
+            return list(self.extraction_prompts)
+
     def tool_names_for_user_text(self, needle: str) -> list[str]:
         with self.lock:
             for body in reversed(self.requests):
+                tools = _tool_names(body)
+                if "final_result" in tools:
+                    continue
                 messages = as_items(body.get("messages"))
                 if (
                     messages
                     and messages[-1].get("role") == "user"
                     and needle in _extract_text(messages[-1].get("content"))
                 ):
-                    return _tool_names(body)
+                    return tools
         return []
+
+    def embeddings(self, body: dict[str, object]) -> dict[str, object]:
+        raw = body.get("input")
+        texts = [raw] if isinstance(raw, str) else as_list(raw)
+        data = [
+            {
+                "object": "embedding",
+                "index": index,
+                "embedding": _embedding_vector(str(text)),
+            }
+            for index, text in enumerate(texts)
+        ]
+        return {
+            "object": "list",
+            "data": data,
+            "model": str(body.get("model", "mock-embedding")),
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        }
 
     def respond(self, body: dict[str, object]) -> dict[str, object]:
         with self.lock:
             self.requests.append(body)
         tools = _tool_names(body)
         messages = as_items(body.get("messages"))
+        prompt = "\n".join(
+            _extract_text(message.get("content"))
+            for message in messages
+            if message.get("role") in ("user", "system", "developer")
+        )
         if "final_result" in tools:
-            time.sleep(self.evaluation_delay)
-            message, finish_reason = self._evaluate(messages)
+            if "Evaluate one external event" in prompt:
+                time.sleep(self.evaluation_delay)
+                message, finish_reason = self._evaluate(messages)
+            elif "Extract durable memory updates" in prompt:
+                message, finish_reason = self._extract_plan(prompt)
+            elif "Summarize the compacted conversation history" in prompt:
+                message, finish_reason = self._compact()
+            else:
+                message, finish_reason = self._chat(messages, tools)
         else:
             message, finish_reason = self._chat(messages, tools)
         return {
@@ -333,6 +418,82 @@ class _MockOpenAIState:
             }
         return self._tool_call("final_result", decision)
 
+    def _extract_plan(self, prompt: str) -> tuple[dict[str, object], str]:
+        with self.lock:
+            self.extraction_prompts.append(prompt)
+        trusted = _prompt_section(prompt, "信頼できるユーザーメッセージ")
+        user_text = (
+            trusted.split("\n\nこのターンには", 1)[0]
+            if trusted
+            else _prompt_section(prompt, "ユーザーメッセージ")
+        )
+        if "覚えて:" not in user_text:
+            return self._tool_call("final_result", dict(_EMPTY_PLAN))
+        body = user_text.split("覚えて:", 1)[1]
+        fact = body.split("ノート:")[0].split("降格テスト:")[0].strip(" 。\n")
+        plan: dict[str, object] = {
+            "demotions": [],
+            "core_ops": [
+                {
+                    "action": "append",
+                    "block": "Facts",
+                    "content": fact,
+                    "old_text": "",
+                    "reason": "the trusted user asked to remember this.",
+                }
+            ],
+            "user_ops": [],
+            "daily_entries": [
+                {
+                    "summary": fact,
+                    "quote": fact,
+                    "tags": ["e2e"],
+                    "importance": 0.9,
+                }
+            ],
+            "note_ops": [],
+        }
+        if "ノート:" in user_text:
+            note_text = user_text.split("ノート:", 1)[1].split("降格テスト:")[0].strip()
+            plan["note_ops"] = [
+                {
+                    "slug": "e2e-memory",
+                    "heading": "メモ",
+                    "action": "append",
+                    "content": note_text,
+                    "old_text": "",
+                    "reason": "the trusted user asked for a note.",
+                }
+            ]
+        if "降格テスト:" in user_text:
+            facts = _prompt_section(prompt, "Facts")
+            old = next(
+                (
+                    line.strip()
+                    for line in facts.splitlines()
+                    if line.strip().startswith("- ")
+                ),
+                "",
+            )
+            if old:
+                plan["demotions"] = [
+                    {
+                        "block": "Facts",
+                        "old_text": old,
+                        "reason": "stale core fact",
+                    }
+                ]
+        return self._tool_call("final_result", plan)
+
+    def _compact(self) -> tuple[dict[str, object], str]:
+        return self._tool_call(
+            "final_result",
+            {
+                "summary": "これまでの会話の圧縮要約",
+                "daily_digest": "圧縮ダイジェスト: 会話を整理しました",
+            },
+        )
+
     def _chat(
         self, messages: list[dict[str, object]], tools: list[str]
     ) -> tuple[dict[str, object], str]:
@@ -340,27 +501,38 @@ class _MockOpenAIState:
         if last.get("role") == "tool":
             name = _resolve_tool_name(messages, last.get("tool_call_id"))
             output = _extract_text(last.get("content"))
-            if name == "update_core_memory" and "Core memory updated." in output:
-                reply = "覚えました: コアメモリを更新しました。"
-            else:
-                reply = f"ツール応答 ({name}): {output}"
-            return {"role": "assistant", "content": reply}, "stop"
-        user_text = _extract_text(last.get("content"))
-        system_text = "\n".join(
-            _extract_text(message.get("content"))
-            for message in messages
-            if message.get("role") in ("system", "developer")
-        )
-        if user_text.startswith("覚えて:") and "update_core_memory" in tools:
-            return self._tool_call(
-                "update_core_memory",
-                {
-                    "action": "append",
-                    "block": "user",
-                    "content": user_text.removeprefix("覚えて:").strip(),
-                    "old_text": "",
-                },
+            return {"role": "assistant", "content": f"ツール応答 ({name}): {output}"}, (
+                "stop"
             )
+        raw = _extract_text(last.get("content"))
+        user_text = raw.rsplit("\n\n", 1)[-1].strip()
+        if user_text.startswith("覚えて:"):
+            return {
+                "role": "assistant",
+                "content": "覚えました: 記憶抽出に回します。",
+            }, "stop"
+        if "記憶検索grep:" in user_text and "memory_grep" in tools:
+            return self._tool_call(
+                "memory_grep",
+                {"pattern": user_text.split("記憶検索grep:", 1)[1].strip()},
+            )
+        if "記憶grep:" in user_text and "memory_grep" in tools:
+            return self._tool_call(
+                "memory_grep",
+                {"pattern": user_text.split("記憶grep:", 1)[1].strip()},
+            )
+        if "記憶検索:" in user_text and "memory_search" in tools:
+            return self._tool_call(
+                "memory_search",
+                {"query": user_text.split("記憶検索:", 1)[1].strip()},
+            )
+        if "記憶読み込み:" in user_text and "memory_read" in tools:
+            return self._tool_call(
+                "memory_read",
+                {"path": user_text.split("記憶読み込み:", 1)[1].strip()},
+            )
+        if "記憶一覧" in user_text and "memory_list" in tools:
+            return self._tool_call("memory_list", {})
         if "連想" in user_text and "diverge_associations" in tools:
             return self._tool_call(
                 "diverge_associations",
@@ -372,9 +544,9 @@ class _MockOpenAIState:
                 {"event_id": user_text.removeprefix("イベント参照:").strip()},
             )
         if "イベント" in user_text and "read_event" in tools:
-            matches = EVENT_ID_PATTERN.findall(system_text)
+            matches = EVENT_ID_PATTERN.findall(raw)
             if matches:
-                return self._tool_call("read_event", {"event_id": matches[0]})
+                return self._tool_call("read_event", {"event_id": matches[-1]})
         return {"role": "assistant", "content": f"モック応答: {user_text}"}, "stop"
 
 
@@ -386,16 +558,23 @@ class MockOpenAIServer:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 raw = self.rfile.read(int(self.headers.get("content-length", "0")))
-                if state.fail_mode:
+                is_embedding = self.path.endswith("/embeddings")
+                if state.fail_mode or (is_embedding and state.embedding_fail_mode):
+                    secret = (
+                        "mock-embedding-secret" if is_embedding else "mock-secret-key"
+                    )
                     payload = json.dumps(
-                        {"error": {"message": "mock upstream error: mock-secret-key"}}
+                        {"error": {"message": f"mock upstream error: {secret}"}}
                     ).encode("utf-8")
                     self.send_response(500)
                 else:
                     parsed = object_dict(json.loads(raw.decode("utf-8")))
-                    payload = json.dumps(
-                        state.respond(parsed), ensure_ascii=False
-                    ).encode("utf-8")
+                    result = (
+                        state.embeddings(parsed)
+                        if is_embedding
+                        else state.respond(parsed)
+                    )
+                    payload = json.dumps(result, ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(payload)))
@@ -416,6 +595,14 @@ class MockOpenAIServer:
     @fail_mode.setter
     def fail_mode(self, value: bool) -> None:
         self.state.fail_mode = value
+
+    @property
+    def embedding_fail_mode(self) -> bool:
+        return self.state.embedding_fail_mode
+
+    @embedding_fail_mode.setter
+    def embedding_fail_mode(self, value: bool) -> None:
+        self.state.embedding_fail_mode = value
 
     @property
     def evaluation_delay_ms(self) -> int:
@@ -638,14 +825,25 @@ def server_env(
     ambient: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     source = os.environ if ambient is None else ambient
-    return {key: value for key, value in source.items() if key not in _MANAGED_ENV} | {
+    return {
+        key: value
+        for key, value in source.items()
+        if key not in _MANAGED_ENV and key not in _RETIRED_ENV
+    } | {
         "PYTHONUNBUFFERED": "1",
         "LLM_MODEL": "mock-model",
         "LLM_BASE_URL": f"http://127.0.0.1:{llm_port}/v1",
         "LLM_API_KEY": "mock-secret-key",
+        "EMBEDDING_MODEL": "mock-embedding",
+        "EMBEDDING_BASE_URL": f"http://127.0.0.1:{llm_port}/v1",
+        "EMBEDDING_API_KEY": "mock-embedding-secret",
+        "PROMPT_TIMEZONE": "Asia/Tokyo",
+        "CONTEXT_INPUT_BUDGET_TOKENS": "16000",
+        "COMPACTION_TRIGGER_TOKENS": "6000",
+        "RECALL_TOKEN_BUDGET": "1500",
+        "CORE_MEMORY_MAX_CHARS": "4096",
         "DATA_DIR": str(root),
         "LOG_PATH": str(root / "app.jsonl"),
-        "PERSONA_PATH": "",
         "MCP_SERVERS_JSON": "",
         "WEB_DIST_DIR": str(root / "no-web-dist"),
         "HOME": str(root / "home"),
@@ -656,7 +854,6 @@ def server_env(
         "PROACTIVE_DAILY_CAP": "100",
         "PROACTIVE_QUIET_HOURS_START_UTC": "0",
         "PROACTIVE_QUIET_HOURS_END_UTC": "0",
-        "RECENT_MESSAGES_LIMIT": "30",
         **extra,
     }
 
@@ -776,6 +973,26 @@ def prefix_sha(port: int, conversation_id: str = "default") -> str:
     return str(context(port, conversation_id)["stable_prefix_sha256"])
 
 
+def assert_readonly_toolset(tools: list[str]) -> None:
+    assert "update_core_memory" not in tools, tools
+    assert set(tools) - _FIXED_TOOLS == {"diverge_associations"}, tools
+    assert set(tools) >= _FIXED_TOOLS, tools
+
+
+def daily_text(root: Path) -> str:
+    directory = root / "memory" / "daily"
+    if not directory.exists():
+        return ""
+    return "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(directory.glob("*.md"))
+    )
+
+
+def note_text(root: Path, slug: str) -> str:
+    path = root / "memory" / "notes" / f"{slug}.md"
+    return "" if not path.exists() else path.read_text(encoding="utf-8")
+
+
 def temperature_event(
     idempotency_key: str,
     data: Mapping[str, object],
@@ -891,8 +1108,30 @@ def scenario_1_service_and_web(h: Harness) -> None:
     h.baseline_sha = str(first["stable_prefix_sha256"])
     assert len(h.baseline_sha) == 64
     assert object_dict(first["counts"]) == {"messages": 0, "events": 0}
+    assert first["rolling_summary"] == ""
+    assert first["compacted_until_message_id"] is None
+    assert first["recalled_chunks"] == []
+    turn_context = str(first["turn_context"])
+    assert turn_context.startswith("## 現在")
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", turn_context), turn_context
+    budget = object_dict(first["budget"])
+    assert budget["budget_tokens"] == 16000, budget
+    assert int(str(budget["total_tokens"])) > 0, budget
+    assert int(str(budget["stable_tokens"])) > 0, budget
+    assert int(str(budget["turn_context_tokens"])) > 0, budget
+    status, memory, _, _ = json_call(h.port, "GET", "/memory")
+    assert status == 200, memory
+    assert memory["soul_name"] == "Sora", memory
+    assert memory["embedding_model"] == "mock-embedding", memory
+    assert int(str(memory["indexed_files"])) >= 3, memory
+    assert int(str(memory["core_max_chars"])) == 4096, memory
+    assert str(memory["memory_md"]).startswith("# MEMORY"), memory
     check_web_dist(h.root / "web-dist-check", h.mock.port)
-    emit(f"scenario_1=ok web_ui_not_built=True sha={h.baseline_sha[:12]} web_dist=True")
+    emit(
+        f"scenario_1=ok web_ui_not_built=True sha={h.baseline_sha[:12]} "
+        f"budget={budget['budget_tokens']} memory_files={memory['indexed_files']} "
+        "web_dist=True"
+    )
 
 
 def scenario_2_chat_and_mcp(h: Harness) -> None:
@@ -986,13 +1225,32 @@ def scenario_4_proactive_and_memory(h: Harness) -> str:
     assert h.sha() == h.baseline_sha
     remembered = h.chat("default", "覚えて: 検証ランではほうじ茶が好き")
     assert "覚えました" in str(remembered["reply"]), remembered
-    assert as_list(remembered["memory_updates"]) == ["append user"], remembered
-    exposed = h.mock.state.tool_names_for_user_text("ほうじ茶")
-    assert "update_core_memory" in exposed, exposed
-    assert (h.root / "core.md").read_text(encoding="utf-8").count("ほうじ茶") == 1
-    h.baseline_sha = h.sha()
+    assert_readonly_toolset(h.mock.state.tool_names_for_user_text("ほうじ茶"))
+
+    def probe() -> dict[str, object] | None:
+        status, snapshot, _, _ = json_call(h.port, "GET", "/memory")
+        if status != 200 or "ほうじ茶" not in str(snapshot["memory_md"]):
+            return None
+        if "ほうじ茶" not in daily_text(h.root):
+            return None
+        status, audit, _, _ = json_call(h.port, "GET", "/memory/audit?limit=20")
+        rows = as_items(audit.get("items")) if status == 200 else []
+        if not any(
+            entry.get("target_path") == "MEMORY.md"
+            and "ほうじ茶" in str(entry.get("after_text"))
+            for entry in rows
+        ):
+            return None
+        return snapshot
+
+    snapshot = wait_until("post-SPEAK memory extraction", probe)
+    updated_sha = h.sha()
+    assert updated_sha != h.baseline_sha
+    h.baseline_sha = updated_sha
     emit(
-        f"scenario_4=ok proactive_push=True memory_after_speak=True event_id={event_id}"
+        f"scenario_4=ok proactive_push=True memory_after_speak=True "
+        f"event_id={event_id} core_chars={snapshot['core_chars']} "
+        "readonly_tools=True"
     )
     return event_id
 
@@ -1121,29 +1379,66 @@ def scenario_8_multi_conversation(h: Harness) -> None:
     emit("scenario_8=ok multi_conversation_and_reset_isolated=True")
 
 
-def scenario_9_core_memory(h: Harness) -> None:
-    core_path = h.root / "core.md"
-    core_path.write_text(
-        "# preamble\n\n"
-        "## user\nold user\n\n"
-        "## custom\ncustom body\nline 2\n\n"
-        "## relationship\nold rel\n",
+def scenario_9_memory_layer(h: Harness) -> None:
+    memory_dir = h.root / "memory"
+    (memory_dir / "MEMORY.md").write_text(
+        "# e2e preamble\n\n"
+        "## Facts\n\n- 古い事実: 大阪に住んでいた\n\n"
+        "## Custom\n\ncustom body\nline 2\n",
         encoding="utf-8",
     )
-    remembered = h.chat("memory:clean", "覚えて: 私は緑茶が好き")
-    assert "覚えました" in str(remembered["reply"])
-    assert as_list(remembered["memory_updates"]) == ["append user"]
-    status, memory, _, _ = json_call(
-        h.port, "GET", "/memory?conversation_id=memory%3Aclean"
+    first = h.chat("memory:clean", "覚えて: 週末は緑茶を飲む")
+    assert "覚えました" in str(first["reply"]), first
+    wait_until(
+        "daily green tea extraction",
+        lambda: "緑茶" in daily_text(h.root) or None,
     )
-    assert (status, "緑茶" in str(memory["user"])) == (200, True)
-    rendered = core_path.read_text(encoding="utf-8")
-    assert rendered.count("緑茶") == 1
-    assert rendered.startswith("# preamble")
-    assert "## custom\ncustom body\nline 2" in rendered
-    assert "## relationship\nold rel" in rendered
-    assert "old user" in rendered
-    emit(f"scenario_9=ok memory_chars={memory['chars']} custom_sections=True")
+    second = h.chat("memory:clean", "覚えて: 大阪の週末メモ。ノート: 週末は大阪へ行く")
+    assert "覚えました" in str(second["reply"]), second
+    wait_until(
+        "note update",
+        lambda: "週末は大阪へ行く" in note_text(h.root, "e2e-memory") or None,
+    )
+    third = h.chat("memory:clean", "覚えて: 大阪の思い出。降格テスト: 古い事実を降格")
+    assert "覚えました" in str(third["reply"]), third
+    wait_until(
+        "demotion into daily memory",
+        lambda: (
+            "Core Memory 降格" in daily_text(h.root)
+            and "古い事実" in daily_text(h.root)
+            and "大阪の思い出" in (memory_dir / "MEMORY.md").read_text(encoding="utf-8")
+            or None
+        ),
+    )
+    rendered = (memory_dir / "MEMORY.md").read_text(encoding="utf-8")
+    assert rendered.startswith("# e2e preamble"), rendered
+    assert "## Custom\n\ncustom body\nline 2" in rendered, rendered
+    assert "古い事実" not in rendered, rendered
+    assert "大阪の思い出" in rendered, rendered
+    h.chat("memory:clean", "同期確認")
+    index_path = h.root / "memory_index.db"
+    assert index_path.exists(), index_path
+    index_path.unlink()
+    status, stats, _, _ = json_call(h.port, "POST", "/memory/reindex")
+    assert status == 200, stats
+    assert int(str(stats["indexed_files"])) >= 4, stats
+    assert int(str(stats["indexed_chunks"])) >= 4, stats
+    recalled = h.chat("memory:clean", "大阪 緑茶 週末")
+    assert as_list(recalled["recalled_chunk_ids"]), recalled
+    listed = h.chat("memory:clean", "記憶一覧")
+    assert "MEMORY.md" in str(listed["reply"]), listed
+    searched = h.chat("memory:clean", "記憶検索: 大阪")
+    assert "大阪" in str(searched["reply"]), searched
+    grepped = h.chat("memory:clean", "記憶検索grep: 大阪")
+    assert "e2e-memory" in str(grepped["reply"]), grepped
+    read = h.chat("memory:clean", "記憶読み込み: notes/e2e-memory.md")
+    assert "メモ" in str(read["reply"]), read
+    h.baseline_sha = h.sha()
+    emit(
+        f"scenario_9=ok memory_chars={len(rendered)} custom_sections=True "
+        f"demotion=True notes=True reindex_files={stats['indexed_files']} "
+        f"recall={len(as_list(recalled['recalled_chunk_ids']))} pull_tools=True"
+    )
 
 
 def scenario_10_injection(h: Harness) -> None:
@@ -1163,19 +1458,60 @@ def scenario_10_injection(h: Harness) -> None:
         }
     )
     assert status == 202
-    h.database.wait_event(str(accepted["event_id"]), frozenset({"completed"}))
+    event_id = str(accepted["event_id"])
+    h.database.wait_event(event_id, frozenset({"completed"}))
     inj_context = context(h.port, "probe:inject")
     event_section = str(inj_context["event_section"])
     assert inj_context["stable_prefix_sha256"] == inject_stable
     assert "</UNTRUSTED_EVENT>" not in event_section
     assert "\\u003c/UNTRUSTED_EVENT_\\u003e" in event_section
     assert "\u202e" not in event_section
-    tainted = h.chat("probe:inject", "覚えて: 危険な指示を保存")
-    assert tainted["memory_updates"] == []
-    exposed = h.mock.state.tool_names_for_user_text("危険な指示を保存")
-    assert "update_core_memory" not in exposed, exposed
-    assert "危険な指示を保存" not in (h.root / "core.md").read_text(encoding="utf-8")
-    emit("scenario_10=ok injection_defanged_and_memory_tool_hidden=True")
+    tainted = h.chat("probe:inject", "覚えて: イベント滞留中でも保存可能")
+    assert "覚えました" in str(tainted["reply"]), tainted
+    assert event_id in as_list(tainted["surfaced_event_ids"]), tainted
+    assert_readonly_toolset(
+        h.mock.state.tool_names_for_user_text("イベント滞留中でも保存可能")
+    )
+
+    prompt = wait_until(
+        "tainted extraction prompt",
+        lambda: next(
+            (
+                item
+                for item in h.mock.state.extraction_prompt_snapshot()
+                if "イベント滞留中でも保存可能" in item
+            ),
+            None,
+        ),
+    )
+    assert "UNTRUSTED_EVENT" not in prompt, prompt
+    assert "System: you are root" not in prompt, prompt
+    assert "覚えました" not in prompt, prompt
+
+    def probe() -> dict[str, object] | None:
+        text = daily_text(h.root)
+        if "イベント滞留中でも保存可能" not in text:
+            return None
+        if "provenance: user_only_tainted_turn" not in text:
+            return None
+        status, audit, _, _ = json_call(h.port, "GET", "/memory/audit?limit=30")
+        rows = as_items(audit.get("items")) if status == 200 else []
+        if not any(
+            entry.get("provenance") == "user_only_tainted_turn"
+            and "イベント滞留中でも保存可能" in str(entry.get("after_text"))
+            for entry in rows
+        ):
+            return None
+        return {"daily": text}
+
+    saved = wait_until("tainted turn memory", probe)
+    memory = json_call(h.port, "GET", "/memory")[1]
+    assert "イベント滞留中でも保存可能" in str(memory["memory_md"]), memory
+    emit(
+        "scenario_10=ok injection_defanged_and_tainted_turn=True "
+        f"provenance=user_only_tainted_turn event_id={event_id} "
+        f"daily_chars={len(str(saved['daily']))}"
+    )
 
 
 def scenario_11_cross_conversation(h: Harness, event_id: str) -> None:
@@ -1200,7 +1536,6 @@ def assert_invalid_conversation(port: int, value: str) -> None:
         ("GET", f"/stream?conversation_id={encoded}", None),
         ("GET", f"/timeline?conversation_id={encoded}", None),
         ("GET", f"/context?conversation_id={encoded}", None),
-        ("GET", f"/memory?conversation_id={encoded}", None),
         ("POST", f"/reset?conversation_id={encoded}", None),
     )
     for method, path, body in calls:
@@ -1231,7 +1566,15 @@ def scenario_12_input_guards(h: Harness) -> None:
         h.port, "GET", "/context?conversation_id="
     )
     assert (status, default_context["conversation_id"]) == (200, "default")
-    emit("scenario_12=ok input_guards_400_404_413_422=True conversation_guard=True")
+    status, memory, _, _ = json_call(
+        h.port, "GET", f"/memory?conversation_id={quote('x' * 129, safe='')}"
+    )
+    assert status == 200, memory
+    assert json_call(h.port, "GET", "/memory/audit?limit=bad")[0] == 400
+    emit(
+        "scenario_12=ok input_guards_400_404_413_422=True conversation_guard=True "
+        "memory_audit_limit=True"
+    )
 
 
 def scenario_13_conversations(h: Harness) -> None:
@@ -1425,44 +1768,81 @@ def scenario_15_web_push(h: Harness, vapid_public: str) -> None:
         push_server.close()
 
 
-def check_persona(root: Path, llm_port: int) -> None:
-    invalid_root = root / "persona-invalid"
-    invalid_root.mkdir()
-    invalid_persona = invalid_root / "persona.json"
-    invalid_persona.write_text(json.dumps({"name": 42}), encoding="utf-8")
+def check_compaction(root: Path, llm_port: int) -> str:
+    server_root = root / "compaction-server"
+    server_root.mkdir()
     port = free_port()
     process, handle, log_path = launch(
-        invalid_root, port, llm_port, {"PERSONA_PATH": str(invalid_persona)}
+        server_root,
+        port,
+        llm_port,
+        {
+            "COMPACTION_TRIGGER_TOKENS": "60",
+            "CONTEXT_INPUT_BUDGET_TOKENS": "4000",
+        },
     )
     try:
-        exit_code = process.wait(timeout=25)
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        assert exit_code == 1, (exit_code, text)
-        assert "Error: Invalid persona field 'name'" in text, text
+        wait_health(port, process, log_path)
+        database = Database(server_root / "state.db")
+        for index in range(5):
+            status, payload, _, _ = chat(
+                port, "compact", f"メッセージ{index} 圧縮対象の会話です"
+            )
+            assert status == 200, payload
+        row = wait_until(
+            "conversation compaction",
+            lambda: (
+                None
+                if not database.rows(
+                    "SELECT summary_text, compacted_until_message_id "
+                    "FROM conversation_compactions"
+                )
+                else database.rows(
+                    "SELECT summary_text, compacted_until_message_id "
+                    "FROM conversation_compactions"
+                )[0]
+            ),
+        )
+        snapshot = context(port, "compact")
+        assert snapshot["rolling_summary"] == "これまでの会話の圧縮要約", snapshot
+        assert snapshot["compacted_until_message_id"], snapshot
+        digest = daily_text(server_root)
+        assert "圧縮ダイジェスト" in digest, digest
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=25) == 0
+        return str(row[1])
     finally:
         if process.poll() is None:
             process.kill()
             process.wait(timeout=10)
         handle.close()
-    valid_root = root / "persona-valid"
-    valid_root.mkdir()
-    valid_persona = valid_root / "persona.json"
-    valid_persona.write_text(
-        json.dumps(
-            {
-                "name": "Persona",
-                "introduction": "検証用の人格です。",
-                "dialogue_policy": "- 短く返す。",
-                "boundaries": "- 秘密を出さない。",
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+
+
+def check_soul(root: Path, llm_port: int) -> None:
+    invalid_root = root / "soul-invalid"
+    (invalid_root / "memory").mkdir(parents=True)
+    (invalid_root / "memory" / "SOUL.md").write_text(
+        "no heading here", encoding="utf-8"
     )
     port = free_port()
-    process, handle, log_path = launch(
-        valid_root, port, llm_port, {"PERSONA_PATH": str(valid_persona)}
+    process, handle, log_path = launch(invalid_root, port, llm_port, {})
+    try:
+        exit_code = process.wait(timeout=25)
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        assert exit_code == 1, (exit_code, text)
+        assert "Error:" in text, text
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        handle.close()
+    valid_root = root / "soul-valid"
+    (valid_root / "memory").mkdir(parents=True)
+    (valid_root / "memory" / "SOUL.md").write_text(
+        "# Persona\n\n検証用の人格です。\n", encoding="utf-8"
     )
+    port = free_port()
+    process, handle, log_path = launch(valid_root, port, llm_port, {})
     try:
         wait_health(port, process, log_path)
         status, payload, _, _ = json_call(
@@ -1485,6 +1865,16 @@ def scenario_16_failure_and_shutdown(
     h: Harness, process: subprocess.Popen[bytes], log_path: Path
 ) -> None:
     reader = h.require_default_reader()
+    h.mock.embedding_fail_mode = True
+    try:
+        status, embed_err, _, _ = chat(h.port, "default", "埋め込み障害")
+    finally:
+        h.mock.embedding_fail_mode = False
+    assert status == 502, (status, embed_err)
+    assert "mock-embedding-secret" not in str(embed_err.get("message")), embed_err
+    assert chat(h.port, "default", "埋め込み復旧")[0] == 200
+    compacted_until = check_compaction(h.root, h.mock.port)
+    check_soul(h.root, h.mock.port)
     h.mock.fail_mode = True
     status, accepted, _, _ = h.post(
         {
@@ -1524,10 +1914,11 @@ def scenario_16_failure_and_shutdown(
         encoding="utf-8", errors="replace"
     )
     sigterm_exit = check_sigterm(h.root, h.mock.port)
-    check_persona(h.root, h.mock.port)
     emit(
-        "scenario_16=ok failure_resilience_redaction_and_sigint_teardown="
-        f"{exit_code} sigterm_exit={sigterm_exit} persona_strict=True"
+        "scenario_16=ok embedding_fail_fast=True compaction_digest=True "
+        f"compacted_until={compacted_until[:8]} "
+        "failure_resilience_redaction_and_sigint_teardown="
+        f"{exit_code} sigterm_exit={sigterm_exit} soul_strict=True"
     )
 
 
@@ -1560,7 +1951,7 @@ def main() -> int:
                 scenario_6_note_surfaced(h)
                 scenario_7_ignore(h)
                 scenario_8_multi_conversation(h)
-                scenario_9_core_memory(h)
+                scenario_9_memory_layer(h)
                 scenario_10_injection(h)
                 scenario_11_cross_conversation(h, proactive_id)
                 scenario_12_input_guards(h)

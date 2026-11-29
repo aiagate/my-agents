@@ -1,26 +1,36 @@
-# 会話履歴
+# 会話履歴とコンテキスト
 
 ## Sub-features
 
-- `messages` と `events` は `conversation_id` ごとに独立。
-- `GET /memory?conversation_id=` は `core.md`（user / relationship / arc）と
-  `counts: {messages, events}` を返す。
+- `messages` と `events` は `conversation_id` ごとに独立。メッセージ・イベント・SSE・
+  コンテキスト件数は会話をまたがない。`SOUL.md` / `USER.md` / `MEMORY.md` / `daily/` /
+  `notes/` は全会話で共有する。
 - `GET /timeline?conversation_id=&limit=` は会話メッセージとイベント台帳を統合した
   `TimelineItem`（`item_id` / `kind` / `conversation_id` / `content` / `created_at` /
   `event_id` / `origin`）を返す。`limit` は既定 50 で、SQL で末尾 N 件を選んで
   `item_id` 昇順に並べる（欠落しない replay 用）。`SPEAK` は 1 件の `turn` だけを投影し、
   `action` / `reason` は含まない（`GET /events/{event_id}` で確認する）。
 - `GET /context?conversation_id=` は `stable_prefix` と SHA-256、
-  `dynamic_section`（当日日付）、`event_section`（未処理 `note` の文脈）、
-  `omitted_events`（文脈に載らなかった未処理 `note` の件数）を返す。
+  `rolling_summary`、`compacted_until_message_id`、JST の `turn_context`、
+  `event_section`、`omitted_events`、`budget`、`counts` を返す。
+- `budget` は `stable_tokens` / `summary_tokens` / `history_tokens` /
+  `turn_context_tokens` / `user_message_tokens` / `total_tokens` /
+  `budget_tokens` を持つ。合計が `CONTEXT_INPUT_BUDGET_TOKENS` を超えるターンは
+  422 になる。
 - `conversation_id` は 1〜128 文字で制御文字を含まない。空文字は `default` とみなし、
-  違反は `/events` / `/chat` / `/stream` / `/timeline` / `/context` / `/memory` /
-  `/reset` のすべてで 422 `invalid_conversation_id` になる。
+  違反は `/events` / `/chat` / `/stream` / `/timeline` / `/context` / `/reset` の
+  すべてで 422 `invalid_conversation_id` になる。`/memory` と `/memory/audit` は
+  会話に依存しないため `conversation_id` を取らない。
 - 履歴操作は HTTP API と `POST /reset?conversation_id=` のみ。スラッシュコマンドはない。
-- SQLite スキーマは v4（`conversations` / `messages` / `events` /
-  `push_subscriptions`）。`messages.message_id` と `events.event_id` は UUIDv7 の
-  TEXT で、`SPEAK` の本文は `messages` の `origin="proactive"` 行と
-  `source_event_id` で紐づく。
+- SQLite スキーマは `state.db` v5（`conversations` / `messages` / `events` /
+  `push_subscriptions` / `conversation_compactions` / `memory_access_stats` /
+  `memory_audit_log`）と `memory_index.db` v1。`messages.message_id` と
+  `events.event_id` は UUIDv7 の TEXT で、`SPEAK` の本文は `messages` の
+  `origin="proactive"` 行と `source_event_id` で紐づく。
+- 未圧縮メッセージの推定トークン数が `COMPACTION_TRIGGER_TOKENS` を超えると、ターン後
+  処理が古い半分を `CompactionOutput` に要約し、`conversation_compactions` に
+  `summary_text` と `compacted_until_message_id` を保存する。要約は次ターンの
+  `rolling_summary` になり、`daily_digest` は `daily/YYYY-MM-DD.md` へ追記する。
 
 ## 駆動手順
 
@@ -44,11 +54,12 @@ wait "$pid"    # 0
 ## Gotchas
 
 - 会話の操作はすべて HTTP API。スラッシュコマンドや対話 CLI は存在しない。
-- `stable_prefix_sha256` は stable prefix の入力（`core.md`、`PERSONA_PATH`、指示文）
-  が変わらなければ、会話ターン進行・日付変更・外部イベント追加・外部ツール呼び出しでは
-  変化しない。`update_core_memory` が `core.md` を実際に書き換えたときだけ変わる
-  （拒否された更新では変わらない）。
-- スキーマは v4。旧 v1 / v2 / v3 DB は起動時に拒否されるため、検証時は新しい
-  `DATA_DIR` を指定する。
-- `POST /reset` はメッセージとイベントを削除し、epoch を進める。Core Memory は
+- `stable_prefix_sha256` は standing memory（`SOUL.md` / `USER.md` / `MEMORY.md`）が
+  変わらなければ、会話ターン進行・日付変更・外部イベント追加・外部ツール呼び出しでは
+  変化しない。記憶抽出が `MEMORY.md` を実際に書き換えたときだけ変わる。
+- スキーマは `state.db` v5 / `memory_index.db` v1。旧バージョンは起動時に拒否される
+  ため、検証時は新しい `DATA_DIR` を指定する。
+- `POST /reset` はメッセージとイベントを削除し、epoch を進める。Standing memory は
   会話をまたいで共有されるため削除されない。
+- 圧縮は非同期のターン後処理で走る。直後の `GET /context` がまだ空でも、
+  `conversation_compactions` の行ができるまで待つ。

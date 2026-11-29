@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from typing import Protocol, assert_never
 from urllib.parse import quote
 from uuid import uuid7
@@ -11,15 +11,27 @@ from flow_res import Err, Ok, Result, is_err
 from my_agents.core.context import (
     AssembledContext,
     assemble_context,
+    plan_compaction,
     stable_prefix_sha256,
 )
 from my_agents.core.events import sanitize_single_line, validate_envelope
-from my_agents.core.memory import memory_char_count
+from my_agents.core.memory import (
+    append_markdown_section,
+    core_memory_char_count,
+    daily_rel_path,
+    edit_memory_document,
+    edit_note_document,
+    edit_user_document,
+    format_daily_compaction_digest,
+    format_daily_demotions,
+    format_daily_extraction,
+)
 from my_agents.core.types import (
     AppError,
     AppErrorKind,
-    CharacterPersona,
     ChatMessage,
+    CompactionOutput,
+    CompactionState,
     ContextSnapshot,
     ConversationSummary,
     EventAction,
@@ -28,19 +40,28 @@ from my_agents.core.types import (
     EventReceipt,
     EventRecord,
     EventStatus,
-    MemoryBlocks,
+    IndexSyncStats,
+    MemoryAuditOp,
+    MemoryAuditRecord,
+    MemoryExtractionPlan,
+    MemoryOpAction,
+    MemoryProvenance,
     MemorySnapshot,
     MessageOrigin,
     PushPayload,
     PushSubscription,
     SecretStr,
+    StandingMemory,
     TimelineItem,
     TimelineKind,
     TurnOutcome,
     redact_secrets,
 )
+from my_agents.shell.embeddings import EmbeddingProvider
 from my_agents.shell.llm import ChatReply
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
+from my_agents.shell.memory_index import MemoryIndex
+from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import NoopDeliverer, ProactiveDeliverer
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import MessageEntry, Store
@@ -55,22 +76,44 @@ class EngineLlm(Protocol):
         self,
         conversation_id: str,
         user_text: str,
-        history: Sequence[ChatMessage],
         context: AssembledContext,
     ) -> Result[ChatReply, AppError]: ...
 
     async def evaluate_event(
-        self, envelope: EventEnvelope, stable_prefix: str
+        self,
+        envelope: EventEnvelope,
+        stable_prefix: str,
+        proactive_preferences_md: str,
     ) -> Result[EventDecision, AppError]: ...
+
+    async def extract_memories(
+        self,
+        *,
+        user_text: str,
+        assistant_text: str | None,
+        standing: StandingMemory,
+        note_index: str,
+        now: datetime,
+        tz: tzinfo,
+    ) -> Result[MemoryExtractionPlan, AppError]: ...
+
+    async def compact_history(
+        self,
+        *,
+        previous_summary: str,
+        messages: Sequence[ChatMessage],
+    ) -> Result[CompactionOutput, AppError]: ...
 
 
 class CharacterEngine:
     def __init__(
         self,
         store: Store,
+        workspace: MemoryWorkspace,
+        memory_index: MemoryIndex,
+        embeddings: EmbeddingProvider,
         llm: EngineLlm,
         settings: Settings,
-        persona: CharacterPersona,
         logger: IAppLogger,
         *,
         clock: Callable[[], datetime] | None = None,
@@ -78,9 +121,11 @@ class CharacterEngine:
         redactions: Sequence[SecretStr] = (),
     ) -> None:
         self._store = store
+        self._workspace = workspace
+        self._memory_index = memory_index
+        self._embeddings = embeddings
         self._llm = llm
         self._settings = settings
-        self._persona = persona
         self._logger = logger
         self._clock = clock or (lambda: datetime.now(UTC))
         self._deliverer = deliverer or NoopDeliverer()
@@ -88,6 +133,7 @@ class CharacterEngine:
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._subscribers: dict[str, set[asyncio.Queue[TimelineItem | None]]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._post_turn_tasks: dict[str, asyncio.Task[None]] = {}
 
     def _lock_for(self, conversation_id: str) -> asyncio.Lock:
         lock = self._locks.get(conversation_id)
@@ -110,6 +156,20 @@ class CharacterEngine:
         return await asyncio.to_thread(operation)
 
     async def start(self) -> Result[None, AppError]:
+        initialized = await self._call_store(self._workspace.ensure_initialized)
+        if is_err(initialized):
+            return initialized
+        standing = await self._call_store(self._workspace.read_standing)
+        if is_err(standing):
+            return standing
+        synced = await self._memory_index.sync(
+            self._workspace,
+            self._embeddings,
+            tz=self._settings.tzinfo,
+            now=self._clock(),
+        )
+        if is_err(synced):
+            return synced
         return await self._llm.start()
 
     def _publish(self, item: TimelineItem) -> None:
@@ -134,29 +194,38 @@ class CharacterEngine:
             group = self._subscribers.get(conversation_id)
             if group is not None:
                 group.discard(queue)
-                if not group:
-                    self._subscribers.pop(conversation_id, None)
 
-    async def _load_context(
-        self, conversation_id: str, now: datetime
-    ) -> Result[tuple[AssembledContext, MemoryBlocks], AppError]:
-        memory = await self._call_store(self._store.read_memory)
-        if is_err(memory):
-            return memory
-        pending = await self._call_store(
-            lambda: self._store.list_pending_notes(conversation_id, limit=5)
+    async def _load_state(
+        self, conversation_id: str
+    ) -> Result[
+        tuple[
+            StandingMemory,
+            CompactionState | None,
+            tuple[ChatMessage, ...],
+        ],
+        AppError,
+    ]:
+        standing = await self._call_store(self._workspace.read_standing)
+        if is_err(standing):
+            return standing
+        compaction = await self._call_store(
+            lambda: self._store.get_compaction(conversation_id)
         )
-        if is_err(pending):
-            return pending
-        events, total_pending = pending.value
-        assembled = assemble_context(
-            self._persona,
-            memory.value,
-            events,
-            now=now,
-            pending_event_count=total_pending,
+        if is_err(compaction):
+            return compaction
+        after = (
+            None
+            if compaction.value is None
+            else compaction.value.compacted_until_message_id
         )
-        return Ok((assembled, memory.value))
+        messages = await self._call_store(
+            lambda: self._store.uncompacted_messages(
+                conversation_id, after_message_id=after
+            )
+        )
+        if is_err(messages):
+            return messages
+        return Ok((standing.value, compaction.value, messages.value))
 
     async def submit_message(
         self, conversation_id: str, text: str
@@ -165,26 +234,67 @@ class CharacterEngine:
         if not normalized:
             return Err(AppError(AppErrorKind.VALIDATION, "Message must not be empty."))
         async with self._lock_for(conversation_id):
+            pending = self._post_turn_tasks.pop(conversation_id, None)
+            if pending is not None:
+                await pending
             now = self._clock()
+            synced = await self._memory_index.sync(
+                self._workspace,
+                self._embeddings,
+                tz=self._settings.tzinfo,
+                now=now,
+            )
+            if is_err(synced):
+                return synced
+            loaded = await self._load_state(conversation_id)
+            if is_err(loaded):
+                return loaded
+            standing, compaction, history = loaded.value
+            state = await self._call_store(
+                lambda: self._store.get_state(conversation_id)
+            )
+            if is_err(state):
+                return state
+            pending_notes = await self._call_store(
+                lambda: self._store.list_pending_notes(conversation_id, limit=5)
+            )
+            if is_err(pending_notes):
+                return pending_notes
+            events, total_pending = pending_notes.value
+            access_stats = await self._call_store(self._store.list_memory_access_stats)
+            if is_err(access_stats):
+                return access_stats
+            recalled = await self._memory_index.search_hybrid(
+                normalized,
+                self._embeddings,
+                access_stats.value,
+                now=now,
+                token_budget=self._settings.recall_token_budget,
+                exclude_standing=True,
+            )
+            if is_err(recalled):
+                return recalled
+            assembled = assemble_context(
+                standing,
+                events,
+                now=now,
+                tz=self._settings.tzinfo,
+                budget=self._settings.context_budget,
+                history=history,
+                compaction=compaction,
+                recalled_memories=recalled.value,
+                last_user_activity_at=state.value.last_user_activity_at,
+                user_message=normalized,
+                pending_event_count=total_pending,
+            )
+            if is_err(assembled):
+                return assembled
             bumped = await self._call_store(
                 lambda: self._store.bump_epoch(conversation_id, now)
             )
             if is_err(bumped):
                 return bumped
-            loaded = await self._load_context(conversation_id, now)
-            if is_err(loaded):
-                return loaded
-            assembled, _ = loaded.value
-            history = await self._call_store(
-                lambda: self._store.recent_messages(
-                    conversation_id, limit=self._settings.recent_messages_limit
-                )
-            )
-            if is_err(history):
-                return history
-            reply = await self._llm.chat(
-                conversation_id, normalized, history.value, assembled
-            )
+            reply = await self._llm.chat(conversation_id, normalized, assembled.value)
             if is_err(reply):
                 return reply
             entries: tuple[MessageEntry, ...] = (
@@ -192,27 +302,382 @@ class CharacterEngine:
                 ("assistant", MessageOrigin.REPLY, reply.value.text, None),
             )
             saved = await self._call_store(
-                lambda: self._store.append_messages(conversation_id, entries, now)
+                lambda: self._store.commit_turn(
+                    conversation_id,
+                    entries,
+                    surfaced_event_ids=assembled.value.rendered_event_ids,
+                    recalled_chunk_keys=tuple(
+                        item.chunk.chunk_key
+                        for item in assembled.value.recalled_memories
+                    ),
+                    now=now,
+                )
             )
             if is_err(saved):
                 return saved
-            surfaced = assembled.rendered_event_ids
-            if surfaced and is_err(
-                await self._call_store(lambda: self._store.mark_surfaced(surfaced, now))
-            ):
-                return Err(
-                    AppError(AppErrorKind.STORAGE, "Could not mark ambient events.")
-                )
             self._publish(_message_item(saved.value[-1]))
+            task = asyncio.create_task(
+                self._run_post_turn(
+                    conversation_id,
+                    saved.value[0],
+                    saved.value[-1],
+                    assembled.value.rendered_event_ids,
+                    now,
+                )
+            )
+            self._tasks.add(task)
+            self._post_turn_tasks[conversation_id] = task
+            task.add_done_callback(
+                lambda done: self._forget_post_turn(conversation_id, done)
+            )
             return Ok(
                 TurnOutcome(
                     conversation_id,
                     reply.value.text,
                     saved.value[-1].message_id,
-                    surfaced,
-                    reply.value.memory_updates,
+                    assembled.value.rendered_event_ids,
+                    tuple(
+                        item.chunk.chunk_id
+                        for item in assembled.value.recalled_memories
+                    ),
                 )
             )
+
+    def _forget_post_turn(self, conversation_id: str, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if self._post_turn_tasks.get(conversation_id) is task:
+            self._post_turn_tasks.pop(conversation_id, None)
+
+    async def _run_post_turn(
+        self,
+        conversation_id: str,
+        user_msg: ChatMessage,
+        assistant_msg: ChatMessage,
+        surfaced_event_ids: Sequence[str],
+        now: datetime,
+    ) -> None:
+        try:
+            extracted = await self._extract_turn_memory(
+                user_msg, assistant_msg, surfaced_event_ids, now
+            )
+            if is_err(extracted):
+                self._log_post_turn("post_turn_memory_failed", extracted.error.message)
+        except Exception as exc:
+            self._log_post_turn(
+                "post_turn_memory_failed", f"{type(exc).__name__}: {exc}"
+            )
+        try:
+            compacted = await self._compact_turn(conversation_id, now)
+            if is_err(compacted):
+                self._log_post_turn(
+                    "post_turn_compaction_failed", compacted.error.message
+                )
+        except Exception as exc:
+            self._log_post_turn(
+                "post_turn_compaction_failed", f"{type(exc).__name__}: {exc}"
+            )
+
+    def _log_post_turn(self, event: str, message: str) -> None:
+        self._logger.log(
+            LogEntry(
+                LogLevel.ERROR,
+                event,
+                redact_secrets(message, self._redactions),
+            )
+        )
+
+    async def _extract_turn_memory(
+        self,
+        user_msg: ChatMessage,
+        assistant_msg: ChatMessage,
+        surfaced_event_ids: Sequence[str],
+        now: datetime,
+    ) -> Result[None, AppError]:
+        standing = await self._call_store(self._workspace.read_standing)
+        if is_err(standing):
+            return standing
+        listed = await self._call_store(lambda: self._workspace.list_files("notes/"))
+        if is_err(listed):
+            return listed
+        note_index = "\n".join(
+            f"- {rel_path} ({size_bytes} bytes)"
+            + (f": {', '.join(headings)}" if headings else "")
+            for rel_path, size_bytes, headings in listed.value
+        )
+        tainted = bool(surfaced_event_ids)
+        provenance = (
+            MemoryProvenance.USER_ONLY_TAINTED_TURN
+            if tainted
+            else MemoryProvenance.USER_TURN
+        )
+        plan = await self._llm.extract_memories(
+            user_text=user_msg.content,
+            assistant_text=None if tainted else assistant_msg.content,
+            standing=standing.value,
+            note_index=note_index,
+            now=now,
+            tz=self._settings.tzinfo,
+        )
+        if is_err(plan):
+            return plan
+        return await self._apply_extraction_plan(
+            plan.value, standing.value, assistant_msg, provenance, now
+        )
+
+    async def _apply_extraction_plan(
+        self,
+        plan: MemoryExtractionPlan,
+        standing: StandingMemory,
+        assistant_msg: ChatMessage,
+        provenance: MemoryProvenance,
+        now: datetime,
+    ) -> Result[None, AppError]:
+        tz = self._settings.tzinfo
+        updates: dict[str, str] = {}
+        audits: list[MemoryAuditRecord] = []
+
+        memory_md = standing.memory_md
+        demoted: tuple[str, ...] = ()
+        if plan.core_ops or plan.demotions:
+            edited = edit_memory_document(
+                standing.memory_md,
+                plan.core_ops,
+                demotions=plan.demotions,
+                user_md=standing.user_md,
+                max_chars=self._settings.core_memory_max_chars,
+            )
+            if is_err(edited):
+                return edited
+            memory_md, demoted = edited.value
+            updates["MEMORY.md"] = memory_md
+            audits.append(
+                _audit_record(
+                    "MEMORY.md",
+                    MemoryAuditOp.REWRITE,
+                    standing.memory_md,
+                    memory_md,
+                    assistant_msg.message_id,
+                    provenance,
+                    now,
+                    "post-turn core memory extraction",
+                )
+            )
+            for demotion, rendered in zip(plan.demotions, demoted, strict=True):
+                audits.append(
+                    _audit_record(
+                        "MEMORY.md",
+                        MemoryAuditOp.DEMOTE,
+                        demotion.old_text,
+                        rendered,
+                        assistant_msg.message_id,
+                        provenance,
+                        now,
+                        demotion.reason,
+                    )
+                )
+
+        if plan.user_ops:
+            edited_user = edit_user_document(
+                standing.user_md,
+                plan.user_ops,
+                memory_md=memory_md,
+                max_chars=self._settings.core_memory_max_chars,
+            )
+            if is_err(edited_user):
+                return edited_user
+            updates["USER.md"] = edited_user.value
+            audits.append(
+                _audit_record(
+                    "USER.md",
+                    MemoryAuditOp.REWRITE,
+                    standing.user_md,
+                    edited_user.value,
+                    assistant_msg.message_id,
+                    provenance,
+                    now,
+                    "post-turn user memory extraction",
+                )
+            )
+
+        daily_sections: list[str] = []
+        if demoted:
+            daily_sections.append(format_daily_demotions(demoted, now=now, tz=tz))
+        if plan.daily_entries:
+            daily_sections.append(
+                format_daily_extraction(
+                    plan.daily_entries,
+                    now=now,
+                    tz=tz,
+                    source_message_ids=(assistant_msg.message_id,),
+                    provenance=provenance,
+                )
+            )
+        rendered_daily = "".join(section for section in daily_sections if section)
+        if rendered_daily:
+            rel_path = daily_rel_path(now, tz)
+            existing = await self._call_store(
+                lambda rel_path=rel_path: self._workspace.read_optional(rel_path)
+            )
+            if is_err(existing):
+                return existing
+            updated_daily = append_markdown_section(existing.value, rendered_daily)
+            updates[rel_path] = updated_daily
+            audits.append(
+                _audit_record(
+                    rel_path,
+                    MemoryAuditOp.APPEND,
+                    existing.value,
+                    updated_daily,
+                    assistant_msg.message_id,
+                    provenance,
+                    now,
+                    "post-turn daily extraction",
+                )
+            )
+
+        note_texts: dict[str, str] = {}
+        for op in plan.note_ops:
+            rel_path = f"notes/{op.slug}.md"
+            if rel_path in note_texts:
+                existing_text = note_texts[rel_path]
+            else:
+                existing_note = await self._call_store(
+                    lambda rel_path=rel_path: self._workspace.read_optional(rel_path)
+                )
+                if is_err(existing_note):
+                    return existing_note
+                existing_text = existing_note.value
+            edited_note = edit_note_document(existing_text, op)
+            if is_err(edited_note):
+                return edited_note
+            note_texts[rel_path] = edited_note.value
+            updates[rel_path] = edited_note.value
+            audits.append(
+                _audit_record(
+                    rel_path,
+                    _audit_op(op.action),
+                    existing_text,
+                    edited_note.value,
+                    assistant_msg.message_id,
+                    provenance,
+                    now,
+                    op.reason,
+                )
+            )
+
+        if not updates:
+            return Ok(None)
+        written = await self._call_store(
+            lambda: self._workspace.write_files_atomic(tuple(updates.items()))
+        )
+        if is_err(written):
+            return written
+        appended = await self._call_store(
+            lambda: self._store.append_memory_audit(tuple(audits))
+        )
+        if is_err(appended):
+            return appended
+        synced = await self._memory_index.sync(
+            self._workspace, self._embeddings, tz=tz, now=now
+        )
+        if is_err(synced):
+            return synced
+        return Ok(None)
+
+    async def _compact_turn(
+        self, conversation_id: str, now: datetime
+    ) -> Result[None, AppError]:
+        compaction = await self._call_store(
+            lambda: self._store.get_compaction(conversation_id)
+        )
+        if is_err(compaction):
+            return compaction
+        after = (
+            None
+            if compaction.value is None
+            else compaction.value.compacted_until_message_id
+        )
+        messages = await self._call_store(
+            lambda: self._store.uncompacted_messages(
+                conversation_id, after_message_id=after
+            )
+        )
+        if is_err(messages):
+            return messages
+        plan = plan_compaction(
+            messages.value,
+            trigger_tokens=self._settings.compaction_trigger_tokens,
+        )
+        if plan is None:
+            return Ok(None)
+        older, until_id = plan
+        output = await self._llm.compact_history(
+            previous_summary=""
+            if compaction.value is None
+            else compaction.value.summary_text,
+            messages=older,
+        )
+        if is_err(output):
+            return output
+        previous_count = (
+            0 if compaction.value is None else compaction.value.compacted_message_count
+        )
+        saved = await self._call_store(
+            lambda: self._store.save_compaction(
+                CompactionState(
+                    conversation_id,
+                    output.value.summary,
+                    until_id,
+                    previous_count + len(older),
+                    now,
+                )
+            )
+        )
+        if is_err(saved):
+            return saved
+        digest = output.value.daily_digest.strip()
+        if not digest:
+            return Ok(None)
+        tz = self._settings.tzinfo
+        rel_path = daily_rel_path(now, tz)
+        existing = await self._call_store(
+            lambda rel_path=rel_path: self._workspace.read_optional(rel_path)
+        )
+        if is_err(existing):
+            return existing
+        section = format_daily_compaction_digest(
+            digest, now=now, tz=tz, conversation_id=conversation_id
+        )
+        updated = append_markdown_section(existing.value, section)
+        written = await self._call_store(
+            lambda: self._workspace.write_files_atomic(((rel_path, updated),))
+        )
+        if is_err(written):
+            return written
+        appended = await self._call_store(
+            lambda: self._store.append_memory_audit(
+                (
+                    _audit_record(
+                        rel_path,
+                        MemoryAuditOp.APPEND,
+                        existing.value,
+                        updated,
+                        None,
+                        MemoryProvenance.COMPACTION,
+                        now,
+                        "post-turn compaction digest",
+                    ),
+                )
+            )
+        )
+        if is_err(appended):
+            return appended
+        synced = await self._memory_index.sync(
+            self._workspace, self._embeddings, tz=tz, now=now
+        )
+        if is_err(synced):
+            return synced
+        return Ok(None)
 
     async def ingest_event(
         self, conversation_id: str, raw: dict[str, object]
@@ -267,14 +732,25 @@ class CharacterEngine:
         self, envelope: EventEnvelope, received_epoch: int
     ) -> None:
         try:
-            memory = await self._call_store(self._store.read_memory)
-            if is_err(memory):
-                await self._fail(envelope, memory.error.message)
+            standing = await self._call_store(self._workspace.read_standing)
+            if is_err(standing):
+                await self._fail(envelope, standing.error.message)
                 return
-            stable_prefix = assemble_context(
-                self._persona, memory.value, (), now=self._clock()
-            ).stable_prefix
-            decision = await self._llm.evaluate_event(envelope, stable_prefix)
+            assembled = assemble_context(
+                standing.value,
+                (),
+                now=self._clock(),
+                tz=self._settings.tzinfo,
+                budget=self._settings.context_budget,
+            )
+            if is_err(assembled):
+                await self._fail(envelope, assembled.error.message)
+                return
+            decision = await self._llm.evaluate_event(
+                envelope,
+                assembled.value.stable_prefix,
+                standing.value.proactive_preferences_md,
+            )
             if is_err(decision):
                 await self._fail(envelope, decision.error.message)
                 return
@@ -299,7 +775,7 @@ class CharacterEngine:
                     self._publish(_message_item(result.message))
                     push_payload = PushPayload(
                         conversation_id=envelope.conversation_id,
-                        title=self._persona.name,
+                        title=standing.value.soul.name,
                         body=result.message.content[:200],
                         url=f"/?c={quote(envelope.conversation_id, safe='')}",
                         tag=f"proactive:{envelope.event_id}",
@@ -365,16 +841,42 @@ class CharacterEngine:
     def get_event(self, event_id: str) -> Result[EventRecord | None, AppError]:
         return self._store.get_event(event_id)
 
-    def get_memory_snapshot(
-        self, conversation_id: str
-    ) -> Result[MemorySnapshot, AppError]:
-        memory = self._store.read_memory()
-        if is_err(memory):
-            return memory
-        counts = self._store.counts(conversation_id)
-        if is_err(counts):
-            return counts
-        return Ok(MemorySnapshot(conversation_id, memory.value, counts.value))
+    def get_memory_snapshot(self) -> Result[MemorySnapshot, AppError]:
+        standing = self._workspace.read_standing()
+        if is_err(standing):
+            return standing
+        stats = self._memory_index.stats()
+        if is_err(stats):
+            return stats
+        indexed_files, indexed_chunks = stats.value
+        return Ok(
+            MemorySnapshot(
+                soul_name=standing.value.soul.name,
+                user_md=standing.value.user_md,
+                memory_md=standing.value.memory_md,
+                proactive_preferences_md=standing.value.proactive_preferences_md,
+                core_chars=core_memory_char_count(
+                    standing.value.user_md, standing.value.memory_md
+                ),
+                core_max_chars=self._settings.core_memory_max_chars,
+                indexed_files=indexed_files,
+                indexed_chunks=indexed_chunks,
+                embedding_model=self._embeddings.model,
+            )
+        )
+
+    async def reindex_memory(self) -> Result[IndexSyncStats, AppError]:
+        return await self._memory_index.rebuild(
+            self._workspace,
+            self._embeddings,
+            tz=self._settings.tzinfo,
+            now=self._clock(),
+        )
+
+    def list_memory_audit(
+        self, *, limit: int = 50
+    ) -> Result[tuple[MemoryAuditRecord, ...], AppError]:
+        return self._store.list_memory_audit(limit=limit)
 
     async def context_snapshot(
         self, conversation_id: str
@@ -382,24 +884,51 @@ class CharacterEngine:
         state = await self._call_store(lambda: self._store.get_state(conversation_id))
         if is_err(state):
             return state
-        loaded = await self._load_context(conversation_id, self._clock())
+        loaded = await self._load_state(conversation_id)
         if is_err(loaded):
             return loaded
+        standing, compaction, history = loaded.value
+        pending_notes = await self._call_store(
+            lambda: self._store.list_pending_notes(conversation_id, limit=5)
+        )
+        if is_err(pending_notes):
+            return pending_notes
+        events, total_pending = pending_notes.value
         counts = await self._call_store(lambda: self._store.counts(conversation_id))
         if is_err(counts):
             return counts
-        assembled, memory = loaded.value
+        assembled = assemble_context(
+            standing,
+            events,
+            now=self._clock(),
+            tz=self._settings.tzinfo,
+            budget=self._settings.context_budget,
+            history=history,
+            compaction=compaction,
+            last_user_activity_at=state.value.last_user_activity_at,
+            pending_event_count=total_pending,
+        )
+        if is_err(assembled):
+            return assembled
+        context = assembled.value
         return Ok(
             ContextSnapshot(
                 conversation_id=conversation_id,
                 epoch=state.value.epoch,
-                stable_prefix=assembled.stable_prefix,
-                stable_prefix_sha256=stable_prefix_sha256(assembled.stable_prefix),
-                dynamic_section=assembled.dynamic_section,
-                event_section=assembled.event_section,
-                omitted_events=assembled.omitted_events,
+                stable_prefix=context.stable_prefix,
+                stable_prefix_sha256=stable_prefix_sha256(context.stable_prefix),
+                rolling_summary=context.rolling_summary,
+                compacted_until_message_id=(
+                    None
+                    if compaction is None
+                    else compaction.compacted_until_message_id
+                ),
+                turn_context=context.turn_context,
+                event_section=context.event_section,
+                recalled_chunks=(),
+                budget=context.budget,
+                omitted_events=context.omitted_events,
                 counts=counts.value,
-                memory_chars=memory_char_count(memory),
             )
         )
 
@@ -413,6 +942,7 @@ class CharacterEngine:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._post_turn_tasks.clear()
         for group in self._subscribers.values():
             for queue in group:
                 if queue.full():
@@ -421,7 +951,45 @@ class CharacterEngine:
                 queue.put_nowait(None)
         self._subscribers.clear()
         await self._llm.aclose()
+        await self._embeddings.aclose()
         await self._deliverer.aclose()
+
+
+def _audit_op(action: MemoryOpAction) -> MemoryAuditOp:
+    match action:
+        case "append":
+            return MemoryAuditOp.APPEND
+        case "replace":
+            return MemoryAuditOp.REPLACE
+        case "rewrite":
+            return MemoryAuditOp.REWRITE
+        case "delete":
+            return MemoryAuditOp.DELETE
+        case _:
+            assert_never(action)
+
+
+def _audit_record(
+    target_path: str,
+    op: MemoryAuditOp,
+    before_text: str,
+    after_text: str,
+    source_turn_id: str | None,
+    provenance: MemoryProvenance,
+    now: datetime,
+    reason: str,
+) -> MemoryAuditRecord:
+    return MemoryAuditRecord(
+        revision_id=str(uuid7()),
+        target_path=target_path,
+        op=op,
+        before_text=before_text,
+        after_text=after_text,
+        source_turn_id=source_turn_id,
+        provenance=provenance,
+        reason=reason,
+        created_at=now,
+    )
 
 
 def _message_item(message: ChatMessage) -> TimelineItem:

@@ -1,10 +1,6 @@
-import fcntl
-import os
-import re
 import sqlite3
-import tempfile
-from collections.abc import Callable, Generator, Sequence
-from contextlib import closing, contextmanager, suppress
+from collections.abc import Callable, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +18,7 @@ from my_agents.core.types import (
     AppError,
     AppErrorKind,
     ChatMessage,
+    CompactionState,
     ConversationCounts,
     ConversationState,
     ConversationSummary,
@@ -29,8 +26,8 @@ from my_agents.core.types import (
     EventDecision,
     EventRecord,
     EventStatus,
-    MemoryBlock,
-    MemoryBlocks,
+    MemoryAccessStat,
+    MemoryAuditRecord,
     MessageOrigin,
     ProactivePolicy,
     PushSubscription,
@@ -39,7 +36,7 @@ from my_agents.core.types import (
 )
 
 type MessageEntry = tuple[Role, MessageOrigin, str, str | None]
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +109,39 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_compactions (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+        summary_text TEXT NOT NULL,
+        compacted_until_message_id TEXT NOT NULL,
+        compacted_message_count INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_access_stats (
+        chunk_key TEXT PRIMARY KEY,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        last_accessed_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_audit_log (
+        revision_id TEXT PRIMARY KEY,
+        target_path TEXT NOT NULL,
+        op TEXT NOT NULL,
+        before_text TEXT NOT NULL,
+        after_text TEXT NOT NULL,
+        source_turn_id TEXT,
+        provenance TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS memory_audit_recency
+    ON memory_audit_log(revision_id DESC)
+    """,
 )
 
 
@@ -129,6 +159,9 @@ _EVENT = TypeAdapter(EventRecord)
 _SUMMARY = TypeAdapter(ConversationSummary)
 _PUSH = TypeAdapter(PushSubscription)
 _TIMELINE = TypeAdapter(TimelineItem)
+_COMPACTION = TypeAdapter(CompactionState)
+_ACCESS_STAT = TypeAdapter(MemoryAccessStat)
+_AUDIT_RECORD = TypeAdapter(MemoryAuditRecord)
 
 
 # PL019 bans exception subclasses in src, so the internal not-found signal is an alias.
@@ -163,6 +196,18 @@ def _timeline_item(row: sqlite3.Row) -> TimelineItem:
     return _TIMELINE.validate_python(dict(row))
 
 
+def _compaction(row: sqlite3.Row) -> CompactionState:
+    return _COMPACTION.validate_python(dict(row))
+
+
+def _access_stat(row: sqlite3.Row) -> MemoryAccessStat:
+    return _ACCESS_STAT.validate_python(dict(row))
+
+
+def _audit_record(row: sqlite3.Row) -> MemoryAuditRecord:
+    return _AUDIT_RECORD.validate_python(dict(row))
+
+
 def _check_version(version: int, tables: int) -> None:
     if version == CURRENT_SCHEMA_VERSION:
         return
@@ -189,12 +234,10 @@ class Store:
     def __init__(
         self,
         db_path: Path,
-        memory_path: Path,
         *,
         schema_statements: Sequence[str] = _SCHEMA_STATEMENTS,
     ) -> None:
         self._db = db_path
-        self._memory = memory_path
         self._schema_statements = tuple(schema_statements)
         self._init_error: AppError | None = None
         if db_path.exists():
@@ -368,36 +411,97 @@ class Store:
             created_at=now.astimezone(UTC),
         )
 
-    def append_messages(
+    def uncompacted_messages(
+        self, conversation_id: str, *, after_message_id: str | None = None
+    ) -> Result[tuple[ChatMessage, ...], AppError]:
+        def run(connection: sqlite3.Connection) -> tuple[ChatMessage, ...]:
+            if after_message_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM messages WHERE conversation_id = ? "
+                    "ORDER BY message_id ASC",
+                    (conversation_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM messages WHERE conversation_id = ? "
+                    "AND message_id > ? ORDER BY message_id ASC",
+                    (conversation_id, after_message_id),
+                ).fetchall()
+            return tuple(_message(row) for row in rows)
+
+        return self._read(run, empty=())
+
+    def commit_turn(
         self,
         conversation_id: str,
         entries: Sequence[MessageEntry],
+        *,
+        surfaced_event_ids: Sequence[str] = (),
+        recalled_chunk_keys: Sequence[str] = (),
         now: datetime,
     ) -> Result[tuple[ChatMessage, ...], AppError]:
         def run(connection: sqlite3.Connection) -> tuple[ChatMessage, ...]:
             self._ensure_conversation(connection, conversation_id, now)
-            return tuple(
+            messages = tuple(
                 self._insert_message(connection, conversation_id, entry, now)
                 for entry in entries
             )
+            if surfaced_event_ids:
+                markers = ", ".join("?" for _ in surfaced_event_ids)
+                connection.execute(
+                    f"UPDATE events SET surfaced_at = ? WHERE event_id IN ({markers})",
+                    (_stamp(now), *surfaced_event_ids),
+                )
+            for chunk_key in dict.fromkeys(recalled_chunk_keys):
+                connection.execute(
+                    "INSERT INTO memory_access_stats "
+                    "(chunk_key, access_count, last_accessed_at) "
+                    "VALUES (?, 1, ?) "
+                    "ON CONFLICT(chunk_key) DO UPDATE SET "
+                    "access_count = memory_access_stats.access_count + 1, "
+                    "last_accessed_at = excluded.last_accessed_at",
+                    (chunk_key, _stamp(now)),
+                )
+            return messages
 
         return self._write(run)
 
-    def recent_messages(
-        self, conversation_id: str, *, limit: int = 30
-    ) -> Result[tuple[ChatMessage, ...], AppError]:
-        if limit <= 0:
-            return Ok(())
+    def get_compaction(
+        self, conversation_id: str
+    ) -> Result[CompactionState | None, AppError]:
+        def run(connection: sqlite3.Connection) -> CompactionState | None:
+            row = connection.execute(
+                "SELECT * FROM conversation_compactions WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            return None if row is None else _compaction(row)
 
-        def run(connection: sqlite3.Connection) -> tuple[ChatMessage, ...]:
-            rows = connection.execute(
-                "SELECT * FROM messages WHERE conversation_id = ? "
-                "ORDER BY message_id DESC LIMIT ?",
-                (conversation_id, limit),
-            ).fetchall()
-            return tuple(_message(row) for row in reversed(rows))
+        return self._read(run, empty=None)
 
-        return self._read(run, empty=())
+    def save_compaction(self, state: CompactionState) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            self._ensure_conversation(
+                connection, state.conversation_id, state.updated_at
+            )
+            connection.execute(
+                "INSERT INTO conversation_compactions "
+                "(conversation_id, summary_text, compacted_until_message_id, "
+                "compacted_message_count, updated_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET "
+                "summary_text = excluded.summary_text, "
+                "compacted_until_message_id = excluded.compacted_until_message_id, "
+                "compacted_message_count = excluded.compacted_message_count, "
+                "updated_at = excluded.updated_at",
+                (
+                    state.conversation_id,
+                    state.summary_text,
+                    state.compacted_until_message_id,
+                    state.compacted_message_count,
+                    _stamp(state.updated_at),
+                ),
+            )
+
+        return self._write(run)
 
     def insert_event(self, record: EventRecord) -> Result[EventRecord, AppError]:
         def run(connection: sqlite3.Connection) -> EventRecord:
@@ -628,21 +732,6 @@ class Store:
 
         return self._read(run, empty=())
 
-    def mark_surfaced(
-        self, event_ids: Sequence[str], now: datetime
-    ) -> Result[None, AppError]:
-        if not event_ids:
-            return Ok(None)
-
-        def run(connection: sqlite3.Connection) -> None:
-            markers = ", ".join("?" for _ in event_ids)
-            connection.execute(
-                f"UPDATE events SET surfaced_at = ? WHERE event_id IN ({markers})",
-                (_stamp(now), *event_ids),
-            )
-
-        return self._write(run)
-
     def counts(self, conversation_id: str) -> Result[ConversationCounts, AppError]:
         def run(connection: sqlite3.Connection) -> ConversationCounts:
             row = connection.execute(
@@ -738,6 +827,59 @@ class Store:
 
         return self._read(run, empty=())
 
+    def list_memory_access_stats(
+        self,
+    ) -> Result[dict[str, MemoryAccessStat], AppError]:
+        def run(connection: sqlite3.Connection) -> dict[str, MemoryAccessStat]:
+            rows = connection.execute("SELECT * FROM memory_access_stats").fetchall()
+            stats = (_access_stat(row) for row in rows)
+            return {stat.chunk_key: stat for stat in stats}
+
+        return self._read(run, empty={})
+
+    def append_memory_audit(
+        self, records: Sequence[MemoryAuditRecord]
+    ) -> Result[None, AppError]:
+        if not records:
+            return Ok(None)
+
+        def run(connection: sqlite3.Connection) -> None:
+            for record in records:
+                connection.execute(
+                    "INSERT INTO memory_audit_log "
+                    "(revision_id, target_path, op, before_text, after_text, "
+                    "source_turn_id, provenance, reason, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        record.revision_id,
+                        record.target_path,
+                        record.op.value,
+                        record.before_text,
+                        record.after_text,
+                        record.source_turn_id,
+                        record.provenance.value,
+                        record.reason,
+                        _stamp(record.created_at),
+                    ),
+                )
+
+        return self._write(run)
+
+    def list_memory_audit(
+        self, *, limit: int = 50
+    ) -> Result[tuple[MemoryAuditRecord, ...], AppError]:
+        if limit <= 0:
+            return Ok(())
+
+        def run(connection: sqlite3.Connection) -> tuple[MemoryAuditRecord, ...]:
+            rows = connection.execute(
+                "SELECT * FROM memory_audit_log ORDER BY revision_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return tuple(_audit_record(row) for row in rows)
+
+        return self._read(run, empty=())
+
     def reset_conversation(self, conversation_id: str) -> Result[int, AppError]:
         def run(connection: sqlite3.Connection) -> int:
             deleted = connection.execute(
@@ -745,6 +887,10 @@ class Store:
             ).rowcount
             connection.execute(
                 "DELETE FROM events WHERE conversation_id = ?", (conversation_id,)
+            )
+            connection.execute(
+                "DELETE FROM conversation_compactions WHERE conversation_id = ?",
+                (conversation_id,),
             )
             connection.execute(
                 "UPDATE conversations SET epoch = epoch + 1, "
@@ -755,119 +901,3 @@ class Store:
             return deleted
 
         return self._write(run)
-
-    def update_memory(
-        self, transform: Callable[[MemoryBlocks], Result[MemoryBlocks, AppError]]
-    ) -> Result[None, AppError]:
-        try:
-            with self._memory_lock():
-                memory = self.read_memory()
-                if isinstance(memory, Err):
-                    return memory
-                updated = transform(memory.value)
-                if isinstance(updated, Err):
-                    return updated
-                self._write_memory_unlocked(updated.value)
-        except (OSError, UnicodeError) as exc:
-            return Err(_storage(str(exc)))
-        return Ok(None)
-
-    @contextmanager
-    def _memory_lock(self) -> Generator[None]:
-        self._memory.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self._memory.with_name(f"{self._memory.name}.lock")
-        handle = os.open(lock_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        except BaseException:
-            os.close(handle)
-            raise
-        try:
-            yield
-        finally:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            finally:
-                os.close(handle)
-
-    def _write_memory_unlocked(self, blocks: MemoryBlocks) -> None:
-        temporary: Path | None = None
-        try:
-            try:
-                existing = self._memory.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                existing = ""
-            self._memory.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self._memory.parent, delete=False
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(_render_memory(blocks, existing))
-                handle.flush()
-                os.fsync(handle.fileno())
-            temporary.replace(self._memory)
-        except OSError, UnicodeError:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            raise
-
-    def read_memory(self) -> Result[MemoryBlocks, AppError]:
-        try:
-            text = self._memory.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return Ok(MemoryBlocks())
-        except (OSError, UnicodeError) as exc:
-            return Err(_storage(str(exc)))
-        return Ok(_parse_memory(text))
-
-
-def _parse_memory(text: str) -> MemoryBlocks:
-    sections: dict[str, list[str]] = {}
-    current: str | None = None
-    for line in text.splitlines():
-        if line.startswith("## "):
-            current = line[3:].strip()
-            sections[current] = []
-        elif current is not None:
-            sections[current].append(line)
-    return MemoryBlocks(
-        "\n".join(sections.get("user", [])).strip(),
-        "\n".join(sections.get("relationship", [])).strip(),
-        "\n".join(sections.get("arc", [])).strip(),
-    )
-
-
-_SECTION = re.compile(r"(?m)^## ")
-
-
-def _split_memory(text: str) -> tuple[str, list[tuple[str, str]]]:
-    matches = list(_SECTION.finditer(text))
-    if not matches:
-        return text, []
-    preamble = text[: matches[0].start()]
-    sections: list[tuple[str, str]] = []
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        raw = text[match.start() : end]
-        heading = raw.split("\n", 1)[0]
-        sections.append((heading[3:].strip(), raw))
-    return preamble, sections
-
-
-def _render_memory(blocks: MemoryBlocks, existing: str) -> str:
-    preamble, sections = _split_memory(existing)
-    known = {block.value: block for block in MemoryBlock}
-    rendered: list[str] = []
-    seen: set[str] = set()
-    for key, raw in sections:
-        block = known.get(key)
-        if block is None:
-            rendered.append(raw.rstrip("\n"))
-            continue
-        seen.add(key)
-        rendered.append(f"## {key}\n{blocks.value(block)}")
-    for block in MemoryBlock:
-        if block.value not in seen:
-            rendered.append(f"## {block.value}\n{blocks.value(block)}")
-    pieces = [piece for piece in (preamble.rstrip("\n"), *rendered) if piece]
-    return "\n\n".join(pieces) + "\n"

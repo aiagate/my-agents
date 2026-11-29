@@ -1,4 +1,5 @@
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,32 +9,42 @@ from flow_res import Err, Ok, Result
 from pydantic import SecretStr
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RequestUsage
 
 from my_agents.core.context import AssembledContext, assemble_context
+from my_agents.core.memory import DEFAULT_SOUL_MD, parse_soul
 from my_agents.core.types import (
-    DEFAULT_PERSONA,
     AppError,
     AppErrorKind,
     ChatMessage,
+    ContextBudget,
     EventAction,
     EventEnvelope,
     EventRecord,
     EventStatus,
-    MemoryBlock,
-    MemoryBlocks,
+    MemoryAccessStat,
+    MemoryChunk,
+    MemoryKind,
+    MemoryProvenance,
     MessageOrigin,
+    NormalizedHistory,
+    NormalizedTurn,
+    RankedMemory,
+    StandingMemory,
 )
-from my_agents.shell.llm import ChatToolbox, Llm, static_secrets
+from my_agents.shell.embeddings import EmbeddingProvider
+from my_agents.shell.llm import ChatReply, ChatToolbox, Llm, static_secrets
 from my_agents.shell.logger import IAppLogger, LogEntry
-from my_agents.shell.settings import load_settings
+from my_agents.shell.memory_index import MemoryIndex
+from my_agents.shell.memory_workspace import MemoryWorkspace
+from my_agents.shell.settings import Settings, load_settings
 from my_agents.shell.store import Store
 from tests.helpers import assert_err
 
@@ -49,15 +60,71 @@ class _SpyLogger(IAppLogger):
         return None
 
 
+class _FakeEmbeddings:
+    def __init__(self, *, model: str = "fake-embed") -> None:
+        self._model = model
+        self.requests: list[tuple[str, ...]] = []
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    async def embed(
+        self, texts: Sequence[str]
+    ) -> Result[tuple[tuple[float, ...], ...], AppError]:
+        self.requests.append(tuple(texts))
+        return Ok(tuple((float(len(text)), 1.0) for text in texts))
+
+    async def aclose(self) -> None:
+        return
+
+
+class _StubIndex(MemoryIndex):
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        result: Result[tuple[RankedMemory, ...], AppError] | None = None,
+        stats: Result[tuple[int, int], AppError] | None = None,
+    ) -> None:
+        super().__init__(db_path)
+        self.result: Result[tuple[RankedMemory, ...], AppError] = (
+            Ok(()) if result is None else result
+        )
+        self.stats_result: Result[tuple[int, int], AppError] = (
+            Ok((0, 0)) if stats is None else stats
+        )
+        self.queries: list[tuple[str, MemoryKind | None, int | None, int, bool]] = []
+
+    async def search_hybrid(
+        self,
+        query: str,
+        embeddings: EmbeddingProvider,
+        access_stats: Mapping[str, MemoryAccessStat],
+        *,
+        now: datetime,
+        token_budget: int,
+        kind: MemoryKind | None = None,
+        limit: int | None = None,
+        exclude_standing: bool = True,
+    ) -> Result[tuple[RankedMemory, ...], AppError]:
+        del access_stats, now
+        self.queries.append((query, kind, limit, token_budget, exclude_standing))
+        del embeddings
+        return self.result
+
+    def stats(self) -> Result[tuple[int, int], AppError]:
+        return self.stats_result
+
+
 class _FaultStore(Store):
     def __init__(
         self,
         db_path: Path,
-        memory_path: Path,
         *,
         failures: dict[str, AppError] | None = None,
     ) -> None:
-        super().__init__(db_path, memory_path)
+        super().__init__(db_path)
         self._failures = failures or {}
 
     def get_event_in(
@@ -67,6 +134,14 @@ class _FaultStore(Store):
         if failure is not None:
             return Err(failure)
         return super().get_event_in(conversation_id, event_id)
+
+    def list_memory_access_stats(
+        self,
+    ) -> Result[dict[str, MemoryAccessStat], AppError]:
+        failure = self._failures.get("list_memory_access_stats")
+        if failure is not None:
+            return Err(failure)
+        return super().list_memory_access_stats()
 
 
 def _now() -> datetime:
@@ -85,75 +160,177 @@ def _envelope() -> EventEnvelope:
     )
 
 
+def _settings(tmp_path: Path, **overrides: str) -> Settings:
+    loaded = load_settings(env={"DATA_DIR": str(tmp_path), **overrides})
+    assert isinstance(loaded, Ok)
+    return loaded.value
+
+
+def _workspace(tmp_path: Path) -> MemoryWorkspace:
+    workspace = MemoryWorkspace(tmp_path / "data" / "memory")
+    assert isinstance(workspace.ensure_initialized(), Ok)
+    return workspace
+
+
+def _store(tmp_path: Path) -> Store:
+    return Store(tmp_path / "data" / "state.db")
+
+
+def _standing(workspace: MemoryWorkspace) -> StandingMemory:
+    loaded = workspace.read_standing()
+    assert isinstance(loaded, Ok)
+    return loaded.value
+
+
+def _chunk(content: str = "alpha content") -> MemoryChunk:
+    return MemoryChunk(
+        chunk_id="chunk-1",
+        chunk_key="notes/a.md#L1-L1",
+        rel_path="notes/a.md",
+        kind=MemoryKind.NOTE,
+        heading="Alpha",
+        start_line=1,
+        end_line=1,
+        content=content,
+        tags=("alpha",),
+        occurred_at=None,
+        importance=0.5,
+        chunk_sha256="sha",
+    )
+
+
+def _texts(messages: Sequence[ModelMessage]) -> list[str]:
+    collected: list[str] = []
+    for message in messages:
+        for part in message.parts:
+            content = getattr(part, "content", None)
+            if isinstance(content, str):
+                collected.append(content)
+    return collected
+
+
+def _has_tool_return(messages: Sequence[ModelMessage]) -> bool:
+    return any(
+        isinstance(part, ToolReturnPart)
+        for message in messages
+        for part in message.parts
+    )
+
+
+def _chat_context(
+    standing: StandingMemory,
+    *,
+    turn_context: str = "## 現在\n\nnow",
+    rolling_summary: str = "",
+    events: Sequence[EventRecord] = (),
+) -> AssembledContext:
+    assembled = assemble_context(
+        standing,
+        events,
+        now=_now(),
+        tz=UTC,
+        budget=ContextBudget(16000, 6000, 1500, 4096),
+        user_message="hello",
+        pending_event_count=len(events),
+    )
+    assert isinstance(assembled, Ok)
+    base = assembled.value
+    return AssembledContext(
+        stable_prefix=base.stable_prefix,
+        rolling_summary=rolling_summary,
+        normalized_history=base.normalized_history,
+        turn_context=turn_context,
+        event_section=base.event_section,
+        recalled_memories=base.recalled_memories,
+        omitted_events=base.omitted_events,
+        rendered_event_ids=base.rendered_event_ids,
+        pending_event_count=base.pending_event_count,
+        budget=base.budget,
+    )
+
+
 def test_llm_from_settings_validation_and_secret_redaction(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    index = MemoryIndex(tmp_path / "data" / "memory_index.db")
+    embeddings = _FakeEmbeddings()
     logger = _SpyLogger()
 
-    bad_mcp = load_settings(
-        env={"MCP_SERVERS_JSON": "{", "LLM_API_KEY": "k", "LLM_MODEL": "m"}
-    )
-    assert isinstance(bad_mcp, Ok)
+    def build(settings: Settings) -> Result[Llm, AppError]:
+        return Llm.from_settings(
+            settings,
+            store=store,
+            workspace=workspace,
+            memory_index=index,
+            embeddings=embeddings,
+            logger=logger,
+            base_env={},
+        )
+
+    bad_mcp = _settings(tmp_path, MCP_SERVERS_JSON="{", LLM_API_KEY="k", LLM_MODEL="m")
     assert_err(
-        Llm.from_settings(bad_mcp.value, store=store, logger=logger, base_env={}),
+        build(bad_mcp),
         kind=AppErrorKind.VALIDATION,
         message_contains="MCP_SERVERS_JSON",
     )
 
-    no_key = load_settings(env={"LLM_MODEL": "m"})
-    assert isinstance(no_key, Ok)
+    no_key = _settings(tmp_path, LLM_MODEL="m")
     assert_err(
-        Llm.from_settings(no_key.value, store=store, logger=logger, base_env={}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="LLM_API_KEY",
+        build(no_key), kind=AppErrorKind.VALIDATION, message_contains="LLM_API_KEY"
     )
 
-    no_model = load_settings(env={"LLM_API_KEY": "k"})
-    assert isinstance(no_model, Ok)
+    no_model = _settings(tmp_path, LLM_API_KEY="k")
     assert_err(
-        Llm.from_settings(no_model.value, store=store, logger=logger, base_env={}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="LLM_MODEL",
+        build(no_model), kind=AppErrorKind.VALIDATION, message_contains="LLM_MODEL"
     )
 
-    good = load_settings(
-        env={
-            "LLM_API_KEY": "sk-api-secret",
-            "LLM_MODEL": "gpt-4o-mini",
-            "MCP_SERVERS_JSON": json.dumps(
-                {
-                    "http": {
-                        "url": "https://mcp.example.com/v1?token=url-secret",
-                        "headers": {"Authorization": "Bearer mcp-hdr-secret"},
-                    },
-                    "stdio": {
-                        "command": "python",
-                        "args": ["server.py"],
-                        "env": {"MCP_TOKEN": "stdio-secret"},
-                    },
-                }
-            ),
-        }
+    good = _settings(
+        tmp_path,
+        LLM_API_KEY="sk-api-secret",
+        EMBEDDING_API_KEY="sk-embed-secret",
+        LLM_MODEL="gpt-4o-mini",
+        MCP_SERVERS_JSON=json.dumps(
+            {
+                "http": {
+                    "url": "https://mcp.example.com/v1?token=url-secret",
+                    "headers": {"Authorization": "Bearer mcp-hdr-secret"},
+                },
+                "stdio": {
+                    "command": "python",
+                    "args": ["server.py"],
+                    "env": {"MCP_TOKEN": "stdio-secret"},
+                },
+            }
+        ),
     )
-    assert isinstance(good, Ok)
-    built = Llm.from_settings(
-        good.value, store=store, logger=logger, base_env={"PATH": "/usr/bin"}
-    )
+    built = build(good)
     assert isinstance(built, Ok)
     cleaned = built.value.redact(
-        "failed sk-api-secret and Bearer mcp-hdr-secret at "
+        "failed sk-api-secret and sk-embed-secret and Bearer mcp-hdr-secret at "
         "https://mcp.example.com/v1?token=url-secret and stdio-secret "
         "at https://u:pw@host/"
     )
-    assert "sk-api-secret" not in cleaned
-    assert "mcp-hdr-secret" not in cleaned
-    assert "url-secret" not in cleaned
-    assert "stdio-secret" not in cleaned
+    for secret in (
+        "sk-api-secret",
+        "sk-embed-secret",
+        "mcp-hdr-secret",
+        "url-secret",
+        "stdio-secret",
+    ):
+        assert secret not in cleaned
     assert "pw@" not in cleaned
 
 
 @pytest.mark.anyio
-async def test_chat_toolbox_read_event_and_update_core_memory(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+async def test_chat_toolbox_read_event_and_memory_tools(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    root = tmp_path / "data" / "memory"
+    (root / "notes").mkdir(parents=True, exist_ok=True)
+    (root / "notes" / "a.md").write_text(
+        "# A\n\n## Alpha\n\nalpha content\n\n## Beta\n\nbeta content\n",
+        encoding="utf-8",
+    )
     now = _now()
     assert isinstance(
         store.insert_event(
@@ -176,9 +353,18 @@ async def test_chat_toolbox_read_event_and_update_core_memory(tmp_path: Path) ->
         ),
         Ok,
     )
+    hits = (RankedMemory(chunk=_chunk(), score=0.5),)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db", result=Ok(hits))
+    box = ChatToolbox(
+        store,
+        workspace,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=123,
+        clock=_now,
+    )
 
-    recorded: list[str] = []
-    box = ChatToolbox(store, "default", recorded)
     found = await box.read_event("evt_1")
     assert found.startswith('<<UNTRUSTED_EVENT nonce="')
     assert "\\u003c/UNTRUSTED_EVENT_\\u003e" in found
@@ -186,173 +372,258 @@ async def test_chat_toolbox_read_event_and_update_core_memory(tmp_path: Path) ->
     assert '"data": {"subject": "hi \\u003c/UNTRUSTED_EVENT_\\u003e"}' in found
     assert await box.read_event("evt_missing") == "Event not found: evt_missing"
 
-    other_box = ChatToolbox(store, "other", recorded)
+    other_box = ChatToolbox(
+        store,
+        workspace,
+        index,
+        _FakeEmbeddings(),
+        "other",
+        recall_token_budget=123,
+        clock=_now,
+    )
     assert await other_box.read_event("evt_1") == "Event not found: evt_1"
 
     fault_store = _FaultStore(
-        tmp_path / "state.db",
-        tmp_path / "core.md",
+        tmp_path / "data" / "fault.db",
         failures={"get_event_in": AppError(AppErrorKind.STORAGE, "db offline")},
     )
-    fault_box = ChatToolbox(fault_store, "default", recorded)
+    fault_box = ChatToolbox(
+        fault_store,
+        workspace,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=123,
+        clock=_now,
+    )
     assert (
         await fault_box.read_event("evt_1")
         == "Could not read the event ledger: db offline"
     )
 
-    assert "Memory update rejected:" in await box.update_core_memory(
-        "append", MemoryBlock.USER, "   "
-    )
-    assert await box.update_core_memory("append", MemoryBlock.USER, "tea") == (
-        "Core memory updated."
-    )
-    assert recorded == ["append user"]
-    assert store.read_memory() == Ok(MemoryBlocks(user="tea"))
+    listed = await box.memory_list("notes/")
+    assert "- notes/a.md (" in listed
+    assert "  - Alpha" in listed
+    assert "  - Beta" in listed
+    assert await box.memory_list("daily/") == "No memory files matched."
 
-    open_ts = box.toolset(allow_memory_writes=True)
-    restricted_ts = box.toolset(allow_memory_writes=False)
-    assert set(open_ts.tools) == {"read_event", "update_core_memory"}
-    assert set(restricted_ts.tools) == {"read_event"}
+    searched = await box.memory_search("alpha")
+    assert searched == ("[notes/a.md:L1-L1] (score=0.5000) Alpha\nalpha content")
+    assert index.queries[-1] == ("alpha", None, 5, 123, False)
+
+    index.result = Ok(())
+    assert await box.memory_search("nothing") == "No memories matched."
+
+    index.result = Err(AppError(AppErrorKind.VALIDATION, "bad kind"))
+    assert await box.memory_search("alpha") == "Memory search rejected: bad kind"
+    assert box.fatal_error is None
+
+    index.result = Err(AppError(AppErrorKind.LLM, "index offline"))
+    assert await box.memory_search("alpha") == "Memory search failed: index offline"
+    assert box.fatal_error == AppError(AppErrorKind.LLM, "index offline")
+
+    storage_index = _StubIndex(
+        tmp_path / "data" / "storage.db",
+        result=Err(AppError(AppErrorKind.STORAGE, "disk gone")),
+    )
+    storage_box = ChatToolbox(
+        store,
+        workspace,
+        storage_index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=123,
+        clock=_now,
+    )
+    assert await storage_box.memory_search("alpha") == "Memory search failed: disk gone"
+    assert storage_box.fatal_error == AppError(AppErrorKind.STORAGE, "disk gone")
+
+    stats_fault = _FaultStore(
+        tmp_path / "data" / "stats.db",
+        failures={
+            "list_memory_access_stats": AppError(AppErrorKind.STORAGE, "stats gone")
+        },
+    )
+    stats_box = ChatToolbox(
+        stats_fault,
+        workspace,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=123,
+        clock=_now,
+    )
+    assert await stats_box.memory_search("alpha") == "Memory search failed: stats gone"
+    assert stats_box.fatal_error == AppError(AppErrorKind.STORAGE, "stats gone")
+
+    grep = await box.memory_grep("alpha")
+    assert "notes/a.md:L3: ## Alpha" in grep
+    assert await box.memory_grep("absent") == "No matches."
+
+    read = await box.memory_read("notes/a.md", start_line=1, end_line=2)
+    assert read == "L1: # A\nL2: "
+    assert await box.memory_read("notes/a.md", start_line=50) == "No lines matched."
+
+    assert set(box.toolset().tools) == {
+        "read_event",
+        "memory_list",
+        "memory_search",
+        "memory_grep",
+        "memory_read",
+    }
 
 
 @pytest.mark.anyio
-async def test_llm_start_aclose_chat_and_evaluate_event(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
-    logger = _SpyLogger()
-    now = _now()
+async def test_chat_toolbox_tool_errors_are_returned_and_redacted(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db")
+    box = ChatToolbox(
+        store,
+        workspace,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=100,
+        clock=_now,
+    )
 
+    assert (await box.memory_list("bad/../prefix")).startswith(
+        "Could not list memory files:"
+    )
+    assert (await box.memory_grep("x", path_prefix="bad/../prefix")).startswith(
+        "Could not grep memory files:"
+    )
+    assert (await box.memory_read("missing.md")).startswith(
+        "Could not read memory file:"
+    )
+    assert box.fatal_error is None
+
+
+@pytest.mark.anyio
+async def test_llm_chat_history_tools_and_fatal_error(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    standing = _standing(workspace)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db")
+    logger = _SpyLogger()
     seen_tools: list[set[str]] = []
+    seen_messages: list[list[str]] = []
 
     def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen_tools.append({t.name for t in info.function_tools})
-        if info.output_tools:
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        info.output_tools[0].name,
-                        {
-                            "action": "speak",
-                            "message": "熱いので注意してください。",
-                            "note": "33C alert",
-                            "reason": "temp_high",
-                        },
-                    )
-                ],
-                usage=RequestUsage(cache_read_tokens=12),
+        seen_tools.append({tool.name for tool in info.function_tools})
+        seen_messages.append(_texts(messages))
+        if not _has_tool_return(messages):
+            last_user = next(
+                (
+                    text
+                    for text in reversed(_texts(messages))
+                    if "search" in text or "覚えて" in text
+                ),
+                "",
             )
-        last = messages[-1]
-        if isinstance(last, ModelRequest) and any(
-            getattr(p, "content", "") == "覚えて" for p in last.parts
-        ):
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        "update_core_memory",
-                        {
-                            "action": "append",
-                            "block": "user",
-                            "content": "抹茶が好き",
-                            "old_text": "",
-                        },
-                    )
-                ]
-            )
+            if "search" in last_user:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart("memory_search", {"query": "alpha", "limit": 2})
+                    ]
+                )
         return ModelResponse(
             parts=[TextPart("承知しました。")],
             usage=RequestUsage(cache_read_tokens=7),
         )
 
-    ext_ts = FunctionToolset(tools=[])
     llm = Llm(
         FunctionModel(respond),
         store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
         logger=logger,
-        external_toolsets=(ext_ts,),
+        recall_token_budget=88,
+        clock=_now,
         redactions=(SecretStr("topsecret-key"),),
     )
 
-    clean_ctx = assemble_context(DEFAULT_PERSONA, MemoryBlocks(), (), now=now)
-    pre_start = await llm.chat("default", "事前呼び出し", (), clean_ctx)
-    assert isinstance(pre_start, Ok)
-
-    assert isinstance(await llm.start(), Ok)
-    assert isinstance(await llm.start(), Ok)
-    history = (
-        ChatMessage(
-            "01960000-0000-7000-8000-000000000001",
-            "default",
-            "user",
-            MessageOrigin.USER,
-            "hi",
-            None,
-            now,
-        ),
-        ChatMessage(
-            "01960000-0000-7000-8000-000000000002",
-            "default",
-            "assistant",
-            MessageOrigin.REPLY,
-            "hello",
-            None,
-            now,
-        ),
+    now = _now()
+    clean_ctx = _chat_context(standing, rolling_summary="以前の要約")
+    reply = await llm.chat(
+        "default",
+        "覚えて",
+        clean_ctx,
     )
-    reply = await llm.chat("default", "覚えて", history, clean_ctx)
     assert isinstance(reply, Ok)
-    assert reply.value.text == "承知しました。"
-    assert reply.value.memory_updates == ("append user",)
-    assert "update_core_memory" in seen_tools[1]
-
-    evt_ctx = assemble_context(
-        DEFAULT_PERSONA,
-        MemoryBlocks(),
-        (
-            EventRecord(
-                event_id="evt_1",
-                conversation_id="default",
-                idempotency_key="k1",
-                name="mail",
-                source="src",
-                occurred_at=now,
-                received_at=now,
-                status=EventStatus.COMPLETED,
-                action=EventAction.NOTE,
-                reason="r",
-                note="ambient note",
-                payload_json="{}",
-                failure_reason="",
-                surfaced_at=None,
-            ),
-        ),
-        now=now,
-    )
-    tainted = await llm.chat("default", "通常会話", (), evt_ctx)
-    assert isinstance(tainted, Ok)
-    assert "update_core_memory" not in seen_tools[-1]
-    assert "read_event" in seen_tools[-1]
-
-    decision = await llm.evaluate_event(_envelope(), clean_ctx.stable_prefix)
-    assert isinstance(decision, Ok)
-    assert decision.value.action is EventAction.SPEAK
-    assert [e.event for e in logger.entries] == [
-        "chat_completed",
-        "chat_completed",
-        "chat_completed",
-        "event_evaluated",
-    ]
+    assert reply.value == ChatReply("承知しました。")
+    assert "read_event" in seen_tools[0]
+    assert "memory_search" in seen_tools[0]
+    assert len(seen_tools[0]) == 5
+    assert any("以前の要約" in text for text in seen_messages[0])
     assert logger.entries[0].detail == "cache_read_tokens=7"
 
-    await llm.aclose()
-    await llm.aclose()
+    normalized_ctx = AssembledContext(
+        stable_prefix=clean_ctx.stable_prefix,
+        rolling_summary="",
+        normalized_history=NormalizedHistory(
+            turns=(
+                NormalizedTurn("user", "previous question"),
+                NormalizedTurn("assistant", "previous answer"),
+            ),
+            leading_assistant_notes=(),
+        ),
+        turn_context="## 現在\n\nnow",
+        event_section="",
+        recalled_memories=(),
+        omitted_events=0,
+    )
+    history_reply = await llm.chat("default", "hi", normalized_ctx)
+    assert isinstance(history_reply, Ok)
+    assert any("previous answer" in text for text in seen_messages[-1])
+
+    searched = await llm.chat("default", "search please", clean_ctx)
+    assert isinstance(searched, Ok)
+    assert index.queries[-1] == ("alpha", None, 2, 88, False)
+
+    event = EventRecord(
+        event_id="evt_1",
+        conversation_id="default",
+        idempotency_key="k1",
+        name="mail",
+        source="src",
+        occurred_at=now,
+        received_at=now,
+        status=EventStatus.COMPLETED,
+        action=EventAction.NOTE,
+        reason="r",
+        note="ambient note",
+        payload_json="{}",
+        failure_reason="",
+        surfaced_at=None,
+    )
+    tainted_ctx = _chat_context(standing, events=(event,))
+    tainted = await llm.chat("default", "通常会話", tainted_ctx)
+    assert isinstance(tainted, Ok)
+    assert len(seen_tools[-1]) == 5
+    assert "update_core_memory" not in seen_tools[-1]
+
+    index.result = Err(AppError(AppErrorKind.LLM, "index offline topsecret-key"))
+    fatal = await llm.chat("default", "search fatal", clean_ctx)
+    assert_err(fatal, kind=AppErrorKind.LLM, message_contains="index offline")
+    assert isinstance(fatal, Err)
+    assert "topsecret-key" not in fatal.error.message
+    assert "***" in fatal.error.message
+
+    assert [entry.event for entry in logger.entries] == ["chat_completed"] * 5
 
 
 @pytest.mark.anyio
-async def test_llm_error_handling_for_startup_chat_and_evaluator(
-    tmp_path: Path,
-) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
+async def test_llm_start_chat_and_evaluate_event_failures(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    standing = _standing(workspace)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db")
     logger = _SpyLogger()
-    now = _now()
 
     class BrokenToolset(FunctionToolset[None]):
         async def __aenter__(self) -> BrokenToolset:
@@ -361,6 +632,9 @@ async def test_llm_error_handling_for_startup_chat_and_evaluator(
     bad_start_llm = Llm(
         FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])),
         store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
         logger=logger,
         external_toolsets=(BrokenToolset(),),
         redactions=(SecretStr("sk-leak"),),
@@ -373,10 +647,26 @@ async def test_llm_error_handling_for_startup_chat_and_evaluator(
     no_tools_llm = Llm(
         FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])),
         store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
         logger=logger,
     )
     assert isinstance(await no_tools_llm.start(), Ok)
     await no_tools_llm.aclose()
+
+    healthy_llm = Llm(
+        FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])),
+        store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
+        logger=logger,
+        external_toolsets=(FunctionToolset(tools=[]),),
+    )
+    assert isinstance(await healthy_llm.start(), Ok)
+    assert isinstance(await healthy_llm.start(), Ok)
+    await healthy_llm.aclose()
 
     def raise_model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
         raise RuntimeError("upstream failed sk-leak")
@@ -384,28 +674,34 @@ async def test_llm_error_handling_for_startup_chat_and_evaluator(
     err_llm = Llm(
         FunctionModel(raise_model),
         store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
         logger=logger,
         external_toolsets=(BrokenToolset(),),
         redactions=(SecretStr("sk-leak"),),
     )
-    clean_ctx = assemble_context(DEFAULT_PERSONA, MemoryBlocks(), (), now=now)
-    toolset_fail = await err_llm.chat("default", "hi", (), clean_ctx)
-    assert_err(toolset_fail, kind=AppErrorKind.LLM, message_contains="Chat failed")
-    assert isinstance(toolset_fail, Err)
-    assert "sk-leak" not in toolset_fail.error.message
+    assert_err(
+        await err_llm.chat("default", "hi", _chat_context(standing)),
+        kind=AppErrorKind.LLM,
+        message_contains="Chat failed",
+    )
 
     plain_err_llm = Llm(
         FunctionModel(raise_model),
         store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
         logger=logger,
         redactions=(SecretStr("sk-leak"),),
     )
-    chat_fail = await plain_err_llm.chat("default", "hi", (), clean_ctx)
+    chat_fail = await plain_err_llm.chat("default", "hi", _chat_context(standing))
     assert_err(chat_fail, kind=AppErrorKind.LLM, message_contains="Chat failed")
     assert isinstance(chat_fail, Err)
     assert "sk-leak" not in chat_fail.error.message
 
-    eval_fail = await plain_err_llm.evaluate_event(_envelope(), clean_ctx.stable_prefix)
+    eval_fail = await plain_err_llm.evaluate_event(_envelope(), "soul", "")
     assert_err(
         eval_fail, kind=AppErrorKind.LLM, message_contains="Event evaluation failed"
     )
@@ -413,10 +709,158 @@ async def test_llm_error_handling_for_startup_chat_and_evaluator(
     assert "sk-leak" not in eval_fail.error.message
 
 
-def test_static_secrets_collects_llm_vapid_and_valid_mcp_values() -> None:
+@pytest.mark.anyio
+async def test_llm_evaluate_extract_and_compact_prompts(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    standing = _standing(workspace)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db")
+    logger = _SpyLogger()
+    prompts: list[str] = []
+    instructions: list[str] = []
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompts.append("\n".join(_texts(messages)))
+        if info.instructions:
+            instructions.append(info.instructions)
+        if info.output_tools:
+            name = info.output_tools[0].name
+            schema = info.output_tools[0].parameters_json_schema
+            title = str(schema.get("title", ""))
+            if title == "EventDecision":
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            name,
+                            {
+                                "action": "note",
+                                "message": "",
+                                "note": "noted",
+                                "reason": "ambient",
+                            },
+                        )
+                    ]
+                )
+            if title == "MemoryExtractionPlan":
+                return ModelResponse(parts=[ToolCallPart(name, {})])
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        name,
+                        {"summary": "compacted summary", "daily_digest": "digest"},
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("ok")])
+
+    llm = Llm(
+        FunctionModel(respond),
+        store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
+        logger=logger,
+    )
+
+    decision = await llm.evaluate_event(_envelope(), "SOUL BODY", "- quiet mornings")
+    assert isinstance(decision, Ok)
+    assert decision.value.action is EventAction.NOTE
+    assert "SOUL BODY" in instructions[-1]
+    assert "quiet mornings" in instructions[-1]
+
+    started = await llm.start()
+    assert isinstance(started, Ok)
+
+    full = await llm.extract_memories(
+        user_text="ユーザーの発話",
+        assistant_text="アシスタントの返答",
+        standing=standing,
+        note_index="- notes/a.md (10 bytes): Alpha",
+        now=_now(),
+        tz=UTC,
+    )
+    assert isinstance(full, Ok)
+    assert "ユーザーの発話" in prompts[-1]
+    assert "アシスタントの返答" in prompts[-1]
+    assert "notes/a.md" in prompts[-1]
+    assert "2026-05-01 12:00" in prompts[-1]
+
+    tainted = await llm.extract_memories(
+        user_text="信頼できる発話だけ",
+        assistant_text=None,
+        standing=standing,
+        note_index="",
+        now=_now(),
+        tz=UTC,
+    )
+    assert isinstance(tainted, Ok)
+    assert "信頼できる発話だけ" in prompts[-1]
+    assert "外部イベント" in prompts[-1]
+    assert "assistant" not in prompts[-1].lower()
+
+    compacted = await llm.compact_history(previous_summary="", messages=())
+    assert isinstance(compacted, Ok)
+    assert compacted.value.summary == "compacted summary"
+    assert "（なし）" in prompts[-1]
+
+    messages = (
+        ChatMessage("m1", "default", "user", MessageOrigin.USER, "hi", None, _now()),
+    )
+    compacted_two = await llm.compact_history(
+        previous_summary="prev summary", messages=messages
+    )
+    assert isinstance(compacted_two, Ok)
+    assert "prev summary" in prompts[-1]
+    assert "- [user] hi" in prompts[-1]
+    await llm.aclose()
+
+
+@pytest.mark.anyio
+async def test_llm_extract_and_compact_failures(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    standing = _standing(workspace)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db")
+    logger = _SpyLogger()
+
+    def raise_model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+        raise RuntimeError("upstream failed sk-leak")
+
+    llm = Llm(
+        FunctionModel(raise_model),
+        store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
+        logger=logger,
+        redactions=(SecretStr("sk-leak"),),
+    )
+    extract_fail = await llm.extract_memories(
+        user_text="x",
+        assistant_text="y",
+        standing=standing,
+        note_index="",
+        now=_now(),
+        tz=UTC,
+    )
+    assert_err(
+        extract_fail,
+        kind=AppErrorKind.LLM,
+        message_contains="Memory extraction failed",
+    )
+    compact_fail = await llm.compact_history(previous_summary="", messages=())
+    assert_err(
+        compact_fail,
+        kind=AppErrorKind.LLM,
+        message_contains="History compaction failed",
+    )
+
+
+def test_static_secrets_collects_all_configured_secrets() -> None:
     settings = load_settings(
         env={
             "LLM_API_KEY": "api-secret",
+            "EMBEDDING_API_KEY": "embedding-secret",
             "LLM_MODEL": "m",
             "VAPID_PRIVATE_KEY": "vapid-secret",
             "VAPID_SUBJECT": "mailto:a@b.c",
@@ -435,52 +879,20 @@ def test_static_secrets_collects_llm_vapid_and_valid_mcp_values() -> None:
     values = {secret.get_secret_value() for secret in static_secrets(settings.value)}
     assert values == {
         "api-secret",
+        "embedding-secret",
         "vapid-secret",
         "stdio-secret",
         "header-secret",
         "https://mcp.example.com",
     }
 
-    invalid = load_settings(env={"LLM_API_KEY": "api-secret", "LLM_MODEL": "m"})
+    invalid = load_settings(env={"LLM_API_KEY": "api-secret", "MCP_SERVERS_JSON": "{"})
     assert isinstance(invalid, Ok)
-    assert SecretStr("api-secret") in static_secrets(invalid.value)
+    assert static_secrets(invalid.value) == (SecretStr("api-secret"),)
 
 
-@pytest.mark.anyio
-async def test_chat_memory_tools_follow_pending_event_count(tmp_path: Path) -> None:
-    store = Store(tmp_path / "state.db", tmp_path / "core.md")
-    seen_tools: list[set[str]] = []
-
-    def respond(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        seen_tools.append({tool.name for tool in info.function_tools})
-        return ModelResponse(parts=[TextPart("ok")])
-
-    llm = Llm(FunctionModel(respond), store=store, logger=_SpyLogger())
-    now = _now()
-    base = assemble_context(DEFAULT_PERSONA, MemoryBlocks(), (), now=now)
-    pending = AssembledContext(
-        base.stable_prefix,
-        base.dynamic_section,
-        "",
-        1,
-        pending_event_count=1,
-    )
-    assert isinstance(await llm.chat("default", "hidden", (), pending), Ok)
-    assert "update_core_memory" not in seen_tools[-1]
-
-    rendered = AssembledContext(
-        base.stable_prefix,
-        base.dynamic_section,
-        "## events\nnote",
-        0,
-        pending_event_count=0,
-    )
-    assert isinstance(await llm.chat("default", "allowed", (), rendered), Ok)
-    assert "update_core_memory" in seen_tools[-1]
-    await llm.aclose()
-
-
-def test_static_secrets_skips_unparsable_mcp_config() -> None:
-    settings = load_settings(env={"LLM_API_KEY": "api-secret", "MCP_SERVERS_JSON": "{"})
-    assert isinstance(settings, Ok)
-    assert static_secrets(settings.value) == (SecretStr("api-secret"),)
+def test_parse_soul_default_is_available() -> None:
+    parsed = parse_soul(DEFAULT_SOUL_MD)
+    assert isinstance(parsed, Ok)
+    assert parsed.value.name == "Sora"
+    assert MemoryProvenance.USER_TURN.value == "user_turn"

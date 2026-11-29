@@ -49,7 +49,7 @@ describe("requestJson", () => {
       reply: "Sora の返信",
       message_id: "01a2204a-0000-7000-8000-000000000000",
       surfaced_event_ids: [],
-      memory_updates: [],
+      recalled_chunk_ids: [],
     };
     stubFetch(body);
 

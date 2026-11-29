@@ -1,16 +1,25 @@
 import hashlib
+import math
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, tzinfo
+
+from flow_res import Err, Ok, Result
 
 from my_agents.core.events import sanitize_single_line
-from my_agents.core.memory import format_prompt_date
 from my_agents.core.types import (
+    AppError,
+    AppErrorKind,
     AssembledContext,
-    CharacterPersona,
+    ChatMessage,
+    CompactionState,
+    ContextBudget,
+    ContextBudgetReport,
     EventAction,
     EventRecord,
-    MemoryBlock,
-    MemoryBlocks,
+    NormalizedHistory,
+    NormalizedTurn,
+    RankedMemory,
+    StandingMemory,
 )
 
 _MAX_EVENT_CHARS = 2400
@@ -21,17 +30,82 @@ _REFERENCE_POLICY = (
 )
 
 
-def _memory_section(memory: MemoryBlocks) -> str:
-    sections = [
-        f"## Core Memory: {block.value}\n\n{value}"
-        for block in MemoryBlock
-        if (value := memory.value(block))
-    ]
-    return "\n\n".join(sections) or "## Core Memory\n\n(empty)"
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    weight = sum(1.2 if ord(char) > 127 else 0.28 for char in text)
+    return max(1, math.ceil(weight))
 
 
-def _event_line(event: EventRecord) -> str:
-    stamp = format_prompt_date(event.occurred_at)
+def format_local_timestamp(now: datetime, tz: tzinfo) -> str:
+    return now.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+
+
+def format_elapsed(previous: datetime | None, now: datetime) -> str:
+    if previous is None:
+        return "初回"
+    seconds = (now - previous).total_seconds()
+    if seconds < 60:
+        return f"{int(seconds)}秒前"
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes}分前"
+    hours = int(minutes // 60)
+    if hours < 24:
+        return f"{hours}時間前"
+    return f"{int(hours // 24)}日前"
+
+
+def normalize_history(messages: Sequence[ChatMessage]) -> NormalizedHistory:
+    index = 0
+    notes: list[str] = []
+    while index < len(messages) and messages[index].role == "assistant":
+        notes.append(f"[{messages[index].origin.value}] {messages[index].content}")
+        index += 1
+    turns: list[NormalizedTurn] = []
+    for message in messages[index:]:
+        if turns and turns[-1].role == message.role:
+            turns[-1] = NormalizedTurn(
+                role=turns[-1].role,
+                content=f"{turns[-1].content}\n\n{message.content}",
+            )
+        else:
+            turns.append(NormalizedTurn(role=message.role, content=message.content))
+    return NormalizedHistory(
+        turns=tuple(turns),
+        leading_assistant_notes=tuple(notes),
+    )
+
+
+def _compaction_split(messages: Sequence[ChatMessage]) -> int:
+    upper = len(messages) - 2
+    midpoint = max(1, min(len(messages) // 2, upper))
+    candidates = [midpoint]
+    for distance in range(1, len(messages)):
+        for candidate in (midpoint - distance, midpoint + distance):
+            if 1 <= candidate <= upper:
+                candidates.append(candidate)
+    for candidate in candidates:
+        if messages[candidate - 1].role == "assistant":
+            return candidate
+    return midpoint
+
+
+def plan_compaction(
+    messages: Sequence[ChatMessage], *, trigger_tokens: int
+) -> tuple[tuple[ChatMessage, ...], str] | None:
+    if len(messages) < 4:
+        return None
+    total_tokens = sum(estimate_tokens(message.content) for message in messages)
+    if total_tokens <= trigger_tokens:
+        return None
+    split = _compaction_split(messages)
+    older = tuple(messages[:split])
+    return older, older[-1].message_id
+
+
+def _event_line(event: EventRecord, tz: tzinfo) -> str:
+    stamp = format_local_timestamp(event.occurred_at, tz)
     name = sanitize_single_line(event.name)
     lines = [f"- [event:{event.event_id}] {event.action.value} {name} at {stamp}"]
     if event.note:
@@ -51,7 +125,7 @@ def _select_events(events: Sequence[EventRecord]) -> list[EventRecord]:
 
 
 def _render_events(
-    events: Sequence[EventRecord], *, total_pending: int | None = None
+    events: Sequence[EventRecord], *, tz: tzinfo, total_pending: int | None = None
 ) -> tuple[str, int, tuple[str, ...], int]:
     pending = _select_events(events)
     pending_count = (
@@ -63,7 +137,7 @@ def _render_events(
     lines: list[str] = []
     rendered_ids: list[str] = []
     for event in pending[:5]:
-        candidate = [*lines, _event_line(event)]
+        candidate = [*lines, _event_line(event, tz)]
         remaining = pending_count - len(candidate)
         suffix = f"\n\n（{remaining} 件のイベントを省略）" if remaining > 0 else ""
         section = f"{header}\n\n{'\n\n'.join(candidate)}{suffix}"
@@ -79,36 +153,129 @@ def _render_events(
     return f"{header}\n\n{body}{suffix}", omitted, tuple(rendered_ids), pending_count
 
 
+def _stable_prefix(standing: StandingMemory) -> str:
+    parts = [standing.soul.body.strip(), _REFERENCE_POLICY]
+    if standing.user_md.strip():
+        parts.append(f"## USER\n\n{standing.user_md.strip()}")
+    if standing.memory_md.strip():
+        parts.append(f"## MEMORY\n\n{standing.memory_md.strip()}")
+    return "\n\n".join(part for part in parts if part)
+
+
+def _format_recalled(ranked: RankedMemory) -> str:
+    chunk = ranked.chunk
+    return (
+        f"- [{chunk.rel_path}:L{chunk.start_line}-L{chunk.end_line}] "
+        f"{chunk.heading}\n{chunk.content}"
+    )
+
+
+def _turn_context(
+    normalized_history: NormalizedHistory,
+    recalled_memories: Sequence[RankedMemory],
+    event_section: str,
+    *,
+    now: datetime,
+    tz: tzinfo,
+    last_user_activity_at: datetime | None,
+) -> str:
+    parts = [
+        f"## 現在\n\n{format_local_timestamp(now, tz)}"
+        f"\n前回のユーザー発話: {format_elapsed(last_user_activity_at, now)}"
+    ]
+    if normalized_history.leading_assistant_notes:
+        notes = "\n".join(
+            f"- {note}" for note in normalized_history.leading_assistant_notes
+        )
+        parts.append(f"## 前回までの補足\n\n{notes}")
+    if recalled_memories:
+        memories = "\n\n".join(_format_recalled(item) for item in recalled_memories)
+        parts.append(f"## 関連する記憶\n\n{memories}")
+    if event_section:
+        parts.append(event_section)
+    return "\n\n".join(parts)
+
+
 def assemble_context(
-    persona: CharacterPersona,
-    memory: MemoryBlocks,
+    standing: StandingMemory,
     events: Sequence[EventRecord],
     *,
     now: datetime,
+    tz: tzinfo,
+    budget: ContextBudget,
+    history: Sequence[ChatMessage] = (),
+    compaction: CompactionState | None = None,
+    recalled_memories: Sequence[RankedMemory] = (),
+    last_user_activity_at: datetime | None = None,
+    user_message: str = "",
     pending_event_count: int | None = None,
-) -> AssembledContext:
-    stable_prefix = "\n\n".join(
-        [
-            f"# {persona.name}",
-            persona.introduction,
-            f"## 対話方針\n{persona.dialogue_policy}",
-            f"## 安全境界\n{persona.boundaries}",
-            _REFERENCE_POLICY,
-            _memory_section(memory),
-        ]
-    )
-    dynamic_section = f"## 今日\n\n{format_prompt_date(now)}"
+) -> Result[AssembledContext, AppError]:
+    stable_prefix = _stable_prefix(standing)
+    rolling_summary = "" if compaction is None else compaction.summary_text
+    normalized_history = normalize_history(history)
     event_section, omitted_events, rendered_event_ids, pending_count = _render_events(
-        events, total_pending=pending_event_count
+        events, tz=tz, total_pending=pending_event_count
     )
-    return AssembledContext(
-        stable_prefix=stable_prefix,
-        dynamic_section=dynamic_section,
-        event_section=event_section,
-        omitted_events=omitted_events,
-        rendered_event_ids=rendered_event_ids,
-        pending_event_count=pending_count,
+    recalled = tuple(recalled_memories)
+    turn_context = _turn_context(
+        normalized_history,
+        recalled,
+        event_section,
+        now=now,
+        tz=tz,
+        last_user_activity_at=last_user_activity_at,
     )
+    stable_tokens = estimate_tokens(stable_prefix)
+    summary_tokens = estimate_tokens(rolling_summary)
+    history_tokens = sum(
+        estimate_tokens(turn.content) for turn in normalized_history.turns
+    )
+    turn_context_tokens = estimate_tokens(turn_context)
+    user_message_tokens = estimate_tokens(user_message)
+    total_tokens = (
+        stable_tokens
+        + summary_tokens
+        + history_tokens
+        + turn_context_tokens
+        + user_message_tokens
+    )
+    report = ContextBudgetReport(
+        stable_tokens=stable_tokens,
+        summary_tokens=summary_tokens,
+        history_tokens=history_tokens,
+        turn_context_tokens=turn_context_tokens,
+        user_message_tokens=user_message_tokens,
+        total_tokens=total_tokens,
+        budget_tokens=budget.input_budget_tokens,
+    )
+    if total_tokens > budget.input_budget_tokens:
+        return Err(
+            AppError(
+                AppErrorKind.VALIDATION,
+                f"Context uses {total_tokens} tokens; budget is "
+                f"{budget.input_budget_tokens}.",
+            )
+        )
+    return Ok(
+        AssembledContext(
+            stable_prefix=stable_prefix,
+            rolling_summary=rolling_summary,
+            normalized_history=normalized_history,
+            turn_context=turn_context,
+            event_section=event_section,
+            recalled_memories=recalled,
+            omitted_events=omitted_events,
+            rendered_event_ids=rendered_event_ids,
+            pending_event_count=pending_count,
+            budget=report,
+        )
+    )
+
+
+def wrap_user_prompt(turn_context: str, user_text: str) -> str:
+    if not turn_context.strip():
+        return user_text
+    return f"{turn_context}\n\n{user_text}"
 
 
 def stable_prefix_sha256(stable_prefix: str) -> str:

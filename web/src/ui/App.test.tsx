@@ -116,7 +116,7 @@ function installFetch(state: ServerState): ReturnType<typeof vi.fn> {
         reply: "Sora の返信",
         message_id: `${conversationId}-reply-${state.posts.length}`,
         surfaced_event_ids: [],
-        memory_updates: [],
+        recalled_chunk_ids: [],
       });
     }
     return jsonResponse({ error: "not_found", message: raw }, 404);
