@@ -76,10 +76,17 @@ def completion(
     }
 
 
+_SECOND_PURPOSE = "River boats seat two; checking whether groups can take turns."
+_HAIL = "Hey, can you hear me?"
+_CORRECTION = "Actually there are four of us."
+_ADVICE = "All four can ride the river boats by taking turns."
+
+
 def mock_handler(
     heartbeat: threading.Event,
     *,
     observe_only: bool = False,
+    alternative_seen: threading.Event | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -100,6 +107,10 @@ def mock_handler(
             schema = function["parameters"]["properties"]
             status = 200
             if "edit" in schema:
+                if '"Hill tram"' in stimulus:
+                    assert "What you said:" not in stimulus
+                    assert alternative_seen is not None
+                    alternative_seen.set()
                 if "remember this" in prompt:
                     edit = {
                         "path": "MEMORY.md",
@@ -121,25 +132,59 @@ def mock_handler(
             elif observe_only:
                 result = completion(body, function["name"], {})
             else:
-                if '"kind": "observation"' in stimulus:
-                    assert "35.2" in stimulus
-                    if any(msg["role"] == "tool" for msg in body["messages"]):
-                        result = completion(body, function["name"], {})
-                    else:
-                        tool = next(
-                            item["function"]["name"]
-                            for item in body["tools"]
-                            if item["function"]["name"].endswith("movement_history")
-                        )
-                        result = completion(body, tool, {})
-                elif '"kind": "tool_result"' in stimulus:
-                    assert "35.1" in stimulus
-                    assert "correction" in prompt
+                if any(msg["role"] == "tool" for msg in body["messages"]) and (
+                    '"kind": "observation"' in stimulus
+                    or '"seats_per_boat": 2' in stimulus
+                    or _CORRECTION in stimulus
+                ):
+                    result = completion(body, function["name"], {})
+                elif '"kind": "observation"' in stimulus or (
+                    '"seats_per_boat": 2' in stimulus or _CORRECTION in stimulus
+                ):
+                    if '"kind": "observation"' in stimulus:
+                        assert "35.2" in stimulus
+                        assert '"party_size": 2' in stimulus
+                    tool = next(
+                        item["function"]
+                        for item in body["tools"]
+                        if item["function"]["name"].endswith("movement_history")
+                    )
+                    assert "my_agents_purpose" in tool["parameters"]["properties"]
+                    purpose = (
+                        _SECOND_PURPOSE
+                        if '"seats_per_boat": 2' in stimulus
+                        else "Looking up attractions for four."
+                        if _CORRECTION in stimulus
+                        else "Looking up attractions for two."
+                    )
+                    result = completion(
+                        body, tool["name"], {"my_agents_purpose": purpose}
+                    )
+                elif _HAIL in stimulus:
+                    active = prompt.partition("Active work:\n")[2].partition(
+                        "Recent records:"
+                    )[0]
+                    assert _SECOND_PURPOSE in active
+                    assert '"seats_per_boat": 2' in prompt
                     result = completion(
                         body,
                         function["name"],
-                        {"speech": "I found the earlier location."},
+                        {
+                            "speech": "I hear you. Checking if we can take turns.",
+                            "reaction": "👍",
+                        },
                     )
+                elif '"rotation_allowed": true' in stimulus:
+                    assert _CORRECTION in prompt
+                    result = completion(body, function["name"], {"speech": _ADVICE})
+                elif '"Hill tram"' in stimulus:
+                    history = prompt.partition("Recent records:\n")[2].partition(
+                        "Current stimulus:"
+                    )[0]
+                    assert _CORRECTION in history
+                    assert _ADVICE in history
+                    assert '"kind": "user"' not in history.split(_ADVICE)[-1]
+                    result = completion(body, function["name"], {})
                 elif "search broken memory" in stimulus:
                     if any(msg["role"] == "tool" for msg in body["messages"]):
                         assert "Cannot read memory file notes/broken.md" in prompt
@@ -278,6 +323,8 @@ def drive(
     tool_started: threading.Event,
     extension: LocationEvents,
     release: threading.Event,
+    alternative_release: threading.Event,
+    alternative_seen: threading.Event,
 ) -> None:
     assert heartbeat.wait(timeout=15), "startup heartbeat did not reach the model"
     emit("Startup HEARTBEAT reached the model and produced no visible turn")
@@ -296,7 +343,7 @@ def drive(
         "eventId": "sample-location",
         "name": "location.recorded",
         "timestamp": datetime.now(UTC).isoformat(),
-        "data": {"tid": "IP", "latitude": 35.2},
+        "data": {"tid": "IP", "latitude": 35.2, "party_size": 2},
     }
     invalid, _ = send_webhook(port, delivery, "sample-location", event, tamper=True)
     assert invalid == 401
@@ -310,23 +357,27 @@ def drive(
     emit("MCP Events webhook: tampered 401, signed 204, duplicate 410")
     assert tool_started.wait(timeout=15), "character did not call MCP movement history"
 
-    cursor = submit(port, "correction")
+    cursor = submit(port, _HAIL)
     reply = wait_until(
         "reply while the MCP tool is blocked",
-        lambda: find_item(port, "turn", "I heard the correction."),
+        lambda: find_item(port, "turn", "I hear you. Checking if we can take turns."),
     )
     wait_until("reaction", lambda: find_item(port, "reaction", "👍"))
     assert any(item["item_id"] == cursor for item in timeline(port))
     check_replay(port, cursor, reply)
+    submit(port, _CORRECTION)
     release.set()
     result = wait_until(
-        "proactive speech from fresh tool result",
-        lambda: find_item(port, "turn", "I found the earlier location."),
+        "advice from the rotation result", lambda: find_item(port, "turn", _ADVICE)
     )
     assert result["origin"] == "proactive"
+    alternative_release.set()
+    assert alternative_seen.wait(timeout=15), (
+        "alternative decision did not see the committed advice"
+    )
+    assert timeline(port)[-1]["content"] == _ADVICE
     emit(
-        "The MCP history result contained an observation that was not published. "
-        "Its new decision saw the user's correction."
+        "MCP conversation: first result, follow-up purpose, hail, correction, committed advice, silent alternative"
     )
 
     submit(port, "remember this")
@@ -390,14 +441,20 @@ def run(root: Path) -> None:
     heartbeat = threading.Event()
     tool_started = threading.Event()
     release = threading.Event()
+    alternative_release = threading.Event()
+    alternative_seen = threading.Event()
     port = free_port()
     with (
-        location_fixture(root, port, tool_started, release) as (
+        location_fixture(
+            root, port, tool_started, release, alternative_release=alternative_release
+        ) as (
             mcp_port,
             extension,
             cert,
         ),
-        ThreadingHTTPServer(("127.0.0.1", 0), mock_handler(heartbeat)) as mock,
+        ThreadingHTTPServer(
+            ("127.0.0.1", 0), mock_handler(heartbeat, alternative_seen=alternative_seen)
+        ) as mock,
     ):
         worker = threading.Thread(target=mock.serve_forever, daemon=True)
         worker.start()
@@ -447,7 +504,16 @@ def run(root: Path) -> None:
                         in transcript.read_text()
                     )
                     emit(f"GET /health -> {payload}")
-                    drive(port, root, heartbeat, tool_started, extension, release)
+                    drive(
+                        port,
+                        root,
+                        heartbeat,
+                        tool_started,
+                        extension,
+                        release,
+                        alternative_release,
+                        alternative_seen,
+                    )
                 except AssertionError, OSError, ValueError:
                     emit(transcript.read_text())
                     emit(
@@ -458,6 +524,7 @@ def run(root: Path) -> None:
                     raise
                 finally:
                     release.set()
+                    alternative_release.set()
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT)
                         try:

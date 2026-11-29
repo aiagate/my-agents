@@ -3,7 +3,7 @@ import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated
 from uuid import uuid4
 
@@ -98,6 +98,30 @@ class BackgroundToolset(WrapperToolset[None]):
     start: StartTool
     timeout: float
 
+    async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        tools = dict(await self.wrapped.get_tools(ctx))
+        for name, tool in tools.items():
+            schema = tool.tool_def.parameters_json_schema
+            properties = dict(schema.get("properties", {}))
+            if "my_agents_purpose" in properties:
+                continue
+            properties["my_agents_purpose"] = {
+                "type": "string",
+                "description": (
+                    "Optional brief note on what this background call will check "
+                    "and any finding that prompted it. Include it when it helps "
+                    "you resume the conversation while the call runs."
+                ),
+            }
+            tools[name] = replace(
+                tool,
+                tool_def=replace(
+                    tool.tool_def,
+                    parameters_json_schema={**schema, "properties": properties},
+                ),
+            )
+        return tools
+
     async def call_tool(
         self,
         name: str,
@@ -105,11 +129,24 @@ class BackgroundToolset(WrapperToolset[None]):
         ctx: RunContext[None],
         tool: ToolsetTool[None],
     ) -> object:
+        original = (await self.wrapped.get_tools(ctx))[tool.tool_def.name]
+        arguments = dict(tool_args)
+        purpose = None
+        if "my_agents_purpose" not in original.tool_def.parameters_json_schema.get(
+            "properties", {}
+        ):
+            purpose = arguments.pop("my_agents_purpose", None)
+
         async def run() -> object:
             async with asyncio.timeout(self.timeout):
-                return await self.wrapped.call_tool(name, tool_args, ctx, tool)
+                return await self.wrapped.call_tool(name, arguments, ctx, original)
 
-        return self.start(name, run(), json.dumps(tool_args, ensure_ascii=False))
+        summary = (
+            purpose
+            if isinstance(purpose, str)
+            else json.dumps(arguments, ensure_ascii=False)
+        )
+        return self.start(name, run(), summary)
 
 
 class LookupTools:

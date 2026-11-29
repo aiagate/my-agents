@@ -5,8 +5,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fastmcp import FastMCP
 from flow_res import Ok
 from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -106,6 +108,65 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
             assert not tasks[0].done()
             release.set()
             assert await tasks[0] == "Kyoto: sunny"
+    finally:
+        await llm.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("field_belongs_to_provider", [False, True])
+async def test_mcp_background_purpose_is_local_metadata(
+    tmp_path: Path, field_belongs_to_provider: bool
+) -> None:
+    mcp = FastMCP("weather")
+    received: list[str] = []
+    note = "Rain earlier; checking if it has cleared."
+
+    @mcp.tool
+    async def forecast(city: str) -> str:
+        received.append(city)
+        return "Sunny"
+
+    @mcp.tool
+    async def provider_forecast(city: str, my_agents_purpose: str) -> str:
+        received.extend((city, my_agents_purpose))
+        return "Sunny"
+
+    scheduled: list[tuple[str, asyncio.Future[object]]] = []
+
+    def start(_name: str, work: Awaitable[object], purpose: str = "", /) -> str:
+        scheduled.append((purpose, asyncio.ensure_future(work)))
+        return "Scheduled."
+
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+        name = "provider_forecast" if field_belongs_to_provider else "forecast"
+        definition = next(item for item in info.function_tools if item.name == name)
+        assert "my_agents_purpose" in definition.parameters_json_schema["properties"]
+        return ModelResponse(
+            parts=[ToolCallPart(name, {"city": "Kyoto", "my_agents_purpose": note})],
+        )
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(tmp_path / "state.db"),
+        workspace=MemoryWorkspace(tmp_path / "memory"),
+        logger=_Logger(),
+        external_toolsets=[MCPToolset(mcp)],
+    )
+    assert await llm.start() == Ok(None)
+    try:
+        assert await llm.decide("Weather?", "Character", start) == Ok(
+            CharacterDecision()
+        )
+        [(purpose, result)] = scheduled
+        assert await result == "Sunny"
+        if field_belongs_to_provider:
+            assert purpose == f'{{"city": "Kyoto", "my_agents_purpose": "{note}"}}'
+            assert received == ["Kyoto", note]
+        else:
+            assert purpose == note
+            assert received == ["Kyoto"]
     finally:
         await llm.aclose()
 

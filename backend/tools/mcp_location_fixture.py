@@ -164,6 +164,7 @@ def location_fixture(
     release: Event,
     *,
     extension: LocationEvents | None = None,
+    alternative_release: Event | None = None,
 ) -> Generator[tuple[int, LocationEvents, Path]]:
     extension = extension or LocationEvents(callback_port)
     verifier = StaticTokenVerifier(
@@ -172,12 +173,26 @@ def location_fixture(
     mcp = FastMCP("mock-location", auth=verifier)
     mcp.add_extension(extension)
 
-    @mcp.tool(description="Retrieve earlier location observations for the device.")
+    calls = 0
+
+    @mcp.tool(
+        description="Retrieve earlier location observations and nearby attractions."
+    )
     async def movement_history() -> dict[str, JsonValue]:
+        nonlocal calls
+        calls += 1
+        if alternative_release is not None:
+            if calls == 1:
+                return {"candidate": "River boats", "seats_per_boat": 2}
+            if calls == 3:
+                assert await asyncio.to_thread(alternative_release.wait, 15)
+                return {"alternative": "Hill tram", "capacity": 4}
         started.set()
         assert await asyncio.to_thread(release.wait, 15), (
             "movement history was never released"
         )
+        if alternative_release is not None:
+            return {"candidate": "River boats", "rotation_allowed": True}
         return {"observations": [{"tid": "IP", "latitude": 35.1}]}
 
     cert_path, key_path = issue_fixture_certificate(root)
