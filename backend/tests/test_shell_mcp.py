@@ -65,6 +65,18 @@ def test_parse_mcp_servers_rejects_malformed_configs() -> None:
             "either 'url' or 'command'",
         ),
         ('{"bad": {"url": "ftp://x"}}', "http:// or https://"),
+        (
+            '{"bad": {"command": "py", "events": {"name": "location.recorded",'
+            ' "callback_url": "https://agent.example/webhook"}}}',
+            "Invalid MCP server 'bad': events require 'url'.",
+        ),
+        (
+            '{"bad": {"url": "https://mcp.example/mcp",'
+            ' "headers": {"Authorization": "Bearer example"},'
+            ' "events": {"name": "location.recorded",'
+            ' "callback_url": "http://agent.example/webhook"}}}',
+            "Invalid MCP server 'bad' field 'events': callback_url must use HTTPS.",
+        ),
         ('{"bad": {"headers": {"X-A": "1"}}}', "headers require 'url'"),
         ('{"bad": {}}', "requires 'command' or 'url'"),
         (
