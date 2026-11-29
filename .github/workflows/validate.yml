@@ -61,4 +61,4 @@ jobs:
         run: uv run --locked python -m pytest
       - name: E2E
         working-directory: backend
-        run: uv run --locked python tools/e2e_event_chat.py
+        run: uv run --locked python -m tools.e2e_event_chat
