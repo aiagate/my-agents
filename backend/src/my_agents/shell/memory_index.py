@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -87,6 +88,7 @@ _TAGS = TypeAdapter(tuple[str, ...])
 @dataclass(frozen=True, slots=True)
 class _FilePlan:
     rel_path: str
+    path: Path
     kind: MemoryKind
     mtime_ns: int
     size_bytes: int
@@ -182,6 +184,7 @@ def _chunk(row: sqlite3.Row) -> MemoryChunk:
 class MemoryIndex:
     def __init__(self, db_path: Path) -> None:
         self._db = db_path
+        self._sync_lock = asyncio.Lock()
         self._init_error: AppError | None = None
         if db_path.exists():
             try:
@@ -312,6 +315,7 @@ class MemoryIndex:
                 plans.append(
                     _FilePlan(
                         rel_path,
+                        path,
                         memory_kind_for_path(rel_path),
                         mtime_ns,
                         size_bytes,
@@ -325,6 +329,7 @@ class MemoryIndex:
             plans.append(
                 _FilePlan(
                     rel_path,
+                    path,
                     memory_kind_for_path(rel_path),
                     mtime_ns,
                     size_bytes,
@@ -436,7 +441,43 @@ class MemoryIndex:
         )
         return IndexSyncStats(files_count, chunks_count, embedded_chunks)
 
+    def _refresh_scan(
+        self, scan: _Scan, files: Sequence[tuple[str, Path, int, int]]
+    ) -> _Scan:
+        current = {
+            rel_path: (path, mtime_ns, size_bytes)
+            for rel_path, path, mtime_ns, size_bytes in files
+        }
+        fresh: list[_FilePlan] = []
+        for plan in scan.files:
+            info = current.get(plan.rel_path)
+            if info is None:
+                continue
+            path, mtime_ns, size_bytes = info
+            if mtime_ns != plan.mtime_ns or size_bytes != plan.size_bytes:
+                continue
+            if plan.rewrite:
+                text = path.read_text(encoding="utf-8")
+                if hashlib.sha256(text.encode("utf-8")).hexdigest() != plan.sha256:
+                    continue
+            fresh.append(plan)
+        deleted = tuple(
+            rel_path for rel_path in scan.deleted if rel_path not in current
+        )
+        return _Scan(deleted, tuple(fresh), scan.cached)
+
     async def sync(
+        self,
+        workspace: MemoryWorkspace,
+        embeddings: EmbeddingProvider,
+        *,
+        tz: tzinfo,
+        now: datetime,
+    ) -> Result[IndexSyncStats, AppError]:
+        async with self._sync_lock:
+            return await self._sync(workspace, embeddings, tz=tz, now=now)
+
+    async def _sync(
         self,
         workspace: MemoryWorkspace,
         embeddings: EmbeddingProvider,
@@ -477,10 +518,14 @@ class MemoryIndex:
                         pending.values(), embedded.value, strict=True
                     ):
                         vectors[chunk.chunk_sha256] = vector
+                refreshed = workspace.iter_markdown_files()
+                if is_err(refreshed):
+                    return Err(refreshed.error)
+                stable_scan = self._refresh_scan(scan, refreshed.value)
                 return Ok(
                     self._apply(
                         connection,
-                        scan,
+                        stable_scan,
                         vectors,
                         model=embeddings.model,
                         embedded_chunks=len(pending),
@@ -498,13 +543,16 @@ class MemoryIndex:
         tz: tzinfo,
         now: datetime,
     ) -> Result[IndexSyncStats, AppError]:
-        try:
-            for suffix in ("", "-wal", "-shm"):
-                self._db.with_name(f"{self._db.name}{suffix}").unlink(missing_ok=True)
-        except OSError as exc:
-            return Err(_storage(str(exc)))
-        self._init_error = None
-        return await self.sync(workspace, embeddings, tz=tz, now=now)
+        async with self._sync_lock:
+            try:
+                for suffix in ("", "-wal", "-shm"):
+                    self._db.with_name(f"{self._db.name}{suffix}").unlink(
+                        missing_ok=True
+                    )
+            except OSError as exc:
+                return Err(_storage(str(exc)))
+            self._init_error = None
+            return await self._sync(workspace, embeddings, tz=tz, now=now)
 
     def _load_candidates(
         self,

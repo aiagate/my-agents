@@ -13,6 +13,8 @@ from flow_res import Ok
 from my_agents.core.types import (
     AppErrorKind,
     CompactionState,
+    ContextBudgetReport,
+    ContextRequest,
     ConversationCounts,
     EventAction,
     EventDecision,
@@ -22,21 +24,33 @@ from my_agents.core.types import (
     MemoryAuditOp,
     MemoryAuditRecord,
     MemoryProvenance,
+    MemoryRequestStatus,
     MessageOrigin,
     ProactivePolicy,
     SecretStr,
     TimelineKind,
 )
 from my_agents.shell.push import PushSubscription
-from my_agents.shell.store import CURRENT_SCHEMA_VERSION, Store
+from my_agents.shell.store import (
+    CURRENT_SCHEMA_VERSION,
+    MemoryBatch,
+    MemoryBatchAudit,
+    MemoryBatchFile,
+    Store,
+)
 from tests.helpers import assert_err
 
 _TABLES = {
     "conversations",
     "conversation_compactions",
+    "context_requests",
     "events",
     "memory_access_stats",
     "memory_audit_log",
+    "memory_batch_audits",
+    "memory_batch_files",
+    "memory_batches",
+    "memory_requests",
     "messages",
     "push_subscriptions",
 }
@@ -223,7 +237,9 @@ def test_store_messages_epochs_and_reset_isolation(tmp_path: Path) -> None:
         store.save_compaction(
             CompactionState(
                 "default", "summary", committed.value[1].message_id, 2, _t(3)
-            )
+            ),
+            expected=None,
+            expected_epoch=1,
         ),
         Ok,
     )
@@ -279,21 +295,35 @@ def test_store_commit_turn_persists_messages_and_surfaces_events(
 def test_store_compaction_roundtrip_and_overwrite(tmp_path: Path) -> None:
     store = Store(tmp_path / "state.db")
     assert store.get_compaction("default") == Ok(None)
-
-    first = CompactionState(
-        "default", "summary v1", "01960000-0000-7000-8000-000000000001", 2, _t(0)
+    committed = store.commit_turn(
+        "default",
+        (
+            ("user", MessageOrigin.USER, "u", None),
+            ("assistant", MessageOrigin.REPLY, "a1", None),
+            ("assistant", MessageOrigin.REPLY, "a2", None),
+        ),
+        now=_t(0),
     )
-    assert store.save_compaction(first) == Ok(None)
+    assert isinstance(committed, Ok)
+    first_id = committed.value[1].message_id
+    second_id = committed.value[2].message_id
+
+    first = CompactionState("default", "summary v1", first_id, 2, _t(0))
+    assert store.save_compaction(first, expected=None, expected_epoch=0) == Ok(None)
     assert store.get_compaction("default") == Ok(first)
 
-    second = CompactionState(
-        "default", "summary v2", "01960000-0000-7000-8000-000000000002", 5, _t(4)
-    )
-    assert store.save_compaction(second) == Ok(None)
+    second = CompactionState("default", "summary v2", second_id, 3, _t(4))
+    assert store.save_compaction(second, expected=first, expected_epoch=0) == Ok(None)
     assert store.get_compaction("default") == Ok(second)
 
-    other = CompactionState("other", "other summary", "m-9", 1, _t(5))
-    assert store.save_compaction(other) == Ok(None)
+    other_committed = store.commit_turn(
+        "other", (("user", MessageOrigin.USER, "x", None),), now=_t(0)
+    )
+    assert isinstance(other_committed, Ok)
+    other = CompactionState(
+        "other", "other summary", other_committed.value[0].message_id, 1, _t(5)
+    )
+    assert store.save_compaction(other, expected=None, expected_epoch=0) == Ok(None)
     assert store.get_compaction("default") == Ok(second)
     assert store.get_compaction("other") == Ok(other)
 
@@ -1092,3 +1122,254 @@ def test_store_list_received_events_returns_pending_envelopes_with_epochs(
         0,
     )
     assert first.envelope.payload_json == '{"subject":"hello"}'
+
+
+def test_store_memory_requests_follow_user_receipt_order(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    assert store.list_pending_memory_requests() == Ok(())
+    assert store.promote_reserved_memory_requests() == Ok(0)
+    assert store.get_context_request("default") == Ok(None)
+    assert store.prepared_memory_batches() == Ok(())
+
+    first = store.append_messages(
+        "default",
+        (("user", MessageOrigin.USER, "first", None),),
+        _t(0),
+        reserve_memory=True,
+    )
+    assert isinstance(first, Ok)
+    first_id = first.value[0].message_id
+    reserved = store.list_pending_memory_requests()
+    assert isinstance(reserved, Ok)
+    assert [request.request_id for request in reserved.value] == [first_id]
+    assert reserved.value[0].user_message_id == first_id
+    assert reserved.value[0].assistant_message_id is None
+    assert reserved.value[0].status is MemoryRequestStatus.RESERVED
+    assert reserved.value[0].surfaced_event_ids == ()
+
+    second = store.append_messages(
+        "other",
+        (("user", MessageOrigin.USER, "second", None),),
+        _t(1),
+        reserve_memory=True,
+    )
+    assert isinstance(second, Ok)
+    second_id = second.value[0].message_id
+    assert first_id < second_id
+
+    early_reply = store.commit_turn(
+        "other",
+        (("assistant", MessageOrigin.REPLY, "second reply", None),),
+        now=_t(2),
+        surfaced_event_ids=("evt_1",),
+        memory_request_id=second_id,
+    )
+    assert isinstance(early_reply, Ok)
+    ordered = store.list_pending_memory_requests()
+    assert isinstance(ordered, Ok)
+    assert [request.request_id for request in ordered.value] == [first_id, second_id]
+    assert ordered.value[0].status is MemoryRequestStatus.RESERVED
+    assert ordered.value[1].status is MemoryRequestStatus.READY
+    assert ordered.value[1].assistant_message_id == early_reply.value[0].message_id
+    assert ordered.value[1].surfaced_event_ids == ("evt_1",)
+
+    late_reply = store.commit_turn(
+        "default",
+        (("assistant", MessageOrigin.REPLY, "first reply", None),),
+        now=_t(3),
+        memory_request_id=first_id,
+    )
+    assert isinstance(late_reply, Ok)
+    ready = store.list_pending_memory_requests()
+    assert isinstance(ready, Ok)
+    assert [request.request_id for request in ready.value] == [first_id, second_id]
+    assert all(request.status is MemoryRequestStatus.READY for request in ready.value)
+
+    assert store.release_memory_request(first_id) == Ok(None)
+    unchanged = store.list_pending_memory_requests()
+    assert isinstance(unchanged, Ok)
+    assert unchanged.value[0].assistant_message_id == late_reply.value[0].message_id
+
+    assert store.release_memory_request(second_id) == Ok(None)
+    assert store.promote_reserved_memory_requests() == Ok(0)
+    assert store.release_memory_request("missing") == Ok(None)
+
+    batch = MemoryBatch(
+        "batch_1",
+        first_id,
+        "default",
+        _t(4),
+        (MemoryBatchFile(0, "daily/2026-05-01.md", "", "## section\n\n- one\n"),),
+        (
+            MemoryBatchAudit(
+                0,
+                "daily/2026-05-01.md",
+                MemoryAuditOp.APPEND,
+                "",
+                "## section\n\n- one\n",
+                first_id,
+                MemoryProvenance.USER_TURN,
+                "reason",
+            ),
+        ),
+    )
+    assert store.save_memory_batch(batch) == Ok(None)
+    prepared = store.prepared_memory_batches(request_id=first_id)
+    assert isinstance(prepared, Ok)
+    assert prepared.value == (batch,)
+    assert store.commit_memory_batch(batch, _t(5)) == Ok(None)
+    assert store.commit_memory_batch(batch, _t(6)) == Ok(None)
+    audits = store.list_memory_audit()
+    assert isinstance(audits, Ok)
+    assert len(audits.value) == 1
+    assert audits.value[0].revision_id == "batch_1:0000"
+    assert store.prepared_memory_batches() == Ok(())
+
+    assert store.fail_memory_request(second_id, "boom", _t(7)) == Ok(None)
+    assert store.list_pending_memory_requests() == Ok(())
+    assert_err(
+        store.complete_memory_request("missing", _t(7)),
+        kind=AppErrorKind.NOT_FOUND,
+        message_contains="Memory request not found",
+    )
+    assert_err(
+        store.fail_memory_request("missing", "boom", _t(7)),
+        kind=AppErrorKind.NOT_FOUND,
+        message_contains="Memory request not found",
+    )
+    assert_err(
+        store.append_messages("default", (), _t(7), reserve_memory=True),
+        kind=AppErrorKind.STORAGE,
+        message_contains="exactly one user entry",
+    )
+    plain = store.append_messages(
+        "default",
+        (("assistant", MessageOrigin.REPLY, "plain", None),),
+        _t(8),
+    )
+    assert isinstance(plain, Ok)
+    assert store.promote_reserved_memory_requests() == Ok(0)
+
+
+def test_store_context_request_persists_main_request_snapshot(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    budget = ContextBudgetReport(1, 2, 3, 4, 5, 15, 100)
+    context = ContextRequest(
+        conversation_id="default",
+        request_id="req_1",
+        epoch=0,
+        stable_prefix="stable prefix",
+        rolling_summary="summary",
+        turn_context="turn context",
+        event_section="events",
+        recalled_chunk_ids=("chunk_1",),
+        budget=budget,
+        omitted_events=1,
+        compacted_until_message_id=None,
+        created_at=_t(4),
+    )
+    assert store.save_context_request(context) == Ok(None)
+    assert store.get_context_request("default") == Ok(context)
+    assert store.save_context_request(replace(context, request_id="req_2")) == Ok(None)
+    assert store.get_context_request("default") == Ok(
+        replace(context, request_id="req_2")
+    )
+
+    assert isinstance(store.ensure_conversation("default", _t(0)), Ok)
+    reserved = store.append_messages(
+        "default",
+        (("user", MessageOrigin.USER, "stale", None),),
+        _t(1),
+        reserve_memory=True,
+    )
+    assert isinstance(reserved, Ok)
+    stale_request_id = reserved.value[0].message_id
+    assert store.promote_reserved_memory_requests() == Ok(1)
+    stale_batch = MemoryBatch(
+        "batch_stale",
+        stale_request_id,
+        "default",
+        _t(1),
+        (MemoryBatchFile(0, "daily/stale.md", "", "stale\n"),),
+        (
+            MemoryBatchAudit(
+                0,
+                "daily/stale.md",
+                MemoryAuditOp.APPEND,
+                "",
+                "stale\n",
+                stale_request_id,
+                MemoryProvenance.USER_TURN,
+                "stale",
+            ),
+        ),
+    )
+    assert store.save_memory_batch(stale_batch) == Ok(None)
+    audit_before = store.list_memory_audit(limit=50)
+    assert isinstance(audit_before, Ok)
+    assert isinstance(store.reset_conversation("default"), Ok)
+    assert store.commit_memory_batch(stale_batch, _t(7)) == Ok(None)
+    assert store.list_memory_audit(limit=50) == audit_before
+    assert store.get_context_request("default") == Ok(None)
+    assert store.list_pending_memory_requests() == Ok(())
+    assert store.prepared_memory_batches() == Ok(())
+
+
+def test_store_compaction_rejects_stale_generations(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    committed = store.commit_turn(
+        "default",
+        (
+            ("user", MessageOrigin.USER, "u", None),
+            ("assistant", MessageOrigin.REPLY, "a", None),
+        ),
+        now=_t(0),
+    )
+    assert isinstance(committed, Ok)
+    first = CompactionState(
+        "default", "summary", committed.value[1].message_id, 2, _t(1)
+    )
+    assert store.save_compaction(first, expected=None, expected_epoch=0) == Ok(None)
+
+    assert_err(
+        store.save_compaction(first, expected=None, expected_epoch=0),
+        kind=AppErrorKind.CONFLICT,
+        message_contains="Compaction state changed",
+    )
+    assert_err(
+        store.save_compaction(
+            replace(first, summary_text="new"), expected=first, expected_epoch=1
+        ),
+        kind=AppErrorKind.CONFLICT,
+        message_contains="epoch changed",
+    )
+    assert_err(
+        store.save_compaction(
+            replace(first, compacted_until_message_id="missing"),
+            expected=first,
+            expected_epoch=0,
+        ),
+        kind=AppErrorKind.CONFLICT,
+        message_contains="watermark no longer exists",
+    )
+    assert_err(
+        store.save_compaction(first, expected=first, expected_epoch=0),
+        kind=AppErrorKind.CONFLICT,
+        message_contains="did not advance",
+    )
+    assert isinstance(store.reset_conversation("default"), Ok)
+    assert store.get_compaction("default") == Ok(None)
+    assert_err(
+        store.save_compaction(first, expected=None, expected_epoch=0),
+        kind=AppErrorKind.CONFLICT,
+        message_contains="epoch changed",
+    )
+    assert_err(
+        store.save_compaction(
+            CompactionState("missing", "summary", "m", 1, _t(1)),
+            expected=None,
+            expected_epoch=0,
+        ),
+        kind=AppErrorKind.NOT_FOUND,
+        message_contains="Conversation not found",
+    )

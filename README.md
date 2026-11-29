@@ -56,7 +56,7 @@ LLM 呼び出しは `LLM_TIMEOUT_SECONDS`（既定 60 秒）で打ち切り、`L
 `Error: [event] message` の形で stderr へ 1 行ずつ出す。出力は `SecretStr` の redaction
 を通す。`LOG_PATH` を指定した場合は JSONL に INFO / ERROR の両方を書く。
 
-SQLite スキーマは `state.db` が v6、`memory_index.db` が v1 のみ対応する。旧バージョンの
+SQLite スキーマは `state.db` が v8、`memory_index.db` が v1 のみ対応する。旧バージョンの
 DB が残っている場合は削除するか新しい `DATA_DIR` を指定する。メッセージ ID と
 イベント ID は UUIDv7 の TEXT で、辞書順が時刻順になる。
 
@@ -64,7 +64,7 @@ DB が残っている場合は削除するか新しい `DATA_DIR` を指定す�
 
 | パス | 内容 |
 | --- | --- |
-| `DATA_DIR/state.db` | 会話・メッセージ・イベント台帳・圧縮状態・記憶監査・Push 購読（v6） |
+| `DATA_DIR/state.db` | 会話・メッセージ・イベント台帳・圧縮状態・記憶要求/適用バッチ・コンテキスト要求・記憶監査・Push 購読（v8） |
 | `DATA_DIR/memory_index.db` | FTS5 trigram と埋め込みベクトルの索引（v1） |
 | `DATA_DIR/memory/SOUL.md` | 人格。読み取り専用で、`# <name>` 見出しが必須 |
 | `DATA_DIR/memory/USER.md` | ユーザーの安定した属性（4096 文字上限の一部） |
@@ -89,7 +89,7 @@ DB が残っている場合は削除するか新しい `DATA_DIR` を指定す�
 | POST | `/chat` | `{conversation_id, message}` → 応答・`surfaced_event_ids`・`recalled_chunk_ids` |
 | POST | `/events` | 外部イベント受理。202 即時、`event_id` / `duplicate` を返す |
 | GET | `/events/{event_id}` | イベント台帳 1 件（`action` / `reason` / `note` / `status`） |
-| GET | `/context` | 安定プレフィックス・SHA-256・ターン文脈・イベント文脈・予算・件数 |
+| GET | `/context` | 最後の Main リクエストの写し（安定プレフィックス・SHA-256・ターン文脈・イベント文脈・予算/想起/透かし）と現在の件数 |
 | GET | `/memory` | `SOUL` 名・`USER.md` / `MEMORY.md` 本文・文字数・索引統計・埋め込みモデル |
 | GET | `/memory/audit` | 記憶監査ログ（`limit` 既定 50）。`limit` 不正は 400 `invalid_limit` |
 | POST | `/memory/reindex` | `memory_index.db` を破棄して再構築し、索引統計を返す |
@@ -150,19 +150,27 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
 `GET /context?conversation_id=` は次の形を返す。
 
 - `stable_prefix`: `SOUL.md`・参照方針・`USER.md`・`MEMORY.md` を連結した不変部分。
-- `stable_prefix_sha256`: その SHA-256。会話の進行・イベント追加・日付変更では変わらず、
-  standing 文書が変わったときだけ変わる。
+- `stable_prefix_sha256`: その SHA-256。
 - `rolling_summary` / `compacted_until_message_id`: 圧縮済みの要約と透かし。
 - `turn_context`: `TIMEZONE`（既定 Asia/Tokyo）の現在時刻・前回発話からの経過・
   前回までの補足・関連記憶・イベント文脈。
 - `event_section` / `omitted_events`: 文脈へ描画した未処理 `note` と、描画しなかった件数。
 - `budget`: `stable_tokens` / `summary_tokens` / `history_tokens` /
   `turn_context_tokens` / `user_message_tokens` / `total_tokens` / `budget_tokens`。
-- `recalled_chunks` / `counts`: 直近のコンテキスト組み立てで参照したチャンク数と
-  メッセージ・イベント件数。
+- `recalled_chunks` / `counts`: 最後に Main へ送ったリクエストで実際に想起した
+  チャンク ID と、メッセージ・イベント件数。
+- `requested_at`: そのリクエストを記録した時刻。
+
+`/context` は `chat` が実際に Main へ渡した組み立て済みリクエストを `context_requests`
+からそのまま返す。`stable_prefix`・`turn_context`・`event_section`・`budget`・
+`compacted_until_message_id` はそのターン時点の値であり、その後に standing 文書や
+イベントが増えても再組み立てしない。まだ一度も `/chat` していない会話と `POST /reset`
+直後だけは、現在の状態から想起なしのプレビューを組み立て、`recalled_chunks` は空、
+`requested_at` は `null` になる。`epoch` は現在の会話世代で、`/reset` 後は記録を破棄する。
 
 `POST /chat` の `recalled_chunk_ids` は、そのターンの Pre-turn Push で実際に文脈へ
-載せたチャンク ID を返す。
+載せたチャンク ID を返す。`/context` の `recalled_chunks` は同じ記録を会話単位で
+参照する。
 
 ## 記憶層
 
@@ -175,14 +183,27 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
 
 ### Post-turn Trusted Pipeline
 
-チャットターンの保存後、エンジンはバックグラウンドで記憶抽出を実行する。抽出エージェント
-は `MemoryExtractionPlan`（`demotions` / `core_ops` / `user_ops` / `daily_entries` /
-`note_ops`）を返し、エンジンが `MEMORY.md` / `USER.md` / `daily/YYYY-MM-DD.md` /
-`notes/<slug>.md` へアトミックに適用して監査ログへ記録し、索引を同期する。
+ユーザーメッセージの保存と同時に、エンジンは `memory_requests` へ抽出予約を同じ SQLite
+トランザクションで記録する。アシスタントの返答は同じ会話で予約を `ready` へ進めるだけ
+で、キャラクター単位の 1 本のライターは予約（UUIDv7）順にしか処理しない。前のターンの
+返答が遅れて届いても、後から完了したターンが追い越して記憶の訂正順を逆転させない。
+LLM 失敗・キャンセル・プロセス再起動で返答が無い予約は、ユーザー発話だけを
+`user_only_tainted_turn` として抽出する。
 
-- 外部イベントを文脈に含むターンでは、信頼できるのはユーザーメッセージだけである。
-  アシスタントの返答は抽出プロンプトから除外し、`provenance` を
-  `user_only_tainted_turn` にする。イベント本文は抽出プロンプトへ入れない。
+抽出エージェントは `MemoryExtractionPlan`（`demotions` / `core_ops` / `user_ops` /
+`daily_entries` / `note_ops`）を返す。エンジンは適用内容を `memory_batches` /
+`memory_batch_files` / `memory_batch_audits` へ先に永続化し、`MEMORY.md` / `USER.md` /
+`daily/YYYY-MM-DD.md` / `notes/<slug>.md` を書いてから監査を `INSERT OR IGNORE` で
+確定する。監査の確定に失敗した場合は書いたファイルを適用前へ戻してからコミットロックを
+解放するため、Main と記憶ツールは未監査の部分適用を見ない。戻せなかった場合だけ、
+再起動で回復するまで記憶の読み取りを明示的なエラーにする。途中で落ちた場合は起動時に
+同じバッチを再適用するため、ファイルが二重追記されることはない。
+
+- 外部イベントを文脈に含むターン、`read_event` で外部データを読んだターン、proactive
+  発話を含むターンでは、信頼できるのはユーザーメッセージだけである。アシスタントの
+  返答は抽出プロンプトから除外し、`provenance` を `user_only_tainted_turn` にする。
+- メッセージは `trusted` を持ち、proactive 発話と event-tainted な返答は未信頼として
+  履歴・圧縮・日次要約までラベルを保つ。外部観測をユーザーの事実として要約しない。
 - イベントを含まないターンは `provenance=user_turn`。
 - 抽出結果が空なら何も書かない。`CORE_MEMORY_MAX_CHARS` を超える更新は拒否する。
 - 記憶の更新は `/memory/audit` に `target_path` / `op` / `before_text` / `after_text` /
@@ -205,13 +226,24 @@ replay 済みの item は再送せず、遅れて届いた古い item（`item_id
 
 検索は毎ターン、埋め込み API を必ず呼ぶ。埋め込みが失敗した場合は FTS5 だけへ
 フォールバックせず、`/chat` は 502 を返す。索引の再構築は `POST /memory/reindex`。
+`sync` と `rebuild` は同一 `MemoryIndex` 内で直列化し、埋め込み中にファイルが変わった
+場合はその古い計画を適用しない。手動 reindex と通常同期が競合しても、新しい内容を
+古いベクトルで上書きしない。
 
 ### 会話の圧縮
 
 未圧縮メッセージの推定トークン数が `COMPACTION_TRIGGER_TOKENS` を超えると、ターン後処理で
-古い半分を `CompactionOutput` に要約し、`conversation_compactions` に
-`summary_text` と `compacted_until_message_id` を保存する。要約は次ターンの
-`rolling_summary` として履歴の先頭に置き、`daily_digest` は日次ファイルへ追記する。
+古いメッセージを `CompactionOutput` に要約し、`conversation_compactions` に
+`summary_text` と `compacted_until_message_id` を保存する。2 件以上の履歴なら短い履歴でも
+トークン圧力で圧縮する。`/chat` の組み立てが実際に予算超過した場合は、同期で 1 回だけ
+履歴を圧縮して再組み立てし、それでも収まらない固定費（standing memory や現在の発話）が
+大きい場合は 422 を返す。黙った切り詰めはしない。
+
+要約の保存は会話 `epoch`、既存の透かし、対象メッセージの存在を同じトランザクションで
+検証する。`/reset` と競合した遅延圧縮は破棄され、削除済み履歴を要約として復活させない。
+要約は次ターンの `rolling_summary` として履歴の先頭に置き、`daily_digest` は
+`daily/YYYY-MM-DD.md` へ追記する。未信頼メッセージを含む圧縮は `trusted=false` として
+扱い、日次ダイジェストにも `external_observation` の provenance を付ける。
 
 ## 会話・イベントの設計
 
@@ -363,7 +395,7 @@ sh .githooks/pre-commit
 3. `epoch_conflict` による `speak` → `note` 降格、SSE、遅延イベントの `id:` 省略、
    翌ターンでの surfacing。
 4. `SPEAK` の proactive 投影と、その後の記憶抽出（`ほうじ茶` が `MEMORY.md` と
-   `daily/` に入り SHA が更新される）。読み取り専用 5 ツールだけで
+   `daily/` に入り、次のチャットのリクエストから SHA が更新される）。読み取り専用 5 ツールだけで
    `update_core_memory` が存在しないことも確認する。
 5. 同一 `idempotency_key` の再送が `duplicate=true` で追加通知なし。
 6. `note` の `read_event` surfacing と、6 件で `omitted_events=1` の繰越。

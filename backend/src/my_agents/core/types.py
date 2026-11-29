@@ -7,6 +7,7 @@ __all__ = [
     "CompactionState",
     "ContextBudget",
     "ContextBudgetReport",
+    "ContextRequest",
     "ContextSnapshot",
     "ConversationCounts",
     "ConversationState",
@@ -30,6 +31,8 @@ __all__ = [
     "MemoryKind",
     "MemoryOpAction",
     "MemoryProvenance",
+    "MemoryRequest",
+    "MemoryRequestStatus",
     "MemorySnapshot",
     "MessageOrigin",
     "NormalizedHistory",
@@ -114,6 +117,13 @@ class MemoryProvenance(StrEnum):
     MANUAL = "manual"
 
 
+class MemoryRequestStatus(StrEnum):
+    RESERVED = "reserved"
+    READY = "ready"
+    APPLIED = "applied"
+    FAILED = "failed"
+
+
 class EventAction(StrEnum):
     SPEAK = "speak"
     NOTE = "note"
@@ -195,6 +205,21 @@ class CompactionState:
     compacted_until_message_id: str
     compacted_message_count: int
     updated_at: AwareDatetime
+    epoch: int = 0
+    trusted: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryRequest:
+    request_id: str
+    conversation_id: str
+    user_message_id: str
+    assistant_message_id: str | None
+    surfaced_event_ids: tuple[str, ...]
+    status: MemoryRequestStatus
+    requested_at: AwareDatetime
+    finished_at: AwareDatetime | None = None
+    failure_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +265,23 @@ class AssembledContext:
     rendered_event_ids: tuple[str, ...] = ()
     pending_event_count: int = 0
     budget: ContextBudgetReport = ContextBudgetReport(0, 0, 0, 0, 0, 0, 0)
+    rolling_summary_trusted: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ContextRequest:
+    conversation_id: str
+    request_id: str
+    epoch: int
+    stable_prefix: str
+    rolling_summary: str
+    turn_context: str
+    event_section: str
+    recalled_chunk_ids: tuple[str, ...]
+    budget: ContextBudgetReport
+    omitted_events: int
+    compacted_until_message_id: str | None
+    created_at: AwareDatetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +298,7 @@ class ContextSnapshot:
     budget: ContextBudgetReport
     omitted_events: int
     counts: ConversationCounts
+    requested_at: AwareDatetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,6 +351,7 @@ class ChatMessage:
     content: str
     source_event_id: str | None
     created_at: AwareDatetime
+    trusted: bool = True
 
 
 @dataclass(frozen=True, slots=True)

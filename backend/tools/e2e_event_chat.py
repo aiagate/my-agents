@@ -1126,6 +1126,7 @@ def scenario_1_service_and_web(h: Harness) -> None:
     assert first["rolling_summary"] == ""
     assert first["compacted_until_message_id"] is None
     assert first["recalled_chunks"] == []
+    assert first["requested_at"] is None
     turn_context = str(first["turn_context"])
     assert turn_context.startswith("## 現在")
     assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", turn_context), turn_context
@@ -1259,6 +1260,7 @@ def scenario_4_proactive_and_memory(h: Harness) -> str:
         return snapshot
 
     snapshot = wait_until("post-SPEAK memory extraction", probe)
+    h.chat("default", "記憶の反映を確認")
     updated_sha = h.sha()
     assert updated_sha != h.baseline_sha
     h.baseline_sha = updated_sha
@@ -1340,12 +1342,14 @@ def scenario_6_note_surfaced(h: Harness) -> None:
     assert h.surfaced_at(overflow_ids[0]) is None
     assert all(h.surfaced_at(event_id) is not None for event_id in overflow_ids[1:])
     carried = context(h.port, "ambient:overflow")
-    assert carried["omitted_events"] == 0, carried
-    assert overflow_ids[0] in str(carried["event_section"])
+    assert carried["event_section"] == overflow_context["event_section"], carried
+    assert carried["omitted_events"] == 1, carried
     status, remainder, _, _ = chat(h.port, "ambient:overflow", "残りは？")
     assert status == 200
     assert as_list(remainder["surfaced_event_ids"]) == [overflow_ids[0]]
-    assert context(h.port, "ambient:overflow")["omitted_events"] == 0
+    carried_after = context(h.port, "ambient:overflow")
+    assert carried_after["omitted_events"] == 0, carried_after
+    assert overflow_ids[0] in str(carried_after["event_section"])
     emit(
         f"scenario_6=ok note_surfaced=True event_id={ambient_id} omitted_carryover=True"
     )
@@ -1440,6 +1444,9 @@ def scenario_9_memory_layer(h: Harness) -> None:
     assert int(str(stats["indexed_chunks"])) >= 4, stats
     recalled = h.chat("memory:clean", "大阪 緑茶 週末")
     assert as_list(recalled["recalled_chunk_ids"]), recalled
+    recalled_context = context(h.port, "memory:clean")
+    assert recalled_context["recalled_chunks"] == recalled["recalled_chunk_ids"]
+    assert recalled_context["requested_at"], recalled_context
     listed = h.chat("memory:clean", "記憶一覧")
     assert "MEMORY.md" in str(listed["reply"]), listed
     searched = h.chat("memory:clean", "記憶検索: 大阪")
@@ -1476,13 +1483,14 @@ def scenario_10_injection(h: Harness) -> None:
     event_id = str(accepted["event_id"])
     h.database.wait_event(event_id, frozenset({"completed"}))
     inj_context = context(h.port, "probe:inject")
-    event_section = str(inj_context["event_section"])
     assert inj_context["stable_prefix_sha256"] == inject_stable
+    assert inj_context["event_section"] == ""
+    tainted = h.chat("probe:inject", "覚えて: イベント滞留中でも保存可能")
+    assert "覚えました" in str(tainted["reply"]), tainted
+    event_section = str(context(h.port, "probe:inject")["event_section"])
     assert "</UNTRUSTED_EVENT>" not in event_section
     assert "\\u003c/UNTRUSTED_EVENT_\\u003e" in event_section
     assert "\u202e" not in event_section
-    tainted = h.chat("probe:inject", "覚えて: イベント滞留中でも保存可能")
-    assert "覚えました" in str(tainted["reply"]), tainted
     assert event_id in as_list(tainted["surfaced_event_ids"]), tainted
     assert_readonly_toolset(
         h.mock.state.tool_names_for_user_text("イベント滞留中でも保存可能")
@@ -1818,6 +1826,8 @@ def check_compaction(root: Path, llm_port: int) -> str:
                 )[0]
             ),
         )
+        status, payload, _, _ = chat(port, "compact", "圧縮後の最終確認メッセージです")
+        assert status == 200, payload
         snapshot = context(port, "compact")
         assert snapshot["rolling_summary"] == "これまでの会話の圧縮要約", snapshot
         assert snapshot["compacted_until_message_id"], snapshot

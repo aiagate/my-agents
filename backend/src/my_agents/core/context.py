@@ -57,21 +57,30 @@ def format_elapsed(previous: datetime | None, now: datetime) -> str:
     return f"{int(hours // 24)}日前"
 
 
+def _message_content(message: ChatMessage) -> str:
+    if message.role == "assistant" and not message.trusted:
+        return f"[external observation] {message.content}"
+    return message.content
+
+
 def normalize_history(messages: Sequence[ChatMessage]) -> NormalizedHistory:
     index = 0
     notes: list[str] = []
     while index < len(messages) and messages[index].role == "assistant":
-        notes.append(f"[{messages[index].origin.value}] {messages[index].content}")
+        notes.append(
+            f"[{messages[index].origin.value}] {_message_content(messages[index])}"
+        )
         index += 1
     turns: list[NormalizedTurn] = []
     for message in messages[index:]:
+        content = _message_content(message)
         if turns and turns[-1].role == message.role:
             turns[-1] = NormalizedTurn(
                 role=turns[-1].role,
-                content=f"{turns[-1].content}\n\n{message.content}",
+                content=f"{turns[-1].content}\n\n{content}",
             )
         else:
-            turns.append(NormalizedTurn(role=message.role, content=message.content))
+            turns.append(NormalizedTurn(role=message.role, content=content))
     return NormalizedHistory(
         turns=tuple(turns),
         leading_assistant_notes=tuple(notes),
@@ -79,7 +88,7 @@ def normalize_history(messages: Sequence[ChatMessage]) -> NormalizedHistory:
 
 
 def _compaction_split(messages: Sequence[ChatMessage]) -> int:
-    upper = len(messages) - 2
+    upper = len(messages) - 1
     midpoint = max(1, min(len(messages) // 2, upper))
     candidates = [midpoint]
     for distance in range(1, len(messages)):
@@ -92,15 +101,32 @@ def _compaction_split(messages: Sequence[ChatMessage]) -> int:
     return midpoint
 
 
+def _token_pressure_split(messages: Sequence[ChatMessage], target_tokens: int) -> int:
+    total_tokens = sum(estimate_tokens(message.content) for message in messages)
+    split = len(messages)
+    consumed = 0
+    for candidate in range(1, len(messages) + 1):
+        consumed += estimate_tokens(messages[candidate - 1].content)
+        if total_tokens - consumed <= target_tokens:
+            return candidate
+    return split
+
+
 def plan_compaction(
-    messages: Sequence[ChatMessage], *, trigger_tokens: int
+    messages: Sequence[ChatMessage],
+    *,
+    trigger_tokens: int,
+    target_tokens: int | None = None,
 ) -> tuple[tuple[ChatMessage, ...], str] | None:
-    if len(messages) < 4:
+    if len(messages) < 2:
         return None
     total_tokens = sum(estimate_tokens(message.content) for message in messages)
     if total_tokens <= trigger_tokens:
         return None
-    split = _compaction_split(messages)
+    if target_tokens is None:
+        split = _compaction_split(messages)
+    else:
+        split = _token_pressure_split(messages, target_tokens)
     older = tuple(messages[:split])
     return older, older[-1].message_id
 
@@ -213,6 +239,7 @@ def assemble_context(
 ) -> Result[AssembledContext, AppError]:
     stable_prefix = _stable_prefix(standing)
     rolling_summary = "" if compaction is None else compaction.summary_text
+    rolling_summary_trusted = compaction is None or compaction.trusted
     normalized_history = normalize_history(history)
     event_section, omitted_events, rendered_event_ids, pending_count = _render_events(
         events, tz=tz, total_pending=pending_event_count
@@ -269,6 +296,7 @@ def assemble_context(
             rendered_event_ids=rendered_event_ids,
             pending_event_count=pending_count,
             budget=report,
+            rolling_summary_trusted=rolling_summary_trusted,
         )
     )
 

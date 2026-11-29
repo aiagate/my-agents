@@ -25,8 +25,9 @@
   これに `read_event` を加えた 5 つがチャット用ツールのすべてである。
 - 埋め込み API が失敗した場合、検索は FTS5 へフォールバックせず `/chat` は 502 に
   なる。`POST /memory/reindex` は `memory_index.db` を破棄して再構築する。
-- Core Memory の更新が成功したターンでは `GET /context` の
-  `stable_prefix_sha256` が変わる。更新が無いターンでは不変。
+- Core Memory の更新が成功すると、次に `/chat` したターンの `GET /context` の
+  `stable_prefix_sha256` が変わる。`/context` は最後の Main リクエストの写しなので、
+  抽出完了直後でも直近リクエストの値は変わらない。
 
 ## How to get to it (user POV)
 

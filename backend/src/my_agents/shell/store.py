@@ -1,13 +1,14 @@
+import json
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid7
 
 from flow_res import Err, Ok, Result
-from pydantic import TypeAdapter
+from pydantic import AwareDatetime, TypeAdapter
 
 from my_agents.core.context import MAX_CONTEXT_EVENTS
 from my_agents.core.events import (
@@ -21,6 +22,8 @@ from my_agents.core.types import (
     AppErrorKind,
     ChatMessage,
     CompactionState,
+    ContextBudgetReport,
+    ContextRequest,
     ConversationCounts,
     ConversationState,
     ConversationSummary,
@@ -30,7 +33,11 @@ from my_agents.core.types import (
     EventRecord,
     EventStatus,
     MemoryAccessStat,
+    MemoryAuditOp,
     MemoryAuditRecord,
+    MemoryProvenance,
+    MemoryRequest,
+    MemoryRequestStatus,
     MessageOrigin,
     ProactivePolicy,
     Role,
@@ -39,7 +46,7 @@ from my_agents.core.types import (
 from my_agents.shell.push import PushSubscription
 
 type MessageEntry = tuple[Role, MessageOrigin, str, str | None]
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +62,37 @@ class EventCommit:
 class PendingEvent:
     envelope: EventEnvelope
     epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryBatchFile:
+    sequence: int
+    rel_path: str
+    before_text: str
+    after_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryBatchAudit:
+    sequence: int
+    target_path: str
+    op: MemoryAuditOp
+    before_text: str
+    after_text: str
+    source_turn_id: str | None
+    provenance: MemoryProvenance
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryBatch:
+    batch_id: str
+    request_id: str
+    conversation_id: str
+    created_at: AwareDatetime
+    files: tuple[MemoryBatchFile, ...]
+    audits: tuple[MemoryBatchAudit, ...]
+    applied_at: AwareDatetime | None = None
 
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -76,6 +114,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         origin TEXT NOT NULL,
         content TEXT NOT NULL,
         source_event_id TEXT,
+        trusted INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
     )
     """,
@@ -133,6 +172,8 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         summary_text TEXT NOT NULL,
         compacted_until_message_id TEXT NOT NULL,
         compacted_message_count INTEGER NOT NULL,
+        epoch INTEGER NOT NULL DEFAULT 0,
+        trusted INTEGER NOT NULL DEFAULT 1,
         updated_at TEXT NOT NULL
     )
     """,
@@ -160,6 +201,72 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS memory_audit_recency
     ON memory_audit_log(revision_id DESC)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_requests (
+        request_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+        user_message_id TEXT NOT NULL,
+        assistant_message_id TEXT,
+        surfaced_event_ids_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        finished_at TEXT,
+        failure_reason TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS memory_requests_pending
+    ON memory_requests(status, request_id ASC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_batches (
+        batch_id TEXT PRIMARY KEY,
+        request_id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        applied_at TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_batch_files (
+        batch_id TEXT NOT NULL REFERENCES memory_batches(batch_id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL,
+        rel_path TEXT NOT NULL,
+        before_text TEXT NOT NULL,
+        after_text TEXT NOT NULL,
+        PRIMARY KEY (batch_id, sequence)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS memory_batch_audits (
+        batch_id TEXT NOT NULL REFERENCES memory_batches(batch_id) ON DELETE CASCADE,
+        sequence INTEGER NOT NULL,
+        target_path TEXT NOT NULL,
+        op TEXT NOT NULL,
+        before_text TEXT NOT NULL,
+        after_text TEXT NOT NULL,
+        source_turn_id TEXT,
+        provenance TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        PRIMARY KEY (batch_id, sequence)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS context_requests (
+        conversation_id TEXT PRIMARY KEY REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        epoch INTEGER NOT NULL,
+        stable_prefix TEXT NOT NULL,
+        rolling_summary TEXT NOT NULL,
+        turn_context TEXT NOT NULL,
+        event_section TEXT NOT NULL,
+        recalled_chunk_ids_json TEXT NOT NULL,
+        budget_json TEXT NOT NULL,
+        omitted_events INTEGER NOT NULL,
+        compacted_until_message_id TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
 )
 
 
@@ -181,10 +288,14 @@ _TIMELINE = TypeAdapter(TimelineItem)
 _COMPACTION = TypeAdapter(CompactionState)
 _ACCESS_STAT = TypeAdapter(MemoryAccessStat)
 _AUDIT_RECORD = TypeAdapter(MemoryAuditRecord)
+_REQUEST = TypeAdapter(MemoryRequest)
+_CONTEXT_REQUEST = TypeAdapter(ContextRequest)
+_BUDGET = TypeAdapter(ContextBudgetReport)
 
 
 # PL019 bans exception subclasses in src, so the internal not-found signal is an alias.
 _NotFoundError = LookupError
+_ConflictError = RuntimeError
 
 
 def _state(row: sqlite3.Row) -> ConversationState:
@@ -231,6 +342,43 @@ def _access_stat(row: sqlite3.Row) -> MemoryAccessStat:
 
 def _audit_record(row: sqlite3.Row) -> MemoryAuditRecord:
     return _AUDIT_RECORD.validate_python(dict(row))
+
+
+def _request(row: sqlite3.Row) -> MemoryRequest:
+    data = dict(row)
+    data["surfaced_event_ids"] = json.loads(data.pop("surfaced_event_ids_json"))
+    return _REQUEST.validate_python(data)
+
+
+def _context_request(row: sqlite3.Row) -> ContextRequest:
+    data = dict(row)
+    data["recalled_chunk_ids"] = tuple(json.loads(data.pop("recalled_chunk_ids_json")))
+    data["budget"] = _BUDGET.validate_python(json.loads(data.pop("budget_json")))
+    return _CONTEXT_REQUEST.validate_python(data)
+
+
+def _batch_file(row: sqlite3.Row) -> MemoryBatchFile:
+    return MemoryBatchFile(
+        sequence=int(row["sequence"]),
+        rel_path=str(row["rel_path"]),
+        before_text=str(row["before_text"]),
+        after_text=str(row["after_text"]),
+    )
+
+
+def _batch_audit(row: sqlite3.Row) -> MemoryBatchAudit:
+    return MemoryBatchAudit(
+        sequence=int(row["sequence"]),
+        target_path=str(row["target_path"]),
+        op=MemoryAuditOp(str(row["op"])),
+        before_text=str(row["before_text"]),
+        after_text=str(row["after_text"]),
+        source_turn_id=None
+        if row["source_turn_id"] is None
+        else str(row["source_turn_id"]),
+        provenance=MemoryProvenance(str(row["provenance"])),
+        reason=str(row["reason"]),
+    )
 
 
 def _check_version(version: int, tables: int) -> None:
@@ -345,6 +493,8 @@ class Store:
                 return Ok(operation(connection))
         except _NotFoundError as exc:
             return Err(AppError(AppErrorKind.NOT_FOUND, str(exc)))
+        except _ConflictError as exc:
+            return Err(AppError(AppErrorKind.CONFLICT, str(exc)))
         except (sqlite3.Error, OSError, ValueError) as exc:
             return Err(_storage(str(exc)))
 
@@ -416,13 +566,15 @@ class Store:
         conversation_id: str,
         entry: MessageEntry,
         now: datetime,
+        *,
+        trusted: bool = True,
     ) -> ChatMessage:
         role, origin, content, source_event_id = entry
         message_id = str(uuid7())
         connection.execute(
             "INSERT INTO messages "
             "(message_id, conversation_id, role, origin, content, source_event_id, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "trusted, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 message_id,
                 conversation_id,
@@ -430,6 +582,7 @@ class Store:
                 origin.value,
                 content,
                 source_event_id,
+                int(trusted),
                 _stamp(now),
             ),
         )
@@ -441,6 +594,7 @@ class Store:
             content=content,
             source_event_id=source_event_id,
             created_at=now.astimezone(UTC),
+            trusted=trusted,
         )
 
     def uncompacted_messages(
@@ -468,13 +622,35 @@ class Store:
         conversation_id: str,
         entries: Sequence[MessageEntry],
         now: datetime,
+        *,
+        reserve_memory: bool = False,
     ) -> Result[tuple[ChatMessage, ...], AppError]:
         def run(connection: sqlite3.Connection) -> tuple[ChatMessage, ...]:
             self._ensure_conversation(connection, conversation_id, now)
-            return tuple(
+            messages = tuple(
                 self._insert_message(connection, conversation_id, entry, now)
                 for entry in entries
             )
+            if reserve_memory:
+                if len(messages) != 1 or messages[0].role != "user":
+                    raise ValueError(
+                        "A memory reservation needs exactly one user entry."
+                    )
+                user = messages[0]
+                connection.execute(
+                    "INSERT INTO memory_requests "
+                    "(request_id, conversation_id, user_message_id, "
+                    "assistant_message_id, surfaced_event_ids_json, status, "
+                    "requested_at) VALUES (?, ?, ?, NULL, '[]', ?, ?)",
+                    (
+                        user.message_id,
+                        conversation_id,
+                        user.message_id,
+                        MemoryRequestStatus.RESERVED.value,
+                        _stamp(now),
+                    ),
+                )
+            return messages
 
         return self._write(run)
 
@@ -486,11 +662,19 @@ class Store:
         surfaced_event_ids: Sequence[str] = (),
         recalled_chunk_keys: Sequence[str] = (),
         now: datetime,
+        memory_request_id: str | None = None,
+        assistant_trusted: bool = True,
     ) -> Result[tuple[ChatMessage, ...], AppError]:
         def run(connection: sqlite3.Connection) -> tuple[ChatMessage, ...]:
             self._ensure_conversation(connection, conversation_id, now)
             messages = tuple(
-                self._insert_message(connection, conversation_id, entry, now)
+                self._insert_message(
+                    connection,
+                    conversation_id,
+                    entry,
+                    now,
+                    trusted=assistant_trusted,
+                )
                 for entry in entries
             )
             if surfaced_event_ids:
@@ -510,6 +694,27 @@ class Store:
                     "last_accessed_at = excluded.last_accessed_at",
                     (chunk_key, _stamp(now)),
                 )
+            assistant = next(
+                (
+                    message
+                    for message in reversed(messages)
+                    if message.role == "assistant"
+                ),
+                None,
+            )
+            if memory_request_id is not None and assistant is not None:
+                connection.execute(
+                    "UPDATE memory_requests SET assistant_message_id = ?, "
+                    "surfaced_event_ids_json = ?, status = ? "
+                    "WHERE request_id = ? AND status = ?",
+                    (
+                        assistant.message_id,
+                        json.dumps(list(surfaced_event_ids), ensure_ascii=False),
+                        MemoryRequestStatus.READY.value,
+                        memory_request_id,
+                        MemoryRequestStatus.RESERVED.value,
+                    ),
+                )
             return messages
 
         return self._write(run)
@@ -526,25 +731,70 @@ class Store:
 
         return self._read(run, empty=None)
 
-    def save_compaction(self, state: CompactionState) -> Result[None, AppError]:
+    def save_compaction(
+        self,
+        state: CompactionState,
+        *,
+        expected: CompactionState | None,
+        expected_epoch: int,
+    ) -> Result[None, AppError]:
         def run(connection: sqlite3.Connection) -> None:
-            self._ensure_conversation(
-                connection, state.conversation_id, state.updated_at
-            )
+            row = connection.execute(
+                "SELECT epoch FROM conversations WHERE conversation_id = ?",
+                (state.conversation_id,),
+            ).fetchone()
+            if row is None:
+                raise _NotFoundError(f"Conversation not found: {state.conversation_id}")
+            if int(row["epoch"]) != expected_epoch:
+                raise _ConflictError(
+                    "Conversation epoch changed while compaction was running; "
+                    "discarding the stale summary."
+                )
+            current_row = connection.execute(
+                "SELECT * FROM conversation_compactions WHERE conversation_id = ?",
+                (state.conversation_id,),
+            ).fetchone()
+            current = None if current_row is None else _compaction(current_row)
+            if current != expected:
+                raise _ConflictError(
+                    "Compaction state changed while compaction was running; "
+                    "discarding the stale summary."
+                )
+            exists = connection.execute(
+                "SELECT 1 FROM messages WHERE conversation_id = ? AND message_id = ?",
+                (state.conversation_id, state.compacted_until_message_id),
+            ).fetchone()
+            if exists is None:
+                raise _ConflictError(
+                    "Compaction watermark no longer exists; discarding the stale "
+                    "summary."
+                )
+            if current is not None and (
+                state.compacted_until_message_id <= current.compacted_until_message_id
+            ):
+                raise _ConflictError(
+                    "Compaction watermark did not advance; discarding the stale "
+                    "summary."
+                )
             connection.execute(
                 "INSERT INTO conversation_compactions "
                 "(conversation_id, summary_text, compacted_until_message_id, "
-                "compacted_message_count, updated_at) VALUES (?, ?, ?, ?, ?) "
+                "compacted_message_count, epoch, trusted, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(conversation_id) DO UPDATE SET "
                 "summary_text = excluded.summary_text, "
                 "compacted_until_message_id = excluded.compacted_until_message_id, "
                 "compacted_message_count = excluded.compacted_message_count, "
+                "epoch = excluded.epoch, "
+                "trusted = excluded.trusted, "
                 "updated_at = excluded.updated_at",
                 (
                     state.conversation_id,
                     state.summary_text,
                     state.compacted_until_message_id,
                     state.compacted_message_count,
+                    expected_epoch,
+                    int(state.trusted),
                     _stamp(state.updated_at),
                 ),
             )
@@ -646,6 +896,7 @@ class Store:
                     conversation_id,
                     ("assistant", MessageOrigin.PROACTIVE, spoken, event_id),
                     now,
+                    trusted=False,
                 )
                 today = format_prompt_date(now, policy.tz)
                 count = (
@@ -943,6 +1194,282 @@ class Store:
 
         return self._read(run, empty=())
 
+    def get_message(self, message_id: str) -> Result[ChatMessage | None, AppError]:
+        def run(connection: sqlite3.Connection) -> ChatMessage | None:
+            row = connection.execute(
+                "SELECT * FROM messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            return None if row is None else _message(row)
+
+        return self._read(run, empty=None)
+
+    def list_pending_memory_requests(
+        self,
+    ) -> Result[tuple[MemoryRequest, ...], AppError]:
+        def run(connection: sqlite3.Connection) -> tuple[MemoryRequest, ...]:
+            rows = connection.execute(
+                "SELECT * FROM memory_requests WHERE status IN (?, ?) "
+                "ORDER BY request_id ASC",
+                (
+                    MemoryRequestStatus.RESERVED.value,
+                    MemoryRequestStatus.READY.value,
+                ),
+            ).fetchall()
+            return tuple(_request(row) for row in rows)
+
+        return self._read(run, empty=())
+
+    def release_memory_request(self, request_id: str) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "UPDATE memory_requests SET status = ?, assistant_message_id = NULL, "
+                "surfaced_event_ids_json = '[]' "
+                "WHERE request_id = ? AND status = ?",
+                (
+                    MemoryRequestStatus.READY.value,
+                    request_id,
+                    MemoryRequestStatus.RESERVED.value,
+                ),
+            )
+
+        return self._write(run)
+
+    def promote_reserved_memory_requests(self) -> Result[int, AppError]:
+        def run(connection: sqlite3.Connection) -> int:
+            cursor = connection.execute(
+                "UPDATE memory_requests SET status = ? WHERE status = ?",
+                (
+                    MemoryRequestStatus.READY.value,
+                    MemoryRequestStatus.RESERVED.value,
+                ),
+            )
+            return cursor.rowcount
+
+        return self._write(run)
+
+    def complete_memory_request(
+        self, request_id: str, now: datetime
+    ) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            cursor = connection.execute(
+                "UPDATE memory_requests SET status = ?, finished_at = ?, "
+                "failure_reason = '' WHERE request_id = ?",
+                (
+                    MemoryRequestStatus.APPLIED.value,
+                    _stamp(now),
+                    request_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise _NotFoundError(f"Memory request not found: {request_id}")
+
+        return self._write(run)
+
+    def fail_memory_request(
+        self, request_id: str, reason: str, now: datetime
+    ) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            cursor = connection.execute(
+                "UPDATE memory_requests SET status = ?, finished_at = ?, "
+                "failure_reason = ? WHERE request_id = ?",
+                (
+                    MemoryRequestStatus.FAILED.value,
+                    _stamp(now),
+                    sanitize_single_line(reason)[:500],
+                    request_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                raise _NotFoundError(f"Memory request not found: {request_id}")
+
+        return self._write(run)
+
+    def save_memory_batch(self, batch: MemoryBatch) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "INSERT INTO memory_batches "
+                "(batch_id, request_id, conversation_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    batch.batch_id,
+                    batch.request_id,
+                    batch.conversation_id,
+                    _stamp(batch.created_at),
+                ),
+            )
+            for file in batch.files:
+                connection.execute(
+                    "INSERT INTO memory_batch_files "
+                    "(batch_id, sequence, rel_path, before_text, after_text) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        batch.batch_id,
+                        file.sequence,
+                        file.rel_path,
+                        file.before_text,
+                        file.after_text,
+                    ),
+                )
+            for audit in batch.audits:
+                connection.execute(
+                    "INSERT INTO memory_batch_audits "
+                    "(batch_id, sequence, target_path, op, before_text, after_text, "
+                    "source_turn_id, provenance, reason) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        batch.batch_id,
+                        audit.sequence,
+                        audit.target_path,
+                        audit.op.value,
+                        audit.before_text,
+                        audit.after_text,
+                        audit.source_turn_id,
+                        audit.provenance.value,
+                        audit.reason,
+                    ),
+                )
+
+        return self._write(run)
+
+    def prepared_memory_batches(
+        self, *, request_id: str | None = None
+    ) -> Result[tuple[MemoryBatch, ...], AppError]:
+        def run(connection: sqlite3.Connection) -> tuple[MemoryBatch, ...]:
+            if request_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM memory_batches WHERE applied_at IS NULL "
+                    "ORDER BY batch_id ASC"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM memory_batches WHERE applied_at IS NULL "
+                    "AND request_id = ? ORDER BY batch_id ASC",
+                    (request_id,),
+                ).fetchall()
+            batches: list[MemoryBatch] = []
+            for row in rows:
+                files = connection.execute(
+                    "SELECT * FROM memory_batch_files WHERE batch_id = ? "
+                    "ORDER BY sequence ASC",
+                    (row["batch_id"],),
+                ).fetchall()
+                audits = connection.execute(
+                    "SELECT * FROM memory_batch_audits WHERE batch_id = ? "
+                    "ORDER BY sequence ASC",
+                    (row["batch_id"],),
+                ).fetchall()
+                batches.append(
+                    MemoryBatch(
+                        batch_id=str(row["batch_id"]),
+                        request_id=str(row["request_id"]),
+                        conversation_id=str(row["conversation_id"]),
+                        created_at=datetime.fromisoformat(str(row["created_at"])),
+                        files=tuple(_batch_file(file) for file in files),
+                        audits=tuple(_batch_audit(audit) for audit in audits),
+                    )
+                )
+            return tuple(batches)
+
+        return self._read(run, empty=())
+
+    def commit_memory_batch(
+        self, batch: MemoryBatch, now: datetime
+    ) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            row = connection.execute(
+                "SELECT 1 FROM memory_batches WHERE batch_id = ?",
+                (batch.batch_id,),
+            ).fetchone()
+            if row is None:
+                return
+            for audit in batch.audits:
+                connection.execute(
+                    "INSERT OR IGNORE INTO memory_audit_log "
+                    "(revision_id, target_path, op, before_text, after_text, "
+                    "source_turn_id, provenance, reason, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        f"{batch.batch_id}:{audit.sequence:04d}",
+                        audit.target_path,
+                        audit.op.value,
+                        audit.before_text,
+                        audit.after_text,
+                        audit.source_turn_id,
+                        audit.provenance.value,
+                        audit.reason,
+                        _stamp(now),
+                    ),
+                )
+            connection.execute(
+                "UPDATE memory_batches SET applied_at = ? WHERE batch_id = ?",
+                (_stamp(now), batch.batch_id),
+            )
+            connection.execute(
+                "UPDATE memory_requests SET status = ?, finished_at = ?, "
+                "failure_reason = '' WHERE request_id = ?",
+                (
+                    MemoryRequestStatus.APPLIED.value,
+                    _stamp(now),
+                    batch.request_id,
+                ),
+            )
+
+        return self._write(run)
+
+    def save_context_request(self, request: ContextRequest) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            self._ensure_conversation(
+                connection, request.conversation_id, request.created_at
+            )
+            connection.execute(
+                "INSERT INTO context_requests "
+                "(conversation_id, request_id, epoch, stable_prefix, "
+                "rolling_summary, turn_context, event_section, "
+                "recalled_chunk_ids_json, budget_json, omitted_events, "
+                "compacted_until_message_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET "
+                "request_id = excluded.request_id, "
+                "epoch = excluded.epoch, "
+                "stable_prefix = excluded.stable_prefix, "
+                "rolling_summary = excluded.rolling_summary, "
+                "turn_context = excluded.turn_context, "
+                "event_section = excluded.event_section, "
+                "recalled_chunk_ids_json = excluded.recalled_chunk_ids_json, "
+                "budget_json = excluded.budget_json, "
+                "omitted_events = excluded.omitted_events, "
+                "compacted_until_message_id = excluded.compacted_until_message_id, "
+                "created_at = excluded.created_at",
+                (
+                    request.conversation_id,
+                    request.request_id,
+                    request.epoch,
+                    request.stable_prefix,
+                    request.rolling_summary,
+                    request.turn_context,
+                    request.event_section,
+                    json.dumps(list(request.recalled_chunk_ids), ensure_ascii=False),
+                    json.dumps(asdict(request.budget), ensure_ascii=False),
+                    request.omitted_events,
+                    request.compacted_until_message_id,
+                    _stamp(request.created_at),
+                ),
+            )
+
+        return self._write(run)
+
+    def get_context_request(
+        self, conversation_id: str
+    ) -> Result[ContextRequest | None, AppError]:
+        def run(connection: sqlite3.Connection) -> ContextRequest | None:
+            row = connection.execute(
+                "SELECT * FROM context_requests WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchone()
+            return None if row is None else _context_request(row)
+
+        return self._read(run, empty=None)
+
     def reset_conversation(self, conversation_id: str) -> Result[int, AppError]:
         def run(connection: sqlite3.Connection) -> int:
             deleted = connection.execute(
@@ -953,6 +1480,23 @@ class Store:
             )
             connection.execute(
                 "DELETE FROM conversation_compactions WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            connection.execute(
+                "DELETE FROM memory_batch_files WHERE batch_id IN "
+                "(SELECT batch_id FROM memory_batches WHERE conversation_id = ?)",
+                (conversation_id,),
+            )
+            connection.execute(
+                "DELETE FROM memory_batches WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            connection.execute(
+                "DELETE FROM memory_requests WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            connection.execute(
+                "DELETE FROM context_requests WHERE conversation_id = ?",
                 (conversation_id,),
             )
             connection.execute(

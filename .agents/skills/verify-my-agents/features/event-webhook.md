@@ -30,7 +30,8 @@ loopback Webhook からイベントを受理し、独立ワーカーが 1-shot `
 4. 温度異常イベントからの `speak` が SSE と `/timeline` の両方で 1 件の `turn`
    （`origin="proactive"`、UUIDv7 の `item_id` と `event_id` 付き）として投影され、
    `/events/{event_id}` が `action="speak"` / `surfaced_at` を持つことを確認する。
-   直後の「覚えて:」チャットで抽出が走り、`MEMORY.md` と `daily/` に事実が入り、
+   直後の「覚えて:」チャットで抽出が走り、`MEMORY.md` と `daily/` に事実が入る。
+   `GET /context` は最後の Main リクエストの写しなので、その次のチャットで
    `stable_prefix_sha256` が更新されることを確認する。
 5. 同一 `idempotency_key` の再送が `duplicate=true` で、追加の push を出さない
    ことを確認する。

@@ -144,10 +144,12 @@ event-webhook / web-server。各レシピは HTTP API・Web UI または
   `auth` は 16 byte を要求し、違反は 422 `invalid_subscription`。
 - `GET /context?conversation_id=default` が `stable_prefix_sha256`、`TIMEZONE`
   （既定 Asia/Tokyo）基準の `turn_context`、`budget`、`counts`（`messages` /
-  `events`）を返す。SHA は standing
-  memory（`SOUL.md` / `USER.md` / `MEMORY.md`）が変わらなければ、イベント前・後・
-  チャット後・外部ツール呼び出し後・日付変更後で不変。記憶抽出が `MEMORY.md` を
-  実際に書き換えた場合だけ変わる。
+  `events`）、最後の `/chat` で実際に想起した `recalled_chunks` と `requested_at` を
+  返す。これは `/chat` が Main へ渡した組み立て済みリクエストの写しであり、その後に
+  イベントが増えても再組み立てしない。`/chat` 前と `/reset` 後だけプレビューになり、
+  `recalled_chunks=[]` / `requested_at=null`。SHA もそのリクエスト時点の standing
+  memory（`SOUL.md` / `USER.md` / `MEMORY.md`）の値で、記憶抽出が `MEMORY.md` を
+  書き換えた場合は次に `/chat` したターンから変わる。
 - `GET /memory` が `soul_name` / `user_md` / `memory_md` /
   `proactive_preferences_md` / `core_chars` / `core_max_chars` / `indexed_files` /
   `indexed_chunks` / `embedding_model` を返す。`conversation_id` は取らない。

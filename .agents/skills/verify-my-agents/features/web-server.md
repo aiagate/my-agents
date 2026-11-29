@@ -75,8 +75,10 @@ replay し、replay 済みは再送せず、遅れて届いた古い item は `i
 
 `/context` は `stable_prefix` / `stable_prefix_sha256` / `rolling_summary` /
 `compacted_until_message_id` / `turn_context` / `event_section` / `omitted_events` /
-`budget` / `counts` を返す。`stable_prefix_sha256` は standing memory が変わらない限り
-不変で、記憶抽出が `MEMORY.md` を書き換えたときだけ変わる。
+`budget` / `counts` / `recalled_chunks` / `requested_at` を返す。`/chat` が実際に
+Main へ渡したリクエストをそのまま返し、`/chat` 前と `/reset` 後だけは
+`recalled_chunks=[]` / `requested_at=null` のプレビューになる。`stable_prefix_sha256` は
+そのリクエスト時点の standing memory の値である。
 
 ## 期待する証跡
 

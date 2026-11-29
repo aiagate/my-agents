@@ -546,3 +546,51 @@ def test_read_lines_enforces_byte_budget_and_argument_validation(
         kind=AppErrorKind.STORAGE,
         message_contains="Cannot read memory file bad.md",
     )
+
+
+def test_read_snapshot_reports_existence_and_read_errors(tmp_path: Path) -> None:
+    workspace = _initialized(tmp_path)
+    root = tmp_path / "data" / "memory"
+    _write(root, "notes/a.md", "# A\n")
+
+    assert workspace.read_snapshot("notes/a.md") == Ok((True, "# A\n"))
+    assert workspace.read_snapshot("notes/missing.md") == Ok((False, ""))
+    assert_err(
+        workspace.read_snapshot("../outside.md"),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="non-normal segment",
+    )
+    (root / "notes" / "binary.md").write_bytes(b"\xff\xfe")
+    assert_err(
+        workspace.read_snapshot("notes/binary.md"),
+        kind=AppErrorKind.STORAGE,
+        message_contains="Cannot read memory file",
+    )
+
+
+def test_remove_files_deletes_targets_and_rejects_invalid_paths(
+    tmp_path: Path,
+) -> None:
+    workspace = _initialized(tmp_path)
+    root = tmp_path / "data" / "memory"
+    target = _write(root, "notes/a.md", "# A\n")
+
+    assert workspace.remove_files(("notes/a.md",)) == Ok(None)
+    assert not target.exists()
+    assert workspace.remove_files(("notes/missing.md",)) == Ok(None)
+    assert_err(
+        workspace.remove_files(("../outside.md",)),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="non-normal segment",
+    )
+    assert_err(
+        workspace.remove_files(("SOUL.md",)),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="SOUL.md is read-only.",
+    )
+    (root / "notes" / "directory.md").mkdir()
+    assert_err(
+        workspace.remove_files(("notes/directory.md",)),
+        kind=AppErrorKind.STORAGE,
+        message_contains="Cannot remove memory file",
+    )

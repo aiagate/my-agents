@@ -420,13 +420,21 @@ def format_daily_demotions(items: Sequence[str], *, now: datetime, tz: tzinfo) -
 
 
 def format_daily_compaction_digest(
-    digest: str, *, now: datetime, tz: tzinfo, conversation_id: str
+    digest: str,
+    *,
+    now: datetime,
+    tz: tzinfo,
+    conversation_id: str,
+    trusted: bool = True,
 ) -> str:
     normalized = _normalize_block_text(digest)
     if not normalized:
         return ""
     stamp = _format_local_timestamp(now, tz)
-    return f"## {stamp} 会話ダイジェスト ({conversation_id})\n\n{normalized}\n"
+    provenance = "" if trusted else "\n\n- provenance: external_observation"
+    return (
+        f"## {stamp} 会話ダイジェスト ({conversation_id}){provenance}\n\n{normalized}\n"
+    )
 
 
 def _group_lines(

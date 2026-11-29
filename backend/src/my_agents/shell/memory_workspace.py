@@ -80,6 +80,20 @@ class MemoryWorkspace:
     def __init__(self, root: Path) -> None:
         self._root = root
         self._lock_path = root.parent / ".memory.lock"
+        self._blocked: AppError | None = None
+
+    def block_reads(self, error: AppError) -> None:
+        self._blocked = error
+
+    def clear_block(self) -> None:
+        self._blocked = None
+
+    @property
+    def blocked_error(self) -> AppError | None:
+        return self._blocked
+
+    def _integrity_error(self) -> AppError | None:
+        return self._blocked
 
     @contextmanager
     def _lock(self) -> Generator[None]:
@@ -113,6 +127,9 @@ class MemoryWorkspace:
         return Ok(resolved)
 
     def _read(self, rel_path: str) -> Result[str, AppError]:
+        blocked = self._integrity_error()
+        if blocked is not None:
+            return Err(blocked)
         resolved = self._resolve(rel_path)
         if is_err(resolved):
             return Err(resolved.error)
@@ -166,6 +183,35 @@ class MemoryWorkspace:
             return Ok("")
         return _read_text(resolved.value, rel_path)
 
+    def read_snapshot(self, rel_path: str) -> Result[tuple[bool, str], AppError]:
+        resolved = self._resolve(rel_path)
+        if is_err(resolved):
+            return Err(resolved.error)
+        if not resolved.value.exists():
+            return Ok((False, ""))
+        text = _read_text(resolved.value, rel_path)
+        if is_err(text):
+            return Err(text.error)
+        return Ok((True, text.value))
+
+    def remove_files(self, rel_paths: Sequence[str]) -> Result[None, AppError]:
+        targets: list[Path] = []
+        root = self._root.resolve()
+        for rel_path in rel_paths:
+            resolved = self._resolve(rel_path)
+            if is_err(resolved):
+                return Err(resolved.error)
+            if resolved.value.relative_to(root).as_posix().casefold() == "soul.md":
+                return Err(_validation("SOUL.md is read-only."))
+            targets.append(resolved.value)
+        try:
+            with self._lock():
+                for path in targets:
+                    path.unlink(missing_ok=True)
+        except OSError as exc:
+            return Err(_storage(f"Cannot remove memory file: {exc}"))
+        return Ok(None)
+
     def write_files_atomic(
         self, updates: Sequence[tuple[str, str]]
     ) -> Result[None, AppError]:
@@ -190,6 +236,9 @@ class MemoryWorkspace:
     def iter_markdown_files(
         self,
     ) -> Result[tuple[tuple[str, Path, int, int], ...], AppError]:
+        blocked = self._integrity_error()
+        if blocked is not None:
+            return Err(blocked)
         if not self._root.exists():
             return Ok(())
         root = self._root.resolve()

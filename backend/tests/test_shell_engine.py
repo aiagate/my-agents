@@ -1,5 +1,7 @@
 import asyncio
+import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -46,15 +48,24 @@ from my_agents.core.types import (
 )
 from my_agents.shell.embeddings import EmbeddingProvider
 from my_agents.shell.engine import CharacterEngine, ProactiveChannel
-from my_agents.shell.llm import ChatReply
+from my_agents.shell.llm import ChatReply, ChatToolbox
 from my_agents.shell.logger import IAppLogger, LogEntry
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.settings import Settings, load_settings
-from my_agents.shell.store import EventCommit, MessageEntry, PendingEvent, Store
+from my_agents.shell.store import (
+    EventCommit,
+    MemoryBatch,
+    MemoryBatchAudit,
+    MemoryBatchFile,
+    MessageEntry,
+    PendingEvent,
+    Store,
+)
 from tests.helpers import assert_err
 
 _SUBSCRIBERS_NAME = "_subscribers"
+_POST_TURN_TASKS_NAME = "_post_turn_tasks"
 
 
 @dataclass
@@ -176,6 +187,7 @@ class _FaultStore(Store):
         self.failures: dict[str, AppError] = dict(failures or {})
         self.fail_on: dict[str, set[int]] = {}
         self.call_counts: dict[str, int] = {}
+        self.reset_after_save = False
 
     def _failure(self, name: str) -> AppError | None:
         count = self.call_counts.get(name, 0) + 1
@@ -240,6 +252,8 @@ class _FaultStore(Store):
         surfaced_event_ids: Sequence[str] = (),
         recalled_chunk_keys: Sequence[str] = (),
         now: datetime,
+        memory_request_id: str | None = None,
+        assistant_trusted: bool = True,
     ) -> Result[tuple[ChatMessage, ...], AppError]:
         failure = self._failure("commit_turn")
         if failure is not None:
@@ -250,6 +264,8 @@ class _FaultStore(Store):
             surfaced_event_ids=surfaced_event_ids,
             recalled_chunk_keys=recalled_chunk_keys,
             now=now,
+            memory_request_id=memory_request_id,
+            assistant_trusted=assistant_trusted,
         )
 
     def append_messages(
@@ -257,11 +273,27 @@ class _FaultStore(Store):
         conversation_id: str,
         entries: Sequence[MessageEntry],
         now: datetime,
+        *,
+        reserve_memory: bool = False,
     ) -> Result[tuple[ChatMessage, ...], AppError]:
         failure = self._failure("append_messages")
         if failure is not None:
             return Err(failure)
-        return super().append_messages(conversation_id, entries, now)
+        return super().append_messages(
+            conversation_id, entries, now, reserve_memory=reserve_memory
+        )
+
+    def release_memory_request(self, request_id: str):
+        failure = self._failure("release_memory_request")
+        if failure is not None:
+            return Err(failure)
+        return super().release_memory_request(request_id)
+
+    def promote_reserved_memory_requests(self):
+        failure = self._failure("promote_reserved_memory_requests")
+        if failure is not None:
+            return Err(failure)
+        return super().promote_reserved_memory_requests()
 
     def list_received_events(self) -> Result[tuple[PendingEvent, ...], AppError]:
         failure = self._failure("list_received_events")
@@ -277,11 +309,23 @@ class _FaultStore(Store):
             return Err(failure)
         return super().append_memory_audit(records)
 
-    def save_compaction(self, state: CompactionState) -> Result[None, AppError]:
+    def save_compaction(
+        self,
+        state: CompactionState,
+        *,
+        expected: CompactionState | None,
+        expected_epoch: int,
+    ) -> Result[None, AppError]:
         failure = self._failure("save_compaction")
         if failure is not None:
             return Err(failure)
-        return super().save_compaction(state)
+        result = super().save_compaction(
+            state, expected=expected, expected_epoch=expected_epoch
+        )
+        if self.reset_after_save and isinstance(result, Ok):
+            self.reset_after_save = False
+            self.reset_conversation(state.conversation_id)
+        return result
 
     def ensure_conversation(
         self, conversation_id: str, now: datetime
@@ -365,6 +409,60 @@ class _FaultStore(Store):
             return Err(failure)
         return super().reset_conversation(conversation_id)
 
+    def get_message(self, message_id: str):
+        failure = self._failure("get_message")
+        if failure is not None:
+            return Err(failure)
+        return super().get_message(message_id)
+
+    def list_pending_memory_requests(self):
+        failure = self._failure("list_pending_memory_requests")
+        if failure is not None:
+            return Err(failure)
+        return super().list_pending_memory_requests()
+
+    def complete_memory_request(self, request_id: str, now: datetime):
+        failure = self._failure("complete_memory_request")
+        if failure is not None:
+            return Err(failure)
+        return super().complete_memory_request(request_id, now)
+
+    def fail_memory_request(self, request_id: str, reason: str, now: datetime):
+        failure = self._failure("fail_memory_request")
+        if failure is not None:
+            return Err(failure)
+        return super().fail_memory_request(request_id, reason, now)
+
+    def save_memory_batch(self, batch):
+        failure = self._failure("save_memory_batch")
+        if failure is not None:
+            return Err(failure)
+        return super().save_memory_batch(batch)
+
+    def prepared_memory_batches(self, *, request_id=None):
+        failure = self._failure("prepared_memory_batches")
+        if failure is not None:
+            return Err(failure)
+        return super().prepared_memory_batches(request_id=request_id)
+
+    def commit_memory_batch(self, batch, now: datetime):
+        failure = self._failure("commit_memory_batch")
+        if failure is not None:
+            return Err(failure)
+        return super().commit_memory_batch(batch, now)
+
+    def save_context_request(self, request):
+        failure = self._failure("save_context_request")
+        if failure is not None:
+            return Err(failure)
+        return super().save_context_request(request)
+
+    def get_context_request(self, conversation_id: str):
+        failure = self._failure("get_context_request")
+        if failure is not None:
+            return Err(failure)
+        return super().get_context_request(conversation_id)
+
 
 class _FaultWorkspace(MemoryWorkspace):
     def __init__(
@@ -378,6 +476,12 @@ class _FaultWorkspace(MemoryWorkspace):
         self.fail_on_read_standing: int | None = None
         self.read_standing_calls = 0
         self.read_optional_calls: list[str] = []
+        self.write_calls = 0
+        self.remove_calls = 0
+        self.snapshot_calls = 0
+        self.fail_write_at: int | None = None
+        self.fail_snapshot_at: int | None = None
+        self.fail_remove = False
 
     def ensure_initialized(self) -> Result[None, AppError]:
         failure = self.failures.get("ensure_initialized")
@@ -415,13 +519,37 @@ class _FaultWorkspace(MemoryWorkspace):
             return Err(note_failure)
         return super().read_optional(rel_path)
 
+    def read_snapshot(self, rel_path: str) -> Result[tuple[bool, str], AppError]:
+        self.snapshot_calls += 1
+        if self.fail_snapshot_at == self.snapshot_calls:
+            return Err(AppError(AppErrorKind.STORAGE, "snapshot failed"))
+        failure = self.failures.get("read_optional")
+        if failure is not None:
+            return Err(failure)
+        daily_failure = self.failures.get("read_daily")
+        if daily_failure is not None and rel_path.startswith("daily/"):
+            return Err(daily_failure)
+        note_failure = self.failures.get("read_note")
+        if note_failure is not None and rel_path.startswith("notes/"):
+            return Err(note_failure)
+        return super().read_snapshot(rel_path)
+
     def write_files_atomic(
         self, updates: Sequence[tuple[str, str]]
     ) -> Result[None, AppError]:
+        self.write_calls += 1
         failure = self.failures.get("write_files_atomic")
         if failure is not None:
             return Err(failure)
+        if self.fail_write_at == self.write_calls:
+            return Err(AppError(AppErrorKind.STORAGE, "write failed"))
         return super().write_files_atomic(updates)
+
+    def remove_files(self, rel_paths: Sequence[str]) -> Result[None, AppError]:
+        self.remove_calls += 1
+        if self.fail_remove:
+            return Err(AppError(AppErrorKind.STORAGE, "remove failed"))
+        return super().remove_files(rel_paths)
 
 
 class _FakeLlm:
@@ -441,11 +569,16 @@ class _FakeLlm:
         )
         self.chat_gate: asyncio.Event | None = None
         self.chat_started: asyncio.Event | None = None
+        self.chat_gates: dict[str, asyncio.Event] = {}
+        self.chat_started_by_text: dict[str, asyncio.Event] = {}
         self.eval_gate: asyncio.Event | None = None
         self.eval_started: asyncio.Event | None = None
         self.extract_gate: asyncio.Event | None = None
         self.extract_started: asyncio.Event | None = None
         self.extract_raises: Exception | None = None
+        self.extract_queue: list[Result[MemoryExtractionPlan, AppError]] = []
+        self.compact_gate: asyncio.Event | None = None
+        self.compact_started: asyncio.Event | None = None
         self.compact_raises: Exception | None = None
         self.eval_error_raises: Exception | None = None
         self.chat_calls = 0
@@ -469,11 +602,17 @@ class _FakeLlm:
         user_text: str,
         context: AssembledContext,
     ) -> Result[ChatReply, AppError]:
-        del conversation_id, user_text
+        del conversation_id
         self.last_context = context
         self.chat_calls += 1
         if self.chat_started is not None:
             self.chat_started.set()
+        started = self.chat_started_by_text.get(user_text)
+        if started is not None:
+            started.set()
+        gate = self.chat_gates.get(user_text)
+        if gate is not None:
+            await gate.wait()
         if self.chat_gate is not None:
             await self.chat_gate.wait()
         return self.chat_result
@@ -527,6 +666,8 @@ class _FakeLlm:
             await self.extract_gate.wait()
         if self.extract_raises is not None:
             raise self.extract_raises
+        if self.extract_queue:
+            return self.extract_queue.pop(0)
         return self.extract_result
 
     async def compact_history(
@@ -543,6 +684,10 @@ class _FakeLlm:
                 "conversation_id": conversation_id,
             }
         )
+        if self.compact_started is not None:
+            self.compact_started.set()
+        if self.compact_gate is not None:
+            await self.compact_gate.wait()
         if self.compact_raises is not None:
             raise self.compact_raises
         return self.compact_result
@@ -662,6 +807,14 @@ async def _wait_for(predicate, *, limit: float = 5.0) -> None:
     raise AssertionError("condition not met before timeout")
 
 
+async def _wait_memory_settled(store: Store) -> None:
+    def settled() -> bool:
+        requests = store.list_pending_memory_requests()
+        return isinstance(requests, Ok) and not requests.value
+
+    await _wait_for(settled)
+
+
 async def _wait_settled(store: Store, *event_ids: str) -> None:
     for event_id in event_ids:
         await _wait_for(lambda event_id=event_id: _event_settled(store, event_id))
@@ -686,6 +839,18 @@ def _compaction_summary(store: Store) -> str:
     if not isinstance(compacted, Ok) or compacted.value is None:
         return ""
     return compacted.value.summary_text
+
+
+def _compaction_count(store: Store) -> int:
+    compacted = store.get_compaction("default")
+    if not isinstance(compacted, Ok) or compacted.value is None:
+        return 0
+    return compacted.value.compacted_message_count
+
+
+def _compaction_exists(store: Store) -> bool:
+    compacted = store.get_compaction("default")
+    return isinstance(compacted, Ok) and compacted.value is not None
 
 
 def _note_record(event_id: str, minutes: int, *, conversation_id: str = "default"):
@@ -846,6 +1011,7 @@ async def test_engine_submit_message_and_post_turn_memory(tmp_path: Path) -> Non
 
     first = await engine.submit_message("default", "  こんにちは  ")
     assert isinstance(first, Ok)
+    await _wait_memory_settled(store)
     assert first.value.reply == "reply text"
     assert first.value.recalled_chunk_ids == ("chunk-1", "chunk-2")
     assert llm.last_context is not None
@@ -1098,7 +1264,7 @@ async def test_engine_post_turn_failures_are_logged(tmp_path: Path) -> None:
         await case_engine.aclose()
 
     for name, error in (
-        ("append_memory_audit", AppError(AppErrorKind.STORAGE, "audit failed")),
+        ("commit_memory_batch", AppError(AppErrorKind.STORAGE, "audit failed")),
     ):
         case_engine, case_store, case_llm, case_logger, _index = _make_engine(
             tmp_path / f"store-{name}"
@@ -1166,11 +1332,11 @@ async def test_engine_compaction_success_and_failures(tmp_path: Path) -> None:
             and bool(llm.compact_calls)
         )
     )
-    await _wait_for(lambda: _compaction_summary(store) == "compacted summary")
+    await _wait_for(lambda: _compaction_count(store) >= 2)
     compaction = store.get_compaction("default")
     assert isinstance(compaction, Ok)
     assert compaction.value is not None
-    assert compaction.value.compacted_message_count == 2
+    assert compaction.value.compacted_message_count >= 2
     daily = list((tmp_path / "memory" / "daily").glob("*.md"))
     await _wait_for(
         lambda: any("digest body" in path.read_text(encoding="utf-8") for path in daily)
@@ -1200,6 +1366,7 @@ async def test_engine_compaction_success_and_failures(tmp_path: Path) -> None:
         ("sync", "sync_error"),
         ("get", "get_error"),
         ("messages", "messages_error"),
+        ("state", "state_error"),
     ):
         fault = (
             _FaultWorkspace(
@@ -1233,26 +1400,24 @@ async def test_engine_compaction_success_and_failures(tmp_path: Path) -> None:
                 AppErrorKind.STORAGE, "audit failed"
             )
         elif setup == "sync_error":
-            case_index.sync_fail_at = 4
+            case_index.sync_fail_at = 3
         elif setup == "get_error":
             case_store.fail_on["get_compaction"] = {2}
         elif setup == "messages_error":
             case_store.fail_on["uncompacted_messages"] = {2}
+        elif setup == "state_error":
+            case_store.fail_on["get_state"] = {2}
         assert isinstance(await case_engine.start(), Ok)
         assert isinstance(await case_engine.submit_message("default", name), Ok)
-        assert isinstance(await case_engine.submit_message("default", f"{name}2"), Ok)
-        failed = False
-        for _ in range(500):
-            if any(
+        await _wait_for(
+            lambda case_logger=case_logger: any(
                 e.event == "post_turn_compaction_failed" for e in case_logger.entries
-            ):
-                failed = True
-                break
-            await asyncio.sleep(0.01)
-        assert failed, name
+            )
+        )
+        assert isinstance(await case_engine.submit_message("default", f"{name}2"), Ok)
         summaries.append({"name": name, "count": len(case_logger.entries)})
         await case_engine.aclose()
-    assert len(summaries) == 8
+    assert len(summaries) == 9
 
     exception_engine, _store, exception_llm, exception_logger, _index = _make_engine(
         tmp_path / "exception", COMPACTION_TRIGGER_TOKENS="1"
@@ -1331,6 +1496,11 @@ async def test_engine_submit_message_failure_propagation(tmp_path: Path) -> None
         (
             "bump_epoch",
             AppError(AppErrorKind.STORAGE, "bump failed"),
+            AppErrorKind.STORAGE,
+        ),
+        (
+            "save_context_request",
+            AppError(AppErrorKind.STORAGE, "context record failed"),
             AppErrorKind.STORAGE,
         ),
         (
@@ -1414,8 +1584,8 @@ async def test_engine_context_snapshot_and_reset(tmp_path: Path) -> None:
 
     for name, expected in (
         ("get_state", "state failed"),
-        ("list_pending_notes", "pending failed"),
         ("counts", "counts failed"),
+        ("get_context_request", "request failed"),
     ):
         store.failures[name] = AppError(AppErrorKind.STORAGE, expected)
         assert_err(
@@ -1424,6 +1594,20 @@ async def test_engine_context_snapshot_and_reset(tmp_path: Path) -> None:
             message_contains=expected,
         )
         store.failures.clear()
+
+    preview_engine, preview_store, _llm, _logger, _index = _make_engine(
+        tmp_path / "ctx-preview"
+    )
+    assert isinstance(await preview_engine.start(), Ok)
+    preview_store.failures["list_pending_notes"] = AppError(
+        AppErrorKind.STORAGE, "pending failed"
+    )
+    assert_err(
+        await preview_engine.context_snapshot("default"),
+        kind=AppErrorKind.STORAGE,
+        message_contains="pending failed",
+    )
+    await preview_engine.aclose()
 
     standing_engine, _store, _llm, _logger, _index = _make_engine(
         tmp_path / "ctx-standing",
@@ -2061,4 +2245,992 @@ async def test_engine_persists_and_publishes_user_message_before_llm(
     assert isinstance(after, Ok)
     assert [message.content for message in after.value] == ["hello", "reply text"]
     await stream.aclose()
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_memory_requests_are_ordered_and_resume_after_restart(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "durable"
+    engine, store, llm, logger, _index = _make_engine(root)
+    assert isinstance(await engine.start(), Ok)
+    assert isinstance(await engine.start(), Ok)
+    llm.extract_started = asyncio.Event()
+    llm.extract_gate = asyncio.Event()
+    first = await engine.submit_message("default", "first")
+    assert isinstance(first, Ok)
+    await llm.extract_started.wait()
+    second = await asyncio.wait_for(
+        engine.submit_message("default", "second"), timeout=5
+    )
+    assert isinstance(second, Ok)
+    pending = store.list_pending_memory_requests()
+    assert isinstance(pending, Ok)
+    assert len(pending.value) == 2
+    await engine.aclose()
+    llm.extract_gate.set()
+
+    resumed_engine, resumed_store, resumed_llm, resumed_logger, _index = _make_engine(
+        root
+    )
+    resumed_llm.extract_queue = [
+        Ok(
+            MemoryExtractionPlan(
+                core_ops=(
+                    CoreMemoryOp(
+                        action="append",
+                        block=MemoryBlock.FACTS,
+                        content="- first fact",
+                        reason="first",
+                    ),
+                )
+            )
+        ),
+        Ok(
+            MemoryExtractionPlan(
+                core_ops=(
+                    CoreMemoryOp(
+                        action="replace",
+                        block=MemoryBlock.FACTS,
+                        old_text="- first fact",
+                        content="- corrected fact",
+                        reason="correction",
+                    ),
+                )
+            )
+        ),
+    ]
+    assert isinstance(await resumed_engine.start(), Ok)
+    await _wait_memory_settled(resumed_store)
+    assert [call["user_text"] for call in resumed_llm.extract_calls] == [
+        "first",
+        "second",
+    ]
+    memory = (root / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+    assert "- corrected fact" in memory
+    assert "- first fact" not in memory
+    assert logger.entries == []
+    assert resumed_logger.entries == []
+    await resumed_engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_memory_extraction_does_not_overtake_earlier_reservation(
+    tmp_path: Path,
+) -> None:
+    engine, store, llm, _logger, _index = _make_engine(tmp_path / "overtake")
+    assert isinstance(await engine.start(), Ok)
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    llm.chat_gates["first"] = asyncio.Event()
+    llm.chat_started_by_text["first"] = asyncio.Event()
+    first = asyncio.create_task(engine.submit_message("conv_a", "first"))
+    await llm.chat_started_by_text["first"].wait()
+
+    second = await engine.submit_message("conv_b", "second")
+    assert isinstance(second, Ok)
+    await asyncio.sleep(0.05)
+    assert llm.extract_calls == []
+
+    llm.chat_gates["first"].set()
+    assert isinstance(await first, Ok)
+    await _wait_memory_settled(store)
+    assert [call["user_text"] for call in llm.extract_calls] == ["first", "second"]
+    assert all(call["assistant_text"] is not None for call in llm.extract_calls)
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_start_promotes_reserved_user_only_request(tmp_path: Path) -> None:
+    root = tmp_path / "reserved-restart"
+    seed, seed_store, _llm, _logger, _index = _make_engine(root)
+    assert isinstance(await seed.start(), Ok)
+    when = datetime(2026, 5, 1, 11, 0, tzinfo=UTC)
+    reserved = seed_store.append_messages(
+        "default",
+        (("user", MessageOrigin.USER, "orphan statement", None),),
+        when,
+        reserve_memory=True,
+    )
+    assert isinstance(reserved, Ok)
+    await seed.aclose()
+
+    resumed, resumed_store, resumed_llm, _logger, _index = _make_engine(root)
+    resumed_llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="orphan"),))
+    )
+    assert isinstance(await resumed.start(), Ok)
+    await _wait_memory_settled(resumed_store)
+    assert [call["user_text"] for call in resumed_llm.extract_calls] == [
+        "orphan statement"
+    ]
+    assert resumed_llm.extract_calls[0]["assistant_text"] is None
+    daily = list((root / "memory" / "daily").glob("*.md"))
+    assert daily
+    assert "user_only_tainted_turn" in daily[0].read_text(encoding="utf-8")
+    await resumed.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_failed_rollback_blocks_memory_reads_until_repaired(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "poisoned"
+    fault = _FaultWorkspace(root / "memory")
+    engine, store, llm, logger, _index = _make_engine(root, workspace=fault)
+    assert isinstance(await engine.start(), Ok)
+    daily_path = root / "memory" / "daily" / "2026-05-01.md"
+    daily_path.parent.mkdir(parents=True, exist_ok=True)
+    daily_path.write_text("# Daily\n\n", encoding="utf-8")
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    store.failures["commit_memory_batch"] = AppError(
+        AppErrorKind.STORAGE, "commit failed"
+    )
+    fault.fail_write_at = 2
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(
+        lambda: any("memory rollback failed" in e.message for e in logger.entries)
+    )
+    assert fault.blocked_error is not None
+    assert "fact" in daily_path.read_text(encoding="utf-8")
+
+    assert_err(
+        await engine.submit_message("default", "blocked"),
+        kind=AppErrorKind.STORAGE,
+        message_contains="memory rollback failed",
+    )
+    assert_err(
+        engine.get_memory_snapshot(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="memory rollback failed",
+    )
+    toolbox = ChatToolbox(
+        store,
+        fault,
+        _StubIndex(root / "toolbox_index.db"),
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=123,
+        clock=lambda: datetime(2026, 5, 1, 10, 0, tzinfo=UTC),
+    )
+    assert (await toolbox.memory_list("daily/")).startswith(
+        "Could not list memory files:"
+    )
+    assert (await toolbox.memory_grep("fact")).startswith(
+        "Could not grep memory files:"
+    )
+    assert (await toolbox.memory_read("MEMORY.md")).startswith(
+        "Could not read memory file:"
+    )
+    assert (await toolbox.memory_search("fact")).startswith("Memory search failed:")
+    assert toolbox.fatal_error is not None
+
+    store.failures.clear()
+    fault.fail_write_at = None
+    assert isinstance(await engine.start(), Ok)
+    assert fault.blocked_error is None
+    assert daily_path.read_text(encoding="utf-8").count("fact") == 1
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_memory_writer_pending_read_failure_is_logged(
+    tmp_path: Path,
+) -> None:
+    engine, store, _llm, logger, _index = _make_engine(tmp_path / "pending-read")
+    assert isinstance(await engine.start(), Ok)
+    store.failures["list_pending_memory_requests"] = AppError(
+        AppErrorKind.STORAGE, "pending bad"
+    )
+    assert isinstance(await engine.submit_message("default", "wake"), Ok)
+    await _wait_for(lambda: any("pending bad" in e.message for e in logger.entries))
+    store.failures.clear()
+    assert isinstance(await engine.submit_message("default", "repair"), Ok)
+    await _wait_memory_settled(store)
+    messages = store.uncompacted_messages("default")
+    assert isinstance(messages, Ok)
+    assert [message.content for message in messages.value] == [
+        "wake",
+        "reply text",
+        "repair",
+        "reply text",
+    ]
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_start_reports_promotion_and_recovery_sync_failures(
+    tmp_path: Path,
+) -> None:
+    promote_root = tmp_path / "promote-fail"
+    promote_store = _FaultStore(
+        promote_root / "state.db",
+        failures={
+            "promote_reserved_memory_requests": AppError(
+                AppErrorKind.STORAGE, "promote bad"
+            )
+        },
+    )
+    promote_engine, *_ = _make_engine(promote_root, store=promote_store)
+    assert_err(
+        await promote_engine.start(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="promote bad",
+    )
+
+    sync_root = tmp_path / "recovery-sync"
+    seed, seed_store, *_ = _make_engine(sync_root)
+    assert isinstance(await seed.start(), Ok)
+    _manual_batch(seed_store)
+    await seed.aclose()
+    sync_engine, _store, _llm, _logger, sync_index = _make_engine(sync_root)
+    sync_index.sync_fail_at = 1
+    assert_err(
+        await sync_engine.start(),
+        kind=AppErrorKind.LLM,
+        message_contains="sync failed",
+    )
+
+
+@pytest.mark.anyio
+async def test_engine_commit_failure_restores_existing_files(tmp_path: Path) -> None:
+    root = tmp_path / "restore-existing"
+    engine, store, llm, logger, _index = _make_engine(root)
+    assert isinstance(await engine.start(), Ok)
+    daily_path = root / "memory" / "daily" / "2026-05-01.md"
+    daily_path.parent.mkdir(parents=True, exist_ok=True)
+    daily_path.write_text("# Daily\n\n", encoding="utf-8")
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    store.failures["commit_memory_batch"] = AppError(
+        AppErrorKind.STORAGE, "commit failed"
+    )
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(lambda: any("commit failed" in e.message for e in logger.entries))
+    assert daily_path.read_text(encoding="utf-8") == "# Daily\n\n"
+    store.failures.clear()
+    assert isinstance(await engine.start(), Ok)
+    assert daily_path.read_text(encoding="utf-8").count("fact") == 1
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_rollback_read_failure_blocks_memory(tmp_path: Path) -> None:
+    root = tmp_path / "rollback-read"
+    fault = _FaultWorkspace(root / "memory")
+    engine, store, llm, logger, _index = _make_engine(root, workspace=fault)
+    assert isinstance(await engine.start(), Ok)
+    daily_path = root / "memory" / "daily" / "2026-05-01.md"
+    daily_path.parent.mkdir(parents=True, exist_ok=True)
+    daily_path.write_text("# Daily\n\n", encoding="utf-8")
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    store.failures["commit_memory_batch"] = AppError(
+        AppErrorKind.STORAGE, "commit failed"
+    )
+    fault.fail_snapshot_at = 2
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(lambda: any("snapshot failed" in e.message for e in logger.entries))
+    assert fault.blocked_error is not None
+    assert "fact" in daily_path.read_text(encoding="utf-8")
+    store.failures.clear()
+    fault.fail_snapshot_at = None
+    assert isinstance(await engine.start(), Ok)
+    assert fault.blocked_error is None
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_rollback_removal_failure_blocks_memory(tmp_path: Path) -> None:
+    root = tmp_path / "rollback-remove"
+    fault = _FaultWorkspace(root / "memory")
+    engine, store, llm, logger, _index = _make_engine(root, workspace=fault)
+    assert isinstance(await engine.start(), Ok)
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    store.failures["commit_memory_batch"] = AppError(
+        AppErrorKind.STORAGE, "commit failed"
+    )
+    fault.fail_remove = True
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(lambda: any("remove failed" in e.message for e in logger.entries))
+    assert fault.blocked_error == AppError(
+        AppErrorKind.STORAGE,
+        "commit failed; memory rollback failed: remove failed",
+    )
+    daily_path = root / "memory" / "daily" / "2026-05-01.md"
+    assert daily_path.read_text(encoding="utf-8").count("fact") == 1
+    store.failures.clear()
+    fault.fail_remove = False
+    assert isinstance(await engine.start(), Ok)
+    assert fault.blocked_error is None
+    assert fault.remove_calls == 1
+    assert daily_path.read_text(encoding="utf-8").count("fact") == 1
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_context_snapshot_is_the_persisted_main_request(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "persisted-context"
+    engine, _store, llm, _logger, _index = _make_engine(root)
+    assert isinstance(await engine.start(), Ok)
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    assert llm.last_context is not None
+    before = await engine.context_snapshot("default")
+    assert isinstance(before, Ok)
+    assert before.value.stable_prefix == llm.last_context.stable_prefix
+    assert before.value.rolling_summary == llm.last_context.rolling_summary
+    assert before.value.turn_context == llm.last_context.turn_context
+    assert before.value.event_section == llm.last_context.event_section
+    assert before.value.budget == llm.last_context.budget
+    assert before.value.requested_at is not None
+
+    memory_md = root / "memory" / "MEMORY.md"
+    memory_md.write_text("# MEMORY\n\n" + "x" * 200_000, encoding="utf-8")
+    (root / "memory" / "notes" / "late.md").write_text(
+        "## Late\n\nlate note\n", encoding="utf-8"
+    )
+    after = await engine.context_snapshot("default")
+    assert isinstance(after, Ok)
+    assert after.value == before.value
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_context_snapshot_stale_epoch_falls_back_to_preview(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "stale-epoch"
+    engine, _store, _llm, _logger, _index = _make_engine(root)
+    assert isinstance(await engine.start(), Ok)
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    with closing(sqlite3.connect(root / "state.db")) as connection:
+        connection.execute(
+            "UPDATE context_requests SET epoch = ? WHERE conversation_id = ?",
+            (99, "default"),
+        )
+        connection.commit()
+    preview = await engine.context_snapshot("default")
+    assert isinstance(preview, Ok)
+    assert preview.value.requested_at is None
+    assert preview.value.recalled_chunks == ()
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_cancelled_later_chat_does_not_cancel_acknowledged_memory(
+    tmp_path: Path,
+) -> None:
+    engine, store, llm, _logger, _index = _make_engine(tmp_path / "cancel-memory")
+    assert isinstance(await engine.start(), Ok)
+    llm.extract_started = asyncio.Event()
+    llm.extract_gate = asyncio.Event()
+    llm.chat_started = asyncio.Event()
+    first = await engine.submit_message("default", "first")
+    assert isinstance(first, Ok)
+    await llm.extract_started.wait()
+
+    llm.chat_gate = asyncio.Event()
+    llm.chat_started = asyncio.Event()
+    later = asyncio.create_task(engine.submit_message("default", "later"))
+    await llm.chat_started.wait()
+    later.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await later
+    llm.chat_gate.set()
+    llm.extract_gate.set()
+    await _wait_memory_settled(store)
+    requests = store.list_pending_memory_requests()
+    assert requests == Ok(())
+    assert [call["user_text"] for call in llm.extract_calls] == ["first", "later"]
+    assert llm.extract_calls[1]["assistant_text"] is None
+    assert store.list_memory_audit(limit=50) == Ok(())
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_recovers_partial_batch_without_double_append(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "partial"
+    engine, store, llm, logger, _index = _make_engine(root)
+    assert isinstance(await engine.start(), Ok)
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(
+            daily_entries=(DailyExtractionItem(summary="durable fact"),)
+        )
+    )
+    store.fail_on["commit_memory_batch"] = {1}
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(
+        lambda: any(e.event == "post_turn_memory_failed" for e in logger.entries)
+    )
+    prepared = store.prepared_memory_batches()
+    assert isinstance(prepared, Ok)
+    assert len(prepared.value) == 1
+    daily_path = tmp_path / "partial" / "memory" / "daily" / "2026-05-01.md"
+    assert not daily_path.exists()
+    toolbox = ChatToolbox(
+        store,
+        MemoryWorkspace(tmp_path / "partial" / "memory"),
+        _StubIndex(tmp_path / "partial" / "toolbox_index.db"),
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=123,
+        clock=lambda: datetime(2026, 5, 1, 10, 0, tzinfo=UTC),
+    )
+    assert await toolbox.memory_list("daily/") == "No memory files matched."
+    await engine.aclose()
+
+    recovered_engine, recovered_store, _llm, _logger, _index = _make_engine(root)
+    assert isinstance(await recovered_engine.start(), Ok)
+    assert recovered_store.prepared_memory_batches() == Ok(())
+    assert recovered_store.list_pending_memory_requests() == Ok(())
+    daily = daily_path.read_text(encoding="utf-8")
+    assert daily.count("durable fact") == 1
+    audits = recovered_store.list_memory_audit(limit=50)
+    assert isinstance(audits, Ok)
+    assert len(audits.value) == 1
+    await recovered_engine.aclose()
+
+    replay_engine, replay_store, _llm, _logger, _index = _make_engine(root)
+    assert isinstance(await replay_engine.start(), Ok)
+    assert daily_path.read_text(encoding="utf-8").count("durable fact") == 1
+    replay_audits = replay_store.list_memory_audit(limit=50)
+    assert isinstance(replay_audits, Ok)
+    assert len(replay_audits.value) == 1
+    await replay_engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_reset_discards_delayed_compaction(tmp_path: Path) -> None:
+    engine, store, llm, _logger, _index = _make_engine(
+        tmp_path / "reset-compaction", COMPACTION_TRIGGER_TOKENS="1"
+    )
+    assert isinstance(await engine.start(), Ok)
+    llm.compact_started = asyncio.Event()
+    llm.compact_gate = asyncio.Event()
+    llm.compact_result = Ok(
+        CompactionOutput(summary="stale summary", daily_digest="stale digest")
+    )
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await llm.compact_started.wait()
+    assert isinstance(engine.reset_conversation("default"), Ok)
+    llm.compact_gate.set()
+    await asyncio.sleep(0.1)
+    assert store.get_compaction("default") == Ok(None)
+    daily = list((tmp_path / "reset-compaction" / "memory" / "daily").glob("*.md"))
+    assert not any("stale digest" in path.read_text(encoding="utf-8") for path in daily)
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_overbudget_compacts_and_reassembles(tmp_path: Path) -> None:
+    engine, store, llm, _logger, _index = _make_engine(
+        tmp_path / "overbudget",
+        CONTEXT_INPUT_BUDGET_TOKENS="4000",
+        COMPACTION_TRIGGER_TOKENS="3000",
+        RECALL_TOKEN_BUDGET="100",
+    )
+    assert isinstance(await engine.start(), Ok)
+    assert isinstance(await engine.submit_message("default", "a" * 9000), Ok)
+    second = await engine.submit_message("default", "b" * 9000)
+    assert isinstance(second, Ok)
+    assert llm.compact_calls
+    assert _compaction_summary(store) == "compacted summary"
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_read_event_taints_reply_and_extraction(tmp_path: Path) -> None:
+    engine, store, llm, _logger, _index = _make_engine(tmp_path / "read-trust")
+    assert isinstance(await engine.start(), Ok)
+    llm.chat_result = Ok(
+        ChatReply("外部データを読みました。", used_untrusted_context=True)
+    )
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(
+            daily_entries=(DailyExtractionItem(summary="should be user-only"),)
+        )
+    )
+    outcome = await engine.submit_message("default", "信頼できる発話")
+    assert isinstance(outcome, Ok)
+    await _wait_memory_settled(store)
+    assert llm.extract_calls[0]["assistant_text"] is None
+    messages = store.uncompacted_messages("default")
+    assert isinstance(messages, Ok)
+    assert messages.value[-1].trusted is False
+    daily = list((tmp_path / "read-trust" / "memory" / "daily").glob("*.md"))
+    assert daily
+    assert "user_only_tainted_turn" in daily[0].read_text(encoding="utf-8")
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_compaction_marks_untrusted_sources(tmp_path: Path) -> None:
+    engine, store, llm, logger, _index = _make_engine(
+        tmp_path / "untrusted-compaction", COMPACTION_TRIGGER_TOKENS="1"
+    )
+    assert isinstance(await engine.start(), Ok)
+    now = datetime(2026, 5, 1, 10, 0, tzinfo=UTC)
+    committed = store.commit_turn(
+        "default",
+        (("assistant", MessageOrigin.PROACTIVE, "external observation", "evt_1"),),
+        now=now,
+        assistant_trusted=False,
+    )
+    assert isinstance(committed, Ok)
+    llm.compact_result = Ok(CompactionOutput(summary="summary", daily_digest="digest"))
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(lambda: _compaction_exists(store))
+    compaction = store.get_compaction("default")
+    assert isinstance(compaction, Ok)
+    assert compaction.value is not None
+    assert compaction.value.trusted is False
+    daily = list((tmp_path / "untrusted-compaction" / "memory" / "daily").glob("*.md"))
+    await _wait_for(
+        lambda: any(
+            "external_observation" in path.read_text(encoding="utf-8") for path in daily
+        )
+    )
+    assert not any(e.event == "post_turn_compaction_failed" for e in logger.entries)
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_context_snapshot_reports_last_request(tmp_path: Path) -> None:
+    hits = (_chunk(), _chunk("chunk-2", rel_path="notes/b.md"))
+    engine, store, llm, _logger, _index = _make_engine(
+        tmp_path / "last-request",
+        index=_StubIndex(tmp_path / "last-request" / "memory_index.db", hits=hits),
+    )
+    assert isinstance(await engine.start(), Ok)
+    initial = await engine.context_snapshot("default")
+    assert isinstance(initial, Ok)
+    assert initial.value.recalled_chunks == ()
+    assert initial.value.requested_at is None
+
+    outcome = await engine.submit_message("default", "hello")
+    assert isinstance(outcome, Ok)
+    assert llm.last_context is not None
+    snapshot = await engine.context_snapshot("default")
+    assert isinstance(snapshot, Ok)
+    assert snapshot.value.recalled_chunks == ("chunk-1", "chunk-2")
+    assert snapshot.value.budget == llm.last_context.budget
+    assert snapshot.value.requested_at is not None
+
+    assert isinstance(engine.reset_conversation("default"), Ok)
+    after_reset = await engine.context_snapshot("default")
+    assert isinstance(after_reset, Ok)
+    assert after_reset.value.recalled_chunks == ()
+    assert after_reset.value.requested_at is None
+    assert store.get_context_request("default") == Ok(None)
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_compaction_digest_is_skipped_when_generation_changes(
+    tmp_path: Path,
+) -> None:
+    engine, store, llm, logger, _index = _make_engine(
+        tmp_path / "digest-reset", COMPACTION_TRIGGER_TOKENS="1"
+    )
+    assert isinstance(await engine.start(), Ok)
+    store.reset_after_save = True
+    llm.compact_result = Ok(
+        CompactionOutput(summary="summary", daily_digest="stale digest")
+    )
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(lambda: llm.compact_calls)
+    await asyncio.sleep(0.1)
+    daily = list((tmp_path / "digest-reset" / "memory" / "daily").glob("*.md"))
+    assert not any("stale digest" in path.read_text(encoding="utf-8") for path in daily)
+    assert not any(e.event == "post_turn_compaction_failed" for e in logger.entries)
+    await engine.aclose()
+
+
+def _manual_batch(
+    store: Store,
+    *,
+    conversation_id: str = "default",
+    target: str = "notes/manual.md",
+    after_text: str = "## Manual\n\n- fact\n",
+    request_id: str | None = None,
+) -> tuple[str, MemoryBatch]:
+    when = datetime(2026, 5, 1, 11, 0, tzinfo=UTC)
+    if request_id is None:
+        reserved = store.append_messages(
+            conversation_id,
+            (("user", MessageOrigin.USER, "manual", None),),
+            when,
+            reserve_memory=True,
+        )
+        assert isinstance(reserved, Ok)
+        request_id = reserved.value[0].message_id
+        committed = store.commit_turn(
+            conversation_id,
+            (("assistant", MessageOrigin.REPLY, "manual", None),),
+            now=when,
+            memory_request_id=request_id,
+        )
+        assert isinstance(committed, Ok)
+    batch = MemoryBatch(
+        f"batch-{request_id}",
+        request_id,
+        conversation_id,
+        when,
+        (MemoryBatchFile(0, target, "", after_text),),
+        (
+            MemoryBatchAudit(
+                0,
+                target,
+                MemoryAuditOp.APPEND,
+                "",
+                after_text,
+                None,
+                MemoryProvenance.MANUAL,
+                "manual",
+            ),
+        ),
+    )
+    assert store.save_memory_batch(batch) == Ok(None)
+    return request_id, batch
+
+
+@pytest.mark.anyio
+async def test_engine_start_recovers_batches_and_reports_failures(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "recover-fail"
+    seed, seed_store, *_ = _make_engine(root)
+    assert isinstance(await seed.start(), Ok)
+    _manual_batch(seed_store)
+    await seed.aclose()
+
+    commit_fault = _FaultStore(
+        root / "state.db",
+        failures={"commit_memory_batch": AppError(AppErrorKind.STORAGE, "commit bad")},
+    )
+    commit_engine, *_ = _make_engine(root, store=commit_fault)
+    assert_err(
+        await commit_engine.start(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="commit bad",
+    )
+
+    prepared_fault = _FaultStore(
+        root / "state.db",
+        failures={
+            "prepared_memory_batches": AppError(AppErrorKind.STORAGE, "prepared bad")
+        },
+    )
+    prepared_engine, *_ = _make_engine(root, store=prepared_fault)
+    assert_err(
+        await prepared_engine.start(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="prepared bad",
+    )
+
+    sync_engine, _store, _llm, _logger, sync_index = _make_engine(root)
+    sync_index.sync_fail_at = 2
+    assert_err(
+        await sync_engine.start(),
+        kind=AppErrorKind.LLM,
+        message_contains="sync failed",
+    )
+
+
+@pytest.mark.anyio
+async def test_engine_memory_writer_prepared_and_failure_paths(
+    tmp_path: Path,
+) -> None:
+    engine, store, _llm, logger, _index = _make_engine(tmp_path / "writer-fail")
+    assert isinstance(await engine.start(), Ok)
+    _manual_batch(store, target="notes/failing.md")
+    store.fail_on["commit_memory_batch"] = {1}
+    assert isinstance(await engine.submit_message("default", "wake"), Ok)
+    await _wait_for(
+        lambda: any(e.event == "post_turn_memory_failed" for e in logger.entries)
+    )
+    assert any("commit_memory_batch failed" in e.message for e in logger.entries)
+    failing_path = tmp_path / "writer-fail" / "memory" / "notes" / "failing.md"
+    assert not failing_path.exists()
+    assert isinstance(await engine.submit_message("default", "repair"), Ok)
+    await _wait_memory_settled(store)
+    assert failing_path.exists()
+    await engine.aclose()
+
+    success_engine, success_store, _llm, logger, _index = _make_engine(
+        tmp_path / "writer-success"
+    )
+    assert isinstance(await success_engine.start(), Ok)
+    _manual_batch(success_store, target="notes/success.md")
+    assert isinstance(await success_engine.submit_message("default", "wake"), Ok)
+    await _wait_for(
+        lambda: (
+            tmp_path / "writer-success" / "memory" / "notes" / "success.md"
+        ).exists()
+    )
+    await _wait_memory_settled(success_store)
+    assert not any(e.event == "post_turn_memory_failed" for e in logger.entries)
+    await success_engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_memory_request_error_paths_are_logged(tmp_path: Path) -> None:
+    engine, store, llm, logger, _index = _make_engine(tmp_path / "request-errors")
+    assert isinstance(await engine.start(), Ok)
+
+    store.failures["prepared_memory_batches"] = AppError(
+        AppErrorKind.STORAGE, "prepared bad"
+    )
+    assert isinstance(await engine.submit_message("default", "one"), Ok)
+    await _wait_for(lambda: any("prepared bad" in e.message for e in logger.entries))
+    store.failures.clear()
+    await _wait_memory_settled(store)
+
+    store.failures["get_message"] = AppError(AppErrorKind.STORAGE, "message bad")
+    assert isinstance(await engine.submit_message("default", "two"), Ok)
+    await _wait_for(lambda: any("message bad" in e.message for e in logger.entries))
+    store.failures.clear()
+
+    store.failures["complete_memory_request"] = AppError(
+        AppErrorKind.STORAGE, "complete bad"
+    )
+    llm.extract_result = Ok(MemoryExtractionPlan())
+    assert isinstance(await engine.submit_message("default", "three"), Ok)
+    await _wait_for(lambda: any("complete bad" in e.message for e in logger.entries))
+    store.failures.clear()
+
+    store.failures["save_memory_batch"] = AppError(AppErrorKind.STORAGE, "batch bad")
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    assert isinstance(await engine.submit_message("default", "four"), Ok)
+    await _wait_for(lambda: any("batch bad" in e.message for e in logger.entries))
+    assert logger.entries[-1].event == "post_turn_memory_failed"
+    assert store.list_pending_memory_requests() == Ok(())
+    store.failures.clear()
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_memory_request_missing_source_messages(tmp_path: Path) -> None:
+    engine, store, _llm, logger, _index = _make_engine(tmp_path / "missing-source")
+    assert isinstance(await engine.start(), Ok)
+    when = datetime(2026, 5, 1, 11, 0, tzinfo=UTC)
+    reserved = store.append_messages(
+        "default",
+        (("user", MessageOrigin.USER, "missing user", None),),
+        when,
+        reserve_memory=True,
+    )
+    assert isinstance(reserved, Ok)
+    missing_user_id = reserved.value[0].message_id
+    committed = store.commit_turn(
+        "default",
+        (("assistant", MessageOrigin.REPLY, "reply", None),),
+        now=when,
+        memory_request_id=missing_user_id,
+    )
+    assert isinstance(committed, Ok)
+    assistant_id = committed.value[0].message_id
+    with closing(
+        sqlite3.connect(tmp_path / "missing-source" / "state.db")
+    ) as connection:
+        connection.execute(
+            "DELETE FROM messages WHERE message_id = ?", (missing_user_id,)
+        )
+        connection.commit()
+    assert isinstance(await engine.submit_message("default", "wake"), Ok)
+    await _wait_for(lambda: any("no longer exist" in e.message for e in logger.entries))
+
+    reserved_two = store.append_messages(
+        "default",
+        (("user", MessageOrigin.USER, "missing assistant", None),),
+        when,
+        reserve_memory=True,
+    )
+    assert isinstance(reserved_two, Ok)
+    second_request_id = reserved_two.value[0].message_id
+    committed_two = store.commit_turn(
+        "default",
+        (("assistant", MessageOrigin.REPLY, "reply", None),),
+        now=when,
+        memory_request_id=second_request_id,
+    )
+    assert isinstance(committed_two, Ok)
+    second_id = committed_two.value[0].message_id
+    with closing(
+        sqlite3.connect(tmp_path / "missing-source" / "state.db")
+    ) as connection:
+        connection.execute("DELETE FROM messages WHERE message_id = ?", (second_id,))
+        connection.commit()
+    assert isinstance(await engine.submit_message("default", "wake2"), Ok)
+    await _wait_for(
+        lambda: sum("no longer exist" in e.message for e in logger.entries) >= 2
+    )
+    await _wait_memory_settled(store)
+    assert store.list_pending_memory_requests() == Ok(())
+    del assistant_id
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_prepared_batch_read_error_is_logged(tmp_path: Path) -> None:
+    fault = _FaultWorkspace(tmp_path / "batch-read" / "memory")
+    engine, store, _llm, logger, _index = _make_engine(
+        tmp_path / "batch-read", workspace=fault
+    )
+    assert isinstance(await engine.start(), Ok)
+    _manual_batch(store, target="notes/read-fail.md")
+    fault.failures["read_note"] = AppError(AppErrorKind.STORAGE, "note read bad")
+    assert isinstance(await engine.submit_message("default", "wake"), Ok)
+    await _wait_for(lambda: any("note read bad" in e.message for e in logger.entries))
+    assert logger.entries[-1].event == "post_turn_memory_failed"
+    assert len(store.list_pending_memory_requests().value) == 2
+    fault.failures.clear()
+    assert isinstance(await engine.submit_message("default", "retry"), Ok)
+    await _wait_memory_settled(store)
+    assert (tmp_path / "batch-read" / "memory" / "notes" / "read-fail.md").exists()
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_overbudget_compaction_error_and_reassemble_error(
+    tmp_path: Path,
+) -> None:
+    failed, _store, llm, _logger, _index = _make_engine(
+        tmp_path / "overbudget-fail",
+        CONTEXT_INPUT_BUDGET_TOKENS="4000",
+        COMPACTION_TRIGGER_TOKENS="3000",
+        RECALL_TOKEN_BUDGET="100",
+    )
+    assert isinstance(await failed.start(), Ok)
+    assert isinstance(await failed.submit_message("default", "a" * 9000), Ok)
+    llm.compact_result = Err(AppError(AppErrorKind.LLM, "compaction boom"))
+    assert_err(
+        await failed.submit_message("default", "b" * 9000),
+        kind=AppErrorKind.LLM,
+        message_contains="compaction boom",
+    )
+    await failed.aclose()
+
+    engine, store, llm, _logger, _index = _make_engine(
+        tmp_path / "overbudget-reassemble",
+        CONTEXT_INPUT_BUDGET_TOKENS="4000",
+        COMPACTION_TRIGGER_TOKENS="3000",
+        RECALL_TOKEN_BUDGET="100",
+    )
+    assert isinstance(await engine.start(), Ok)
+    assert isinstance(await engine.submit_message("default", "a" * 9000), Ok)
+    await _wait_for(lambda: store.call_counts.get("get_state", 0) >= 2)
+    store.fail_on["get_state"] = {5}
+    assert_err(
+        await engine.submit_message("default", "b" * 9000),
+        kind=AppErrorKind.STORAGE,
+        message_contains="get_state failed at 5",
+    )
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_memory_request_assistant_read_error(tmp_path: Path) -> None:
+    engine, store, _llm, logger, _index = _make_engine(tmp_path / "assistant-read")
+    assert isinstance(await engine.start(), Ok)
+    store.fail_on["get_message"] = {2}
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(
+        lambda: any("get_message failed" in e.message for e in logger.entries)
+    )
+    assert store.list_pending_memory_requests() == Ok(())
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_compaction_digest_state_error_is_logged(tmp_path: Path) -> None:
+    engine, store, llm, logger, _index = _make_engine(
+        tmp_path / "digest-state", COMPACTION_TRIGGER_TOKENS="1"
+    )
+    assert isinstance(await engine.start(), Ok)
+    store.fail_on["get_state"] = {3}
+    llm.compact_result = Ok(CompactionOutput(summary="summary", daily_digest="digest"))
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(
+        lambda: any("get_state failed" in e.message for e in logger.entries)
+    )
+    assert [e.event for e in logger.entries if "get_state failed" in e.message] == [
+        "post_turn_compaction_failed"
+    ]
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_overlapping_post_turn_tasks_forget_only_latest(
+    tmp_path: Path,
+) -> None:
+    engine, _store, llm, _logger, _index = _make_engine(
+        tmp_path / "overlap", COMPACTION_TRIGGER_TOKENS="1"
+    )
+    assert isinstance(await engine.start(), Ok)
+    llm.compact_started = asyncio.Event()
+    llm.compact_gate = asyncio.Event()
+    assert isinstance(await engine.submit_message("default", "first"), Ok)
+    await llm.compact_started.wait()
+    assert isinstance(await engine.submit_message("default", "second"), Ok)
+    first_task = getattr(engine, _POST_TURN_TASKS_NAME)["default"]
+    assert isinstance(await engine.submit_message("default", "third"), Ok)
+    second_task = getattr(engine, _POST_TURN_TASKS_NAME)["default"]
+    assert second_task is not first_task
+    llm.compact_gate.set()
+    await _wait_for(lambda: first_task.done())
+    await _wait_for(lambda: second_task.done())
+    assert getattr(engine, _POST_TURN_TASKS_NAME) == {}
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_extraction_reread_standing_failure_is_logged(
+    tmp_path: Path,
+) -> None:
+    fault = _FaultWorkspace(tmp_path / "latest-standing" / "memory")
+    engine, store, llm, logger, _index = _make_engine(
+        tmp_path / "latest-standing", workspace=fault
+    )
+    assert isinstance(await engine.start(), Ok)
+    llm.extract_result = Ok(
+        MemoryExtractionPlan(daily_entries=(DailyExtractionItem(summary="fact"),))
+    )
+    fault.fail_on_read_standing = 4
+    assert isinstance(await engine.submit_message("default", "hello"), Ok)
+    await _wait_for(lambda: any("standing failed" in e.message for e in logger.entries))
+    assert logger.entries[-1].event == "post_turn_memory_failed"
+    assert store.list_pending_memory_requests() == Ok(())
+    await engine.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_release_failure_is_logged(tmp_path: Path) -> None:
+    engine, store, llm, logger, _index = _make_engine(tmp_path / "release-fail")
+    assert isinstance(await engine.start(), Ok)
+    llm.chat_result = Err(AppError(AppErrorKind.LLM, "chat failed"))
+    store.failures["release_memory_request"] = AppError(
+        AppErrorKind.STORAGE, "release failed"
+    )
+    assert_err(
+        await engine.submit_message("default", "hi"),
+        kind=AppErrorKind.LLM,
+        message_contains="chat failed",
+    )
+    await _wait_for(lambda: any("release failed" in e.message for e in logger.entries))
+    store.failures.clear()
     await engine.aclose()

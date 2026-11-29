@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from typing import Protocol, assert_never
 from uuid import uuid7
@@ -34,7 +35,9 @@ from my_agents.core.types import (
     ChatMessage,
     CompactionOutput,
     CompactionState,
+    ContextRequest,
     ContextSnapshot,
+    ConversationState,
     ConversationSummary,
     EventAction,
     EventDecision,
@@ -48,9 +51,12 @@ from my_agents.core.types import (
     MemoryExtractionPlan,
     MemoryOpAction,
     MemoryProvenance,
+    MemoryRequest,
+    MemoryRequestStatus,
     MemorySnapshot,
     MessageOrigin,
     ProactiveNotice,
+    RankedMemory,
     SecretStr,
     StandingMemory,
     TimelineItem,
@@ -64,7 +70,13 @@ from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.settings import Settings
-from my_agents.shell.store import MessageEntry, Store
+from my_agents.shell.store import (
+    MemoryBatch,
+    MemoryBatchAudit,
+    MemoryBatchFile,
+    MessageEntry,
+    Store,
+)
 
 
 class EngineLlm(Protocol):
@@ -113,6 +125,24 @@ class ProactiveChannel(Protocol):
     async def aclose(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _BatchWrite:
+    file: MemoryBatchFile
+    existed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnInputs:
+    standing: StandingMemory
+    compaction: CompactionState | None
+    history: tuple[ChatMessage, ...]
+    state: ConversationState
+    events: tuple[EventRecord, ...]
+    total_pending: int
+    recalled: tuple[RankedMemory, ...]
+    assembled: AssembledContext
+
+
 class CharacterEngine:
     def __init__(
         self,
@@ -142,6 +172,13 @@ class CharacterEngine:
         self._subscribers: dict[str, set[asyncio.Queue[TimelineItem | None]]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._post_turn_tasks: dict[str, asyncio.Task[None]] = {}
+        self._post_turn_locks: dict[str, asyncio.Lock] = {}
+        self._memory_wakeup = asyncio.Event()
+        self._memory_writer: asyncio.Task[None] | None = None
+        self._memory_commit_lock = asyncio.Lock()
+        self._memory_apply_failed = False
+        self._memory_recovery_done = False
+        self._closing = False
         self._event_semaphore = asyncio.Semaphore(settings.event_max_concurrency)
         self._turn_tasks: set[asyncio.Task[Result[TurnOutcome, AppError]]] = set()
 
@@ -150,6 +187,13 @@ class CharacterEngine:
         if lock is None:
             lock = asyncio.Lock()
             self._locks[conversation_id] = lock
+        return lock
+
+    def _post_turn_lock_for(self, conversation_id: str) -> asyncio.Lock:
+        lock = self._post_turn_locks.get(conversation_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._post_turn_locks[conversation_id] = lock
         return lock
 
     @property
@@ -170,9 +214,18 @@ class CharacterEngine:
         initialized = await self._call_store(self._workspace.ensure_initialized)
         if is_err(initialized):
             return initialized
+        recovered = await self._recover_memory_batches()
+        if is_err(recovered):
+            return recovered
         standing = await self._call_store(self._workspace.read_standing)
         if is_err(standing):
             return standing
+        started = await self._llm.start()
+        if is_err(started):
+            return started
+        promoted = await self._promote_reserved_memory_requests()
+        if is_err(promoted):
+            return promoted
         synced = await self._memory_index.sync(
             self._workspace,
             self._embeddings,
@@ -181,14 +234,13 @@ class CharacterEngine:
         )
         if is_err(synced):
             return synced
-        started = await self._llm.start()
-        if is_err(started):
-            return started
+        self._start_memory_writer()
         pending = await self._call_store(self._store.list_received_events)
         if is_err(pending):
             return pending
         for item in pending.value:
             self._spawn_event_task(item.envelope, item.epoch)
+        self._memory_wakeup.set()
         return Ok(None)
 
     def _publish(self, item: TimelineItem) -> None:
@@ -248,31 +300,10 @@ class CharacterEngine:
             return messages
         return Ok((standing.value, compaction.value, messages.value))
 
-    async def submit_message(
-        self, conversation_id: str, text: str
-    ) -> Result[TurnOutcome, AppError]:
-        normalized = text.strip()
-        if not normalized:
-            return Err(AppError(AppErrorKind.VALIDATION, "Message must not be empty."))
-        task = asyncio.create_task(self._submit_message(conversation_id, normalized))
-        self._turn_tasks.add(task)
-        task.add_done_callback(self._turn_tasks.discard)
-        try:
-            return await task
-        except asyncio.CancelledError:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            raise
-
-    async def _submit_message(
-        self, conversation_id: str, normalized: str
-    ) -> Result[TurnOutcome, AppError]:
-        async with self._lock_for(conversation_id):
-            pending = self._post_turn_tasks.pop(conversation_id, None)
-            if pending is not None:
-                await pending
-            now = self._clock()
+    async def _prepare_turn_inputs(
+        self, conversation_id: str, normalized: str, now: datetime
+    ) -> Result[_TurnInputs, AppError]:
+        async with self._memory_commit_lock:
             synced = await self._memory_index.sync(
                 self._workspace,
                 self._embeddings,
@@ -326,6 +357,62 @@ class CharacterEngine:
             )
             if is_err(assembled):
                 return assembled
+            return Ok(
+                _TurnInputs(
+                    standing,
+                    compaction,
+                    history,
+                    state.value,
+                    events,
+                    total_pending,
+                    recalled.value,
+                    assembled.value,
+                )
+            )
+
+    async def submit_message(
+        self, conversation_id: str, text: str
+    ) -> Result[TurnOutcome, AppError]:
+        normalized = text.strip()
+        if not normalized:
+            return Err(AppError(AppErrorKind.VALIDATION, "Message must not be empty."))
+        task = asyncio.create_task(self._submit_message(conversation_id, normalized))
+        self._turn_tasks.add(task)
+        task.add_done_callback(self._turn_tasks.discard)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            self._memory_wakeup.set()
+            raise
+
+    async def _submit_message(
+        self, conversation_id: str, normalized: str
+    ) -> Result[TurnOutcome, AppError]:
+        async with self._lock_for(conversation_id):
+            now = self._clock()
+            prepared = await self._prepare_turn_inputs(conversation_id, normalized, now)
+            if is_err(prepared):
+                if prepared.error.kind is not AppErrorKind.VALIDATION:
+                    return prepared
+                compacted = await self._compact_turn(
+                    conversation_id,
+                    now,
+                    trigger_tokens=0,
+                    target_tokens=0,
+                )
+                if is_err(compacted):
+                    return compacted
+                if not compacted.value:
+                    return prepared
+                prepared = await self._prepare_turn_inputs(
+                    conversation_id, normalized, now
+                )
+                if is_err(prepared):
+                    return prepared
+            inputs = prepared.value
             bumped = await self._call_store(
                 lambda: self._store.bump_epoch(conversation_id, now)
             )
@@ -335,43 +422,75 @@ class CharacterEngine:
                 ("user", MessageOrigin.USER, normalized, None),
             )
             saved_user = await self._call_store(
-                lambda: self._store.append_messages(conversation_id, user_entries, now)
+                lambda: self._store.append_messages(
+                    conversation_id, user_entries, now, reserve_memory=True
+                )
             )
             if is_err(saved_user):
                 return saved_user
-            self._publish(_message_item(saved_user.value[0]))
-            reply = await self._llm.chat(conversation_id, normalized, assembled.value)
-            if is_err(reply):
-                return reply
-            reply_now = self._clock()
-            surfaced = assembled.value.rendered_event_ids
-            reply_entries: tuple[MessageEntry, ...] = (
-                ("assistant", MessageOrigin.REPLY, reply.value.text, None),
-            )
-            saved_reply = await self._call_store(
-                lambda: self._store.commit_turn(
-                    conversation_id,
-                    reply_entries,
-                    surfaced_event_ids=surfaced,
-                    recalled_chunk_keys=tuple(
-                        item.chunk.chunk_key
-                        for item in assembled.value.recalled_memories
-                    ),
-                    now=reply_now,
+            user_message = saved_user.value[0]
+            self._publish(_message_item(user_message))
+            committed = False
+            try:
+                recorded = await self._call_store(
+                    lambda: self._store.save_context_request(
+                        ContextRequest(
+                            conversation_id=conversation_id,
+                            request_id=str(uuid7()),
+                            epoch=bumped.value.epoch,
+                            stable_prefix=inputs.assembled.stable_prefix,
+                            rolling_summary=inputs.assembled.rolling_summary,
+                            turn_context=inputs.assembled.turn_context,
+                            event_section=inputs.assembled.event_section,
+                            recalled_chunk_ids=tuple(
+                                item.chunk.chunk_id for item in inputs.recalled
+                            ),
+                            budget=inputs.assembled.budget,
+                            omitted_events=inputs.assembled.omitted_events,
+                            compacted_until_message_id=(
+                                None
+                                if inputs.compaction is None
+                                else inputs.compaction.compacted_until_message_id
+                            ),
+                            created_at=now,
+                        )
+                    )
                 )
-            )
-            if is_err(saved_reply):
-                return saved_reply
+                if is_err(recorded):
+                    return recorded
+                reply = await self._llm.chat(
+                    conversation_id, normalized, inputs.assembled
+                )
+                if is_err(reply):
+                    return reply
+                reply_now = self._clock()
+                surfaced = inputs.assembled.rendered_event_ids
+                trusted = not surfaced and not reply.value.used_untrusted_context
+                reply_entries: tuple[MessageEntry, ...] = (
+                    ("assistant", MessageOrigin.REPLY, reply.value.text, None),
+                )
+                saved_reply = await self._call_store(
+                    lambda: self._store.commit_turn(
+                        conversation_id,
+                        reply_entries,
+                        surfaced_event_ids=surfaced,
+                        recalled_chunk_keys=tuple(
+                            item.chunk.chunk_key for item in inputs.recalled
+                        ),
+                        now=reply_now,
+                        memory_request_id=user_message.message_id,
+                        assistant_trusted=trusted,
+                    )
+                )
+                if is_err(saved_reply):
+                    return saved_reply
+                committed = True
+            finally:
+                if not committed:
+                    await self._release_memory_request(user_message.message_id)
             self._publish(_message_item(saved_reply.value[0]))
-            task = asyncio.create_task(
-                self._run_post_turn(
-                    conversation_id,
-                    saved_user.value[0],
-                    saved_reply.value[0],
-                    assembled.value.rendered_event_ids,
-                    now,
-                )
-            )
+            self._memory_wakeup.set()
+            task = asyncio.create_task(self._run_post_turn(conversation_id, now))
             self._tasks.add(task)
             self._post_turn_tasks[conversation_id] = task
             task.add_done_callback(
@@ -382,37 +501,25 @@ class CharacterEngine:
                     conversation_id,
                     reply.value.text,
                     saved_reply.value[0].message_id,
-                    assembled.value.rendered_event_ids,
-                    tuple(
-                        item.chunk.chunk_id
-                        for item in assembled.value.recalled_memories
-                    ),
+                    surfaced,
+                    tuple(item.chunk.chunk_id for item in inputs.recalled),
                 )
             )
+
+    async def _release_memory_request(self, request_id: str) -> None:
+        released = await self._call_store(
+            lambda: self._store.release_memory_request(request_id)
+        )
+        if is_err(released):
+            self._log_post_turn("post_turn_memory_failed", released.error.message)
+        self._memory_wakeup.set()
 
     def _forget_post_turn(self, conversation_id: str, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
         if self._post_turn_tasks.get(conversation_id) is task:
             self._post_turn_tasks.pop(conversation_id, None)
 
-    async def _run_post_turn(
-        self,
-        conversation_id: str,
-        user_msg: ChatMessage,
-        assistant_msg: ChatMessage,
-        surfaced_event_ids: Sequence[str],
-        now: datetime,
-    ) -> None:
-        try:
-            extracted = await self._extract_turn_memory(
-                user_msg, assistant_msg, surfaced_event_ids, now
-            )
-            if is_err(extracted):
-                self._log_post_turn("post_turn_memory_failed", extracted.error.message)
-        except Exception as exc:
-            self._log_post_turn(
-                "post_turn_memory_failed", f"{type(exc).__name__}: {exc}"
-            )
+    async def _run_post_turn(self, conversation_id: str, now: datetime) -> None:
         try:
             compacted = await self._compact_turn(conversation_id, now)
             if is_err(compacted):
@@ -433,13 +540,91 @@ class CharacterEngine:
             )
         )
 
-    async def _extract_turn_memory(
-        self,
-        user_msg: ChatMessage,
-        assistant_msg: ChatMessage,
-        surfaced_event_ids: Sequence[str],
-        now: datetime,
-    ) -> Result[None, AppError]:
+    def _start_memory_writer(self) -> None:
+        if self._memory_writer is not None and not self._memory_writer.done():
+            return
+        self._memory_writer = asyncio.create_task(self._memory_writer_loop())
+        self._tasks.add(self._memory_writer)
+        self._memory_writer.add_done_callback(self._tasks.discard)
+
+    async def _memory_writer_loop(self) -> None:
+        while not self._closing:
+            await self._memory_wakeup.wait()
+            self._memory_wakeup.clear()
+            while not self._closing:
+                pending = await self._call_store(
+                    self._store.list_pending_memory_requests
+                )
+                if is_err(pending):
+                    self._log_post_turn(
+                        "post_turn_memory_failed", pending.error.message
+                    )
+                    break
+                if not pending.value:
+                    break
+                request = pending.value[0]
+                # A later completion must not overtake an earlier user statement:
+                # stay on the oldest reservation even if it still waits for its reply.
+                if request.status is MemoryRequestStatus.RESERVED:
+                    break
+                if await self._process_memory_request(request):
+                    break
+
+    async def _process_memory_request(self, request: MemoryRequest) -> bool:
+        prepared = await self._call_store(
+            lambda: self._store.prepared_memory_batches(request_id=request.request_id)
+        )
+        if is_err(prepared):
+            await self._fail_memory_request(request, prepared.error.message)
+            return False
+        if prepared.value:
+            for batch in prepared.value:
+                applied = await self._apply_memory_batch(batch)
+                if is_err(applied):
+                    self._log_post_turn(
+                        "post_turn_memory_failed", applied.error.message
+                    )
+                    return True
+            return False
+        try:
+            completed = await self._extract_and_apply(request)
+        except Exception as exc:
+            await self._fail_memory_request(request, f"{type(exc).__name__}: {exc}")
+            return False
+        if is_err(completed):
+            if self._memory_apply_failed:
+                self._memory_apply_failed = False
+                self._log_post_turn("post_turn_memory_failed", completed.error.message)
+                return True
+            await self._fail_memory_request(request, completed.error.message)
+        return False
+
+    async def _extract_and_apply(
+        self, request: MemoryRequest
+    ) -> Result[bool, AppError]:
+        user_message = await self._call_store(
+            lambda: self._store.get_message(request.user_message_id)
+        )
+        if is_err(user_message):
+            return user_message
+        assistant_message: ChatMessage | None = None
+        assistant_message_id = request.assistant_message_id
+        if assistant_message_id is not None:
+            loaded_assistant = await self._call_store(
+                lambda: self._store.get_message(assistant_message_id)
+            )
+            if is_err(loaded_assistant):
+                return loaded_assistant
+            assistant_message = loaded_assistant.value
+        if user_message.value is None or (
+            request.assistant_message_id is not None and assistant_message is None
+        ):
+            return Err(
+                AppError(
+                    AppErrorKind.NOT_FOUND,
+                    "Memory request source messages no longer exist.",
+                )
+            )
         standing = await self._call_store(self._workspace.read_standing)
         if is_err(standing):
             return standing
@@ -451,38 +636,101 @@ class CharacterEngine:
             + (f": {', '.join(headings)}" if headings else "")
             for rel_path, size_bytes, headings in listed.value
         )
-        tainted = bool(surfaced_event_ids)
+        tainted = (
+            bool(request.surfaced_event_ids)
+            or assistant_message is None
+            or not assistant_message.trusted
+        )
         provenance = (
             MemoryProvenance.USER_ONLY_TAINTED_TURN
             if tainted
             else MemoryProvenance.USER_TURN
         )
         plan = await self._llm.extract_memories(
-            user_text=user_msg.content,
-            assistant_text=None if tainted else assistant_msg.content,
+            user_text=user_message.value.content,
+            assistant_text=(
+                None
+                if tainted or assistant_message is None
+                else assistant_message.content
+            ),
             standing=standing.value,
             note_index=note_index,
-            now=now,
+            now=request.requested_at,
             tz=self._settings.tzinfo,
-            conversation_id=assistant_msg.conversation_id,
+            conversation_id=request.conversation_id,
         )
         if is_err(plan):
             return plan
-        return await self._apply_extraction_plan(
-            plan.value, standing.value, assistant_msg, provenance, now
+        async with self._memory_commit_lock:
+            latest = await self._call_store(self._workspace.read_standing)
+            if is_err(latest):
+                return latest
+            batch = await self._build_extraction_batch(
+                request,
+                plan.value,
+                latest.value,
+                (
+                    user_message.value.message_id
+                    if assistant_message is None
+                    else assistant_message.message_id
+                ),
+                provenance,
+                request.requested_at,
+            )
+            if is_err(batch):
+                return batch
+            prepared_batch = batch.value
+            if prepared_batch is None:
+                completed = await self._call_store(
+                    lambda: self._store.complete_memory_request(
+                        request.request_id, self._clock()
+                    )
+                )
+                if is_err(completed):
+                    return completed
+                return Ok(False)
+            saved = await self._call_store(
+                lambda: self._store.save_memory_batch(prepared_batch)
+            )
+            if is_err(saved):
+                return saved
+            applied = await self._apply_memory_batch_locked(prepared_batch)
+            if is_err(applied):
+                self._memory_apply_failed = True
+                return applied
+        synced = await self._memory_index.sync(
+            self._workspace,
+            self._embeddings,
+            tz=self._settings.tzinfo,
+            now=self._clock(),
+        )
+        if is_err(synced):
+            return synced
+        return Ok(True)
+
+    async def _fail_memory_request(self, request: MemoryRequest, message: str) -> None:
+        self._log_post_turn("post_turn_memory_failed", message)
+        await self._call_store(
+            lambda: self._store.fail_memory_request(
+                request.request_id, message, self._clock()
+            )
         )
 
-    async def _apply_extraction_plan(
+    async def _build_extraction_batch(
         self,
+        request: MemoryRequest,
         plan: MemoryExtractionPlan,
         standing: StandingMemory,
-        assistant_msg: ChatMessage,
+        source_message_id: str,
         provenance: MemoryProvenance,
         now: datetime,
-    ) -> Result[None, AppError]:
+    ) -> Result[MemoryBatch | None, AppError]:
         tz = self._settings.tzinfo
         updates: dict[str, str] = {}
-        audits: list[MemoryAuditRecord] = []
+        file_before: dict[str, str] = {}
+        audit_files: list[
+            tuple[str, MemoryAuditOp, str, str, str | None, MemoryProvenance, str]
+        ] = []
 
         memory_md = standing.memory_md
         demoted: tuple[str, ...] = ()
@@ -498,28 +746,27 @@ class CharacterEngine:
                 return edited
             memory_md, demoted = edited.value
             updates["MEMORY.md"] = memory_md
-            audits.append(
-                _audit_record(
+            file_before["MEMORY.md"] = standing.memory_md
+            audit_files.append(
+                (
                     "MEMORY.md",
                     MemoryAuditOp.REWRITE,
                     standing.memory_md,
                     memory_md,
-                    assistant_msg.message_id,
+                    source_message_id,
                     provenance,
-                    now,
                     "post-turn core memory extraction",
                 )
             )
             for demotion, rendered in zip(plan.demotions, demoted, strict=True):
-                audits.append(
-                    _audit_record(
+                audit_files.append(
+                    (
                         "MEMORY.md",
                         MemoryAuditOp.DEMOTE,
                         demotion.old_text,
                         rendered,
-                        assistant_msg.message_id,
+                        source_message_id,
                         provenance,
-                        now,
                         demotion.reason,
                     )
                 )
@@ -534,15 +781,15 @@ class CharacterEngine:
             if is_err(edited_user):
                 return edited_user
             updates["USER.md"] = edited_user.value
-            audits.append(
-                _audit_record(
+            file_before["USER.md"] = standing.user_md
+            audit_files.append(
+                (
                     "USER.md",
                     MemoryAuditOp.REWRITE,
                     standing.user_md,
                     edited_user.value,
-                    assistant_msg.message_id,
+                    source_message_id,
                     provenance,
-                    now,
                     "post-turn user memory extraction",
                 )
             )
@@ -556,7 +803,7 @@ class CharacterEngine:
                     plan.daily_entries,
                     now=now,
                     tz=tz,
-                    source_message_ids=(assistant_msg.message_id,),
+                    source_message_ids=(source_message_id,),
                     provenance=provenance,
                 )
             )
@@ -570,15 +817,15 @@ class CharacterEngine:
                 return existing
             updated_daily = append_markdown_section(existing.value, rendered_daily)
             updates[rel_path] = updated_daily
-            audits.append(
-                _audit_record(
+            file_before[rel_path] = existing.value
+            audit_files.append(
+                (
                     rel_path,
                     MemoryAuditOp.APPEND,
                     existing.value,
                     updated_daily,
-                    assistant_msg.message_id,
+                    source_message_id,
                     provenance,
-                    now,
                     "post-turn daily extraction",
                 )
             )
@@ -598,138 +845,309 @@ class CharacterEngine:
                 if is_err(existing_note):
                     return existing_note
                 existing_text = existing_note.value
+                file_before[rel_path] = existing_text
             edited_note = edit_note_document(existing_text, op)
             if is_err(edited_note):
                 return edited_note
             note_texts[rel_path] = edited_note.value
             updates[rel_path] = edited_note.value
-            audits.append(
-                _audit_record(
+            audit_files.append(
+                (
                     rel_path,
                     _audit_op(op.action),
                     existing_text,
                     edited_note.value,
-                    assistant_msg.message_id,
+                    source_message_id,
                     provenance,
-                    now,
                     op.reason,
                 )
             )
 
         if not updates:
             return Ok(None)
-        written = await self._call_store(
-            lambda: self._workspace.write_files_atomic(tuple(updates.items()))
+        batch_id = str(uuid7())
+        files = tuple(
+            MemoryBatchFile(
+                sequence,
+                rel_path,
+                file_before[rel_path],
+                content,
+            )
+            for sequence, (rel_path, content) in enumerate(updates.items())
         )
-        if is_err(written):
-            return written
-        appended = await self._call_store(
-            lambda: self._store.append_memory_audit(tuple(audits))
+        audits = tuple(
+            MemoryBatchAudit(
+                sequence,
+                target_path,
+                op,
+                before_text,
+                after_text,
+                source_turn_id,
+                file_provenance,
+                reason,
+            )
+            for sequence, (
+                target_path,
+                op,
+                before_text,
+                after_text,
+                source_turn_id,
+                file_provenance,
+                reason,
+            ) in enumerate(audit_files)
         )
-        if is_err(appended):
-            return appended
-        synced = await self._memory_index.sync(
-            self._workspace, self._embeddings, tz=tz, now=now
+        return Ok(
+            MemoryBatch(
+                batch_id,
+                request.request_id,
+                request.conversation_id,
+                now,
+                files,
+                audits,
+            )
         )
-        if is_err(synced):
-            return synced
+
+    async def _apply_memory_batch(self, batch: MemoryBatch) -> Result[None, AppError]:
+        async with self._memory_commit_lock:
+            return await self._apply_memory_batch_locked(batch)
+
+    async def _apply_memory_batch_locked(
+        self, batch: MemoryBatch
+    ) -> Result[None, AppError]:
+        planned: list[_BatchWrite] = []
+        for file in batch.files:
+            snapshot = await self._call_store(
+                lambda file=file: self._workspace.read_snapshot(file.rel_path)
+            )
+            if is_err(snapshot):
+                return snapshot
+            existed, current = snapshot.value
+            if current == file.after_text:
+                continue
+            planned.append(_BatchWrite(file, existed))
+        if planned:
+            written = await self._call_store(
+                lambda: self._workspace.write_files_atomic(
+                    tuple(
+                        (item.file.rel_path, item.file.after_text) for item in planned
+                    )
+                )
+            )
+            if is_err(written):
+                return await self._restore_memory_batch(planned, written.error)
+        committed = await self._call_store(
+            lambda: self._store.commit_memory_batch(batch, self._clock())
+        )
+        if is_err(committed):
+            return await self._restore_memory_batch(planned, committed.error)
+        return Ok(None)
+
+    async def _restore_memory_batch(
+        self, planned: Sequence[_BatchWrite], failure: AppError
+    ) -> Result[None, AppError]:
+        restores: list[tuple[str, str]] = []
+        removals: list[str] = []
+        for item in planned:
+            snapshot = await self._call_store(
+                lambda item=item: self._workspace.read_snapshot(item.file.rel_path)
+            )
+            if is_err(snapshot):
+                return self._block_memory(failure, snapshot.error)
+            _, current = snapshot.value
+            if current != item.file.after_text:
+                continue
+            if item.existed:
+                restores.append((item.file.rel_path, item.file.before_text))
+            else:
+                removals.append(item.file.rel_path)
+        if restores:
+            restored = await self._call_store(
+                lambda: self._workspace.write_files_atomic(tuple(restores))
+            )
+            if is_err(restored):
+                return self._block_memory(failure, restored.error)
+        if removals:
+            removed = await self._call_store(
+                lambda: self._workspace.remove_files(tuple(removals))
+            )
+            if is_err(removed):
+                return self._block_memory(failure, removed.error)
+        return Err(failure)
+
+    def _block_memory(
+        self, failure: AppError, rollback: AppError
+    ) -> Result[None, AppError]:
+        blocked = AppError(
+            AppErrorKind.STORAGE,
+            f"{failure.message}; memory rollback failed: {rollback.message}",
+        )
+        self._workspace.block_reads(blocked)
+        return Err(blocked)
+
+    async def _recover_memory_batches(self) -> Result[None, AppError]:
+        self._workspace.clear_block()
+        batches = await self._call_store(self._store.prepared_memory_batches)
+        if is_err(batches):
+            return batches
+        for batch in batches.value:
+            applied = await self._apply_memory_batch(batch)
+            if is_err(applied):
+                return applied
+        if batches.value:
+            synced = await self._memory_index.sync(
+                self._workspace,
+                self._embeddings,
+                tz=self._settings.tzinfo,
+                now=self._clock(),
+            )
+            if is_err(synced):
+                return synced
+        return Ok(None)
+
+    async def _promote_reserved_memory_requests(self) -> Result[None, AppError]:
+        if self._memory_recovery_done:
+            return Ok(None)
+        promoted = await self._call_store(self._store.promote_reserved_memory_requests)
+        if is_err(promoted):
+            return promoted
+        self._memory_recovery_done = True
         return Ok(None)
 
     async def _compact_turn(
-        self, conversation_id: str, now: datetime
-    ) -> Result[None, AppError]:
-        compaction = await self._call_store(
-            lambda: self._store.get_compaction(conversation_id)
-        )
-        if is_err(compaction):
-            return compaction
-        after = (
-            None
-            if compaction.value is None
-            else compaction.value.compacted_until_message_id
-        )
-        messages = await self._call_store(
-            lambda: self._store.uncompacted_messages(
-                conversation_id, after_message_id=after
+        self,
+        conversation_id: str,
+        now: datetime,
+        *,
+        trigger_tokens: int | None = None,
+        target_tokens: int | None = None,
+    ) -> Result[bool, AppError]:
+        async with self._post_turn_lock_for(conversation_id):
+            compaction = await self._call_store(
+                lambda: self._store.get_compaction(conversation_id)
             )
-        )
-        if is_err(messages):
-            return messages
-        plan = plan_compaction(
-            messages.value,
-            trigger_tokens=self._settings.compaction_trigger_tokens,
-        )
-        if plan is None:
-            return Ok(None)
-        older, until_id = plan
-        output = await self._llm.compact_history(
-            previous_summary=""
-            if compaction.value is None
-            else compaction.value.summary_text,
-            messages=older,
-            conversation_id=conversation_id,
-        )
-        if is_err(output):
-            return output
-        previous_count = (
-            0 if compaction.value is None else compaction.value.compacted_message_count
-        )
-        saved = await self._call_store(
-            lambda: self._store.save_compaction(
-                CompactionState(
-                    conversation_id,
-                    output.value.summary,
-                    until_id,
-                    previous_count + len(older),
-                    now,
+            if is_err(compaction):
+                return compaction
+            state = await self._call_store(
+                lambda: self._store.get_state(conversation_id)
+            )
+            if is_err(state):
+                return state
+            after = (
+                None
+                if compaction.value is None
+                else compaction.value.compacted_until_message_id
+            )
+            messages = await self._call_store(
+                lambda: self._store.uncompacted_messages(
+                    conversation_id, after_message_id=after
                 )
             )
-        )
-        if is_err(saved):
-            return saved
-        digest = output.value.daily_digest.strip()
-        if not digest:
-            return Ok(None)
-        tz = self._settings.tzinfo
-        rel_path = daily_rel_path(now, tz)
-        existing = await self._call_store(
-            lambda rel_path=rel_path: self._workspace.read_optional(rel_path)
-        )
-        if is_err(existing):
-            return existing
-        section = format_daily_compaction_digest(
-            digest, now=now, tz=tz, conversation_id=conversation_id
-        )
-        updated = append_markdown_section(existing.value, section)
-        written = await self._call_store(
-            lambda: self._workspace.write_files_atomic(((rel_path, updated),))
-        )
-        if is_err(written):
-            return written
-        appended = await self._call_store(
-            lambda: self._store.append_memory_audit(
-                (
-                    _audit_record(
-                        rel_path,
-                        MemoryAuditOp.APPEND,
-                        existing.value,
-                        updated,
-                        None,
-                        MemoryProvenance.COMPACTION,
+            if is_err(messages):
+                return messages
+            plan = plan_compaction(
+                messages.value,
+                trigger_tokens=(
+                    self._settings.compaction_trigger_tokens
+                    if trigger_tokens is None
+                    else trigger_tokens
+                ),
+                target_tokens=target_tokens,
+            )
+            if plan is None:
+                return Ok(False)
+            older, until_id = plan
+            output = await self._llm.compact_history(
+                previous_summary=""
+                if compaction.value is None
+                else compaction.value.summary_text,
+                messages=older,
+                conversation_id=conversation_id,
+            )
+            if is_err(output):
+                return output
+            previous_count = (
+                0
+                if compaction.value is None
+                else compaction.value.compacted_message_count
+            )
+            trusted = all(message.trusted for message in older)
+            saved = await self._call_store(
+                lambda: self._store.save_compaction(
+                    CompactionState(
+                        conversation_id,
+                        output.value.summary,
+                        until_id,
+                        previous_count + len(older),
                         now,
-                        "post-turn compaction digest",
+                        epoch=state.value.epoch,
+                        trusted=trusted,
                     ),
+                    expected=compaction.value,
+                    expected_epoch=state.value.epoch,
                 )
             )
-        )
-        if is_err(appended):
-            return appended
-        synced = await self._memory_index.sync(
-            self._workspace, self._embeddings, tz=tz, now=now
-        )
-        if is_err(synced):
-            return synced
-        return Ok(None)
+            if is_err(saved):
+                if saved.error.kind is AppErrorKind.CONFLICT:
+                    return Ok(False)
+                return saved
+            digest = output.value.daily_digest.strip()
+            if not digest:
+                return Ok(True)
+            async with self._memory_commit_lock:
+                current = await self._call_store(
+                    lambda: self._store.get_state(conversation_id)
+                )
+                if is_err(current):
+                    return current
+                if current.value.epoch != state.value.epoch:
+                    return Ok(True)
+                tz = self._settings.tzinfo
+                rel_path = daily_rel_path(now, tz)
+                existing = await self._call_store(
+                    lambda rel_path=rel_path: self._workspace.read_optional(rel_path)
+                )
+                if is_err(existing):
+                    return existing
+                section = format_daily_compaction_digest(
+                    digest,
+                    now=now,
+                    tz=tz,
+                    conversation_id=conversation_id,
+                    trusted=trusted,
+                )
+                updated = append_markdown_section(existing.value, section)
+                written = await self._call_store(
+                    lambda: self._workspace.write_files_atomic(((rel_path, updated),))
+                )
+                if is_err(written):
+                    return written
+            appended = await self._call_store(
+                lambda: self._store.append_memory_audit(
+                    (
+                        _audit_record(
+                            rel_path,
+                            MemoryAuditOp.APPEND,
+                            existing.value,
+                            updated,
+                            None,
+                            MemoryProvenance.COMPACTION,
+                            now,
+                            "post-turn compaction digest",
+                        ),
+                    )
+                )
+            )
+            if is_err(appended):
+                return appended
+            synced = await self._memory_index.sync(
+                self._workspace,
+                self._embeddings,
+                tz=self._settings.tzinfo,
+                now=now,
+            )
+            if is_err(synced):
+                return synced
+            return Ok(True)
 
     async def ingest_event(
         self, conversation_id: str, raw: dict[str, object]
@@ -931,34 +1349,59 @@ class CharacterEngine:
         state = await self._call_store(lambda: self._store.get_state(conversation_id))
         if is_err(state):
             return state
-        loaded = await self._load_state(conversation_id)
-        if is_err(loaded):
-            return loaded
-        standing, compaction, history = loaded.value
-        pending_notes = await self._call_store(
-            lambda: self._store.list_pending_notes(
-                conversation_id, limit=MAX_CONTEXT_EVENTS
-            )
+        recorded = await self._call_store(
+            lambda: self._store.get_context_request(conversation_id)
         )
-        if is_err(pending_notes):
-            return pending_notes
-        events, total_pending = pending_notes.value
+        if is_err(recorded):
+            return recorded
         counts = await self._call_store(lambda: self._store.counts(conversation_id))
         if is_err(counts):
             return counts
-        assembled = assemble_context(
-            standing,
-            events,
-            now=self._clock(),
-            tz=self._settings.tzinfo,
-            budget=self._settings.context_budget,
-            history=history,
-            compaction=compaction,
-            last_user_activity_at=state.value.last_user_activity_at,
-            pending_event_count=total_pending,
-        )
-        if is_err(assembled):
-            return assembled
+        if recorded.value is not None and recorded.value.epoch == state.value.epoch:
+            request = recorded.value
+            return Ok(
+                ContextSnapshot(
+                    conversation_id=conversation_id,
+                    epoch=state.value.epoch,
+                    stable_prefix=request.stable_prefix,
+                    stable_prefix_sha256=stable_prefix_sha256(request.stable_prefix),
+                    rolling_summary=request.rolling_summary,
+                    compacted_until_message_id=request.compacted_until_message_id,
+                    turn_context=request.turn_context,
+                    event_section=request.event_section,
+                    recalled_chunks=request.recalled_chunk_ids,
+                    budget=request.budget,
+                    omitted_events=request.omitted_events,
+                    counts=counts.value,
+                    requested_at=request.created_at,
+                )
+            )
+        async with self._memory_commit_lock:
+            loaded = await self._load_state(conversation_id)
+            if is_err(loaded):
+                return loaded
+            standing, compaction, history = loaded.value
+            pending_notes = await self._call_store(
+                lambda: self._store.list_pending_notes(
+                    conversation_id, limit=MAX_CONTEXT_EVENTS
+                )
+            )
+            if is_err(pending_notes):
+                return pending_notes
+            events, total_pending = pending_notes.value
+            assembled = assemble_context(
+                standing,
+                events,
+                now=self._clock(),
+                tz=self._settings.tzinfo,
+                budget=self._settings.context_budget,
+                history=history,
+                compaction=compaction,
+                last_user_activity_at=state.value.last_user_activity_at,
+                pending_event_count=total_pending,
+            )
+            if is_err(assembled):
+                return assembled
         context = assembled.value
         return Ok(
             ContextSnapshot(
@@ -978,6 +1421,7 @@ class CharacterEngine:
                 budget=context.budget,
                 omitted_events=context.omitted_events,
                 counts=counts.value,
+                requested_at=None,
             )
         )
 
@@ -985,16 +1429,30 @@ class CharacterEngine:
         return self._store.reset_conversation(conversation_id)
 
     async def aclose(self) -> None:
+        self._closing = True
+        self._memory_wakeup.set()
+        await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
         tasks: tuple[
             asyncio.Task[None] | asyncio.Task[Result[TurnOutcome, AppError]], ...
         ] = (*self._tasks, *self._turn_tasks)
+        local: list[
+            asyncio.Task[None] | asyncio.Task[Result[TurnOutcome, AppError]]
+        ] = []
         for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if task.get_loop() is loop:
+                local.append(task)
+                task.cancel()
+                continue
+            with suppress(RuntimeError):
+                task.cancel()
+        if local:
+            await asyncio.gather(*local, return_exceptions=True)
         self._tasks.clear()
         self._turn_tasks.clear()
         self._post_turn_tasks.clear()
+        self._post_turn_locks.clear()
+        self._memory_writer = None
         for group in self._subscribers.values():
             for queue in group:
                 while not queue.empty():

@@ -50,6 +50,7 @@ def _message(
     content: str,
     *,
     origin: MessageOrigin = MessageOrigin.USER,
+    trusted: bool = True,
 ) -> ChatMessage:
     return ChatMessage(
         message_id=f"m{index}",
@@ -59,6 +60,7 @@ def _message(
         content=content,
         source_event_id=None,
         created_at=_NOW,
+        trusted=trusted,
     )
 
 
@@ -165,6 +167,30 @@ def test_normalize_history_extracts_leading_notes_and_merges_turns() -> None:
         ("assistant", "a3"),
     ]
 
+    untrusted = normalize_history(
+        (
+            _message(
+                1,
+                "assistant",
+                "external",
+                origin=MessageOrigin.PROACTIVE,
+                trusted=False,
+            ),
+            _message(
+                2, "assistant", "reply", origin=MessageOrigin.REPLY, trusted=False
+            ),
+            _message(3, "user", "u"),
+            _message(
+                4, "assistant", "later", origin=MessageOrigin.REPLY, trusted=False
+            ),
+        )
+    )
+    assert untrusted.leading_assistant_notes == (
+        "[proactive] [external observation] external",
+        "[reply] [external observation] reply",
+    )
+    assert untrusted.turns[1].content == "[external observation] later"
+
 
 def test_normalize_history_handles_empty_user_led_and_all_assistant() -> None:
     empty = normalize_history(())
@@ -187,8 +213,13 @@ def test_normalize_history_handles_empty_user_led_and_all_assistant() -> None:
 
 
 def test_plan_compaction_requires_length_and_trigger_tokens() -> None:
+    assert plan_compaction((_message(0, "user", "x" * 100),), trigger_tokens=1) is None
     short = tuple(_message(index, "user", "x" * 100) for index in range(3))
-    assert plan_compaction(short, trigger_tokens=1) is None
+    pressure = plan_compaction(short, trigger_tokens=1)
+    assert pressure is not None
+    older, until = pressure
+    assert [message.message_id for message in older] == ["m0"]
+    assert until == "m0"
     four = tuple(_message(index, "user", "x") for index in range(4))
     assert plan_compaction(four, trigger_tokens=1000) is None
 
@@ -197,6 +228,30 @@ def test_plan_compaction_requires_length_and_trigger_tokens() -> None:
     older, until = compacted
     assert [message.message_id for message in older] == ["m0", "m1"]
     assert until == "m1"
+
+
+def test_plan_compaction_token_target_compacts_all_history_when_needed() -> None:
+    messages = (
+        _message(1, "user", "u" * 100),
+        _message(2, "assistant", "a" * 100, origin=MessageOrigin.REPLY),
+    )
+    planned = plan_compaction(messages, trigger_tokens=0, target_tokens=0)
+    assert planned is not None
+    older, until = planned
+    assert [message.message_id for message in older] == ["m1", "m2"]
+    assert until == "m2"
+
+    bounded = plan_compaction(messages, trigger_tokens=0, target_tokens=100)
+    assert bounded is not None
+    older, until = bounded
+    assert [message.message_id for message in older] == ["m1"]
+    assert until == "m1"
+
+    impossible = plan_compaction(messages, trigger_tokens=0, target_tokens=-1)
+    assert impossible is not None
+    older, until = impossible
+    assert [message.message_id for message in older] == ["m1", "m2"]
+    assert until == "m2"
 
 
 def test_plan_compaction_prefers_an_assistant_boundary() -> None:

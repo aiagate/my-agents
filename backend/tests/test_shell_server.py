@@ -88,6 +88,7 @@ _CONTEXT_KEYS = {
     "budget",
     "omitted_events",
     "counts",
+    "requested_at",
 }
 
 _BUDGET_KEYS = {

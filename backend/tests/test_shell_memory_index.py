@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import sqlite3
@@ -692,4 +693,148 @@ async def test_search_hybrid_uses_access_statistics(tmp_path: Path) -> None:
         boosted_scores[key] > plain_scores[key]
         for key in boosted_scores
         if key in plain_scores
+    )
+
+
+class _GatedEmbeddings(_FakeEmbeddings):
+    def __init__(self) -> None:
+        super().__init__()
+        import asyncio
+
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def embed(
+        self, texts: Sequence[str]
+    ) -> Result[tuple[tuple[float, ...], ...], AppError]:
+        self.requests.append(tuple(texts))
+        self.started.set()
+        await self.release.wait()
+        return Ok(tuple(_vector(text, self._dim) for text in texts))
+
+
+@pytest.mark.anyio
+async def test_sync_does_not_overwrite_newer_file_with_stale_plan(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path)
+    index = _index(tmp_path)
+    root = tmp_path / "data" / "memory"
+    _write(root, "notes/a.md", "# A\n\n## First\n\nold content\n")
+    provider = _GatedEmbeddings()
+
+    stale = asyncio.create_task(index.sync(workspace, provider, tz=_TZ, now=_NOW))
+    await provider.started.wait()
+    _write(root, "notes/a.md", "# A\n\n## First\n\nnew content\n")
+    provider.release.set()
+    assert isinstance(await stale, Ok)
+    db_path = tmp_path / "data" / "memory_index.db"
+    assert (
+        _fetch(
+            db_path, "SELECT content FROM memory_chunks WHERE rel_path = 'notes/a.md'"
+        )
+        == []
+    )
+
+    fresh = await index.sync(workspace, provider, tz=_TZ, now=_NOW)
+    assert isinstance(fresh, Ok)
+    searched = await index.search_hybrid(
+        "new content",
+        _FakeEmbeddings(),
+        {},
+        now=_NOW,
+        token_budget=100,
+        exclude_standing=False,
+    )
+    assert isinstance(searched, Ok)
+    assert any("new content" in item.chunk.content for item in searched.value)
+
+
+@pytest.mark.anyio
+async def test_manual_rebuild_waits_for_inflight_sync_without_stale_data(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path)
+    index = _index(tmp_path)
+    root = tmp_path / "data" / "memory"
+    _write(root, "notes/a.md", "# A\n\n## First\n\nold content\n")
+    provider = _GatedEmbeddings()
+
+    running = asyncio.create_task(index.sync(workspace, provider, tz=_TZ, now=_NOW))
+    await provider.started.wait()
+    _write(root, "notes/a.md", "# A\n\n## First\n\nnewer content\n")
+    rebuild = asyncio.create_task(
+        index.rebuild(workspace, _FakeEmbeddings(), tz=_TZ, now=_NOW)
+    )
+    await asyncio.sleep(0)
+    provider.release.set()
+    assert isinstance(await running, Ok)
+    rebuilt = await rebuild
+    assert isinstance(rebuilt, Ok)
+    searched = await index.search_hybrid(
+        "newer content",
+        _FakeEmbeddings(),
+        {},
+        now=_NOW,
+        token_budget=100,
+        exclude_standing=False,
+    )
+    assert isinstance(searched, Ok)
+    assert any("newer content" in item.chunk.content for item in searched.value)
+    assert not any("old content" in item.chunk.content for item in searched.value)
+
+
+@pytest.mark.anyio
+async def test_sync_drops_plans_for_deleted_and_rewritten_files(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    index = _index(tmp_path)
+    root = tmp_path / "data" / "memory"
+    path = _write(root, "notes/a.md", "# A\n\n## First\n\nold content\n")
+    original = path.stat()
+    provider = _GatedEmbeddings()
+
+    deleted = asyncio.create_task(index.sync(workspace, provider, tz=_TZ, now=_NOW))
+    await provider.started.wait()
+    path.unlink()
+    provider.release.set()
+    assert isinstance(await deleted, Ok)
+    db_path = tmp_path / "data" / "memory_index.db"
+    assert (
+        _fetch(
+            db_path, "SELECT content FROM memory_chunks WHERE rel_path = 'notes/a.md'"
+        )
+        == []
+    )
+
+    path = _write(root, "notes/a.md", "# A\n\n## First\n\nsame content\n")
+    original = path.stat()
+    provider = _GatedEmbeddings()
+    stale = asyncio.create_task(index.sync(workspace, provider, tz=_TZ, now=_NOW))
+    await provider.started.wait()
+    path.write_text("# A\n\n## First\n\nnew! content\n", encoding="utf-8")
+    os.utime(
+        path,
+        ns=(original.st_atime_ns, original.st_mtime_ns),
+    )
+    provider.release.set()
+    assert isinstance(await stale, Ok)
+    assert (
+        _fetch(
+            db_path, "SELECT content FROM memory_chunks WHERE rel_path = 'notes/a.md'"
+        )
+        == []
+    )
+
+    provider = _GatedEmbeddings()
+    error_sync = asyncio.create_task(index.sync(workspace, provider, tz=_TZ, now=_NOW))
+    await provider.started.wait()
+    outside = tmp_path / "outside.md"
+    outside.write_text("# secret\n", encoding="utf-8")
+    (root / "notes" / "escape.md").symlink_to(outside)
+    provider.release.set()
+    failed = await error_sync
+    assert_err(
+        failed,
+        kind=AppErrorKind.VALIDATION,
+        message_contains="escapes the memory directory",
     )

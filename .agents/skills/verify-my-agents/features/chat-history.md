@@ -14,26 +14,34 @@
   `action` / `reason` は含まない（`GET /events/{event_id}` で確認する）。
 - `GET /context?conversation_id=` は `stable_prefix` と SHA-256、
   `rolling_summary`、`compacted_until_message_id`、`TIMEZONE` 基準の
-  `turn_context`、
-  `event_section`、`omitted_events`、`budget`、`counts` を返す。
+  `turn_context`、`event_section`、`omitted_events`、`budget`、`counts`、
+  最後の Main リクエストの `recalled_chunks` / `requested_at` を返す。`/chat` が実際に
+  渡した組み立て済みリクエストをそのまま返し、その後に standing 文書やイベントが
+  増えても再組み立てしない。`/chat` 前と `/reset` 後だけは現在の状態から
+  プレビューし、`recalled_chunks=[]` / `requested_at=null`。
 - `budget` は `stable_tokens` / `summary_tokens` / `history_tokens` /
   `turn_context_tokens` / `user_message_tokens` / `total_tokens` /
   `budget_tokens` を持つ。合計が `CONTEXT_INPUT_BUDGET_TOKENS` を超えるターンは
-  422 になる。
+  1 回だけ履歴圧縮を試し、それでも固定費で超える場合は 422 になる。`/context` の
+  `budget` と `compacted_until_message_id` は最後のリクエスト時点の値である。
 - `conversation_id` は 1〜128 文字で制御文字を含まない。空文字は `default` とみなし、
   違反は `/events` / `/chat` / `/stream` / `/timeline` / `/context` / `/reset` の
   すべてで 422 `invalid_conversation_id` になる。`/memory` と `/memory/audit` は
   会話に依存しないため `conversation_id` を取らない。
 - 履歴操作は HTTP API と `POST /reset?conversation_id=` のみ。スラッシュコマンドはない。
-- SQLite スキーマは `state.db` v6（`conversations` / `messages` / `events` /
+- SQLite スキーマは `state.db` v8（`conversations` / `messages` / `events` /
   `push_subscriptions` / `conversation_compactions` / `memory_access_stats` /
-  `memory_audit_log`）と `memory_index.db` v1。`messages.message_id` と
+  `memory_audit_log` / `memory_requests` / `memory_batches` /
+  `memory_batch_files` / `memory_batch_audits` / `context_requests`）と
+  `memory_index.db` v1。`messages.message_id` と
   `events.event_id` は UUIDv7 の TEXT で、`SPEAK` の本文は `messages` の
   `origin="proactive"` 行と `source_event_id` で紐づく。
 - 未圧縮メッセージの推定トークン数が `COMPACTION_TRIGGER_TOKENS` を超えると、ターン後
-  処理が古い半分を `CompactionOutput` に要約し、`conversation_compactions` に
-  `summary_text` と `compacted_until_message_id` を保存する。要約は次ターンの
-  `rolling_summary` になり、`daily_digest` は `daily/YYYY-MM-DD.md` へ追記する。
+  処理が古いメッセージを `CompactionOutput` に要約し、`conversation_compactions` に
+  `summary_text` と `compacted_until_message_id` を保存する。保存は `epoch`・既存の
+  透かし・対象メッセージの存在を同一トランザクションで検証し、`/reset` 後に遅れて
+  完了した圧縮は破棄する。要約は次ターンの `rolling_summary` になり、
+  `daily_digest` は `daily/YYYY-MM-DD.md` へ追記する。
 
 ## 駆動手順
 
@@ -57,10 +65,11 @@ wait "$pid"    # 0
 ## Gotchas
 
 - 会話の操作はすべて HTTP API。スラッシュコマンドや対話 CLI は存在しない。
-- `stable_prefix_sha256` は standing memory（`SOUL.md` / `USER.md` / `MEMORY.md`）が
-  変わらなければ、会話ターン進行・日付変更・外部イベント追加・外部ツール呼び出しでは
-  変化しない。記憶抽出が `MEMORY.md` を実際に書き換えたときだけ変わる。
-- スキーマは `state.db` v6 / `memory_index.db` v1。旧バージョンは起動時に拒否される
+- `stable_prefix_sha256` は `GET /context` が返す最後の Main リクエスト時点の値で、
+  standing memory（`SOUL.md` / `USER.md` / `MEMORY.md`）が変わらなければ、会話ターン
+  進行・日付変更・外部イベント追加・外部ツール呼び出しでは変化しない。記憶抽出が
+  `MEMORY.md` を書き換えた場合、その値は次に `/chat` したターンのリクエストから変わる。
+- スキーマは `state.db` v8 / `memory_index.db` v1。旧バージョンは起動時に拒否される
   ため、検証時は新しい `DATA_DIR` を指定する。
 - `POST /reset` はメッセージとイベントを削除し、epoch を進める。Standing memory は
   会話をまたいで共有されるため削除されない。

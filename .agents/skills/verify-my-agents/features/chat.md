@@ -9,8 +9,8 @@
 - 実行には `LLM_MODEL` / `LLM_API_KEY`（既定 `LLM_BASE_URL=https://api.openai.com/v1`）と
   埋め込み設定を使う。`EMBEDDING_MODEL` が無いと起動できない。
 - `surfaced_event_ids` は実際に `event_section` へ描画した未処理 `note` の id だけを返す。
-  5 件・2400 文字を超えて描画しなかった分は `surfaced_at` を付けず、`GET /context` の
-  `omitted_events` に数えて翌ターンへ繰り越す。
+  5 件・2400 文字を超えて描画しなかった分は `surfaced_at` を付けず、そのターンの
+  `GET /context` の `omitted_events` に数えて翌ターンへ繰り越す。
 - `recalled_chunk_ids` は Pre-turn Push で文脈に載せた記憶チャンクの id を返す。
   索引が空なら空配列になる。
 - `conversation_id` は 1〜128 文字で制御文字を含まない。違反は 422

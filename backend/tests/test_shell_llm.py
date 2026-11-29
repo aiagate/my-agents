@@ -3,7 +3,7 @@ import json
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -421,6 +421,7 @@ async def test_chat_toolbox_read_event_and_memory_tools(tmp_path: Path) -> None:
     )
 
     found = await box.read_event("evt_1")
+    assert box.used_untrusted_context is True
     assert found.startswith('<<UNTRUSTED_EVENT nonce="')
     assert "\\u003c/UNTRUSTED_EVENT_\\u003e" in found
     assert "payload_json" not in found
@@ -710,11 +711,21 @@ async def test_llm_chat_history_tools_and_fatal_error(tmp_path: Path) -> None:
         failure_reason="",
         surfaced_at=None,
     )
+    assert isinstance(store.insert_event(event), Ok)
     tainted_ctx = _chat_context(standing, events=(event,))
     tainted = await llm.chat("default", "通常会話", tainted_ctx)
     assert isinstance(tainted, Ok)
     assert len(seen_tools[-1]) == 5
     assert "update_core_memory" not in seen_tools[-1]
+
+    untrusted_summary_ctx = replace(
+        normalized_ctx,
+        rolling_summary="external observation",
+        rolling_summary_trusted=False,
+    )
+    summarized = await llm.chat("default", "hi", untrusted_summary_ctx)
+    assert isinstance(summarized, Ok)
+    assert any("外部観測を含む" in text for text in seen_messages[-1])
 
     index.result = Err(AppError(AppErrorKind.LLM, "index offline topsecret-key"))
     fatal = await llm.chat("default", "search fatal", clean_ctx)
@@ -755,7 +766,23 @@ async def test_llm_chat_history_tools_and_fatal_error(tmp_path: Path) -> None:
     assert isinstance(storage_fatal, Err)
     assert storage_fatal.error.kind is AppErrorKind.STORAGE
 
-    assert [entry.event for entry in logger.entries] == ["chat_completed"] * 5
+    healthy_read_llm = Llm(
+        FunctionModel(call_read_event),
+        store=store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
+        logger=_SpyLogger(),
+        recall_token_budget=88,
+        clock=_now,
+    )
+    successful_read = await healthy_read_llm.chat(
+        "default", "read the event", clean_ctx
+    )
+    assert isinstance(successful_read, Ok)
+    assert successful_read.value.used_untrusted_context is True
+
+    assert [entry.event for entry in logger.entries] == ["chat_completed"] * 6
 
 
 @pytest.mark.anyio
@@ -952,7 +979,7 @@ async def test_llm_evaluate_extract_and_compact_prompts(tmp_path: Path) -> None:
     )
     assert isinstance(compacted_two, Ok)
     assert "prev summary" in prompts[-1]
-    assert "- [user] hi" in prompts[-1]
+    assert "- [user/trusted] hi" in prompts[-1]
     await llm.aclose()
 
 
@@ -1279,3 +1306,33 @@ async def test_llm_from_settings_disables_sdk_retries_and_applies_timeout(
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.anyio
+async def test_chat_toolbox_reports_blocked_memory_reads(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    workspace = _workspace(tmp_path)
+    index = _StubIndex(tmp_path / "data" / "memory_index.db")
+    blocked = AppError(AppErrorKind.STORAGE, "memory rollback failed")
+    workspace.block_reads(blocked)
+    box = ChatToolbox(
+        store,
+        workspace,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=100,
+        clock=_now,
+    )
+
+    assert await box.memory_search("alpha") == (
+        "Memory search failed: memory rollback failed"
+    )
+    assert (await box.memory_list("")).startswith("Could not list memory files:")
+    assert (await box.memory_grep("alpha")).startswith("Could not grep memory files:")
+    assert (await box.memory_read("MEMORY.md")).startswith(
+        "Could not read memory file:"
+    )
+    assert box.fatal_error == blocked
+    workspace.clear_block()
+    assert "- MEMORY.md" in await box.memory_list("")
