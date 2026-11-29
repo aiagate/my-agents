@@ -297,6 +297,14 @@ class CharacterEngine:
                     await self.report_error("character_decision_failed", result.error)
                 else:
                     speech = result.value
+                    if stimulus.kind in {RecordKind.HEARTBEAT, RecordKind.REFLECTION}:
+                        completed = await asyncio.to_thread(
+                            self._store.complete_wakeup, stimulus.record_id
+                        )
+                        if is_err(completed):
+                            await self.report_error(
+                                "reflection_completion_failed", completed.error
+                            )
         finally:
             self._active_work -= 1
             self._publish(self._status())
@@ -478,6 +486,7 @@ class CharacterEngine:
     async def _run_schedule(self) -> None:
         interval = timedelta(seconds=self._settings.heartbeat_interval_seconds)
         next_heartbeat = self._clock()
+        startup = True
         retry_delay = min(1.0, interval.total_seconds())
         while True:
             self._schedule_changed.clear()
@@ -490,7 +499,10 @@ class CharacterEngine:
                 continue
             if heartbeat or (due.value is not None and due.value <= now):
                 saved = await asyncio.to_thread(
-                    self._store.record_wakeup, now, heartbeat=heartbeat
+                    self._store.record_wakeup,
+                    now,
+                    heartbeat=heartbeat,
+                    recover=startup,
                 )
                 if is_err(saved):
                     await self.report_error("reflection_record_failed", saved.error)
@@ -499,6 +511,7 @@ class CharacterEngine:
                 if saved.value is not None:
                     self._enqueue(saved.value)
                 if heartbeat:
+                    startup = False
                     next_heartbeat = now + interval
                 continue
             deadline = min(next_heartbeat, due.value or next_heartbeat)

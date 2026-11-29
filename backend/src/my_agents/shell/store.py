@@ -22,7 +22,7 @@ from my_agents.core.types import (
 )
 from my_agents.shell.push import PushSubscription
 
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 
 _SCHEMA_STATEMENTS = (
     """
@@ -44,7 +44,8 @@ _SCHEMA_STATEMENTS = (
     CREATE TABLE reflections (
         reflection_id TEXT PRIMARY KEY,
         due_at TEXT NOT NULL,
-        topic TEXT NOT NULL
+        topic TEXT NOT NULL,
+        wakeup_id TEXT REFERENCES records(record_id)
     )
     """,
     "CREATE INDEX reflections_due ON reflections(due_at, reflection_id)",
@@ -357,7 +358,7 @@ class Store:
     def schedule(self, due_at: datetime, topic: str) -> Result[None, AppError]:
         def run(connection: sqlite3.Connection) -> None:
             connection.execute(
-                "INSERT INTO reflections VALUES (?, ?, ?)",
+                "INSERT INTO reflections (reflection_id, due_at, topic) VALUES (?, ?, ?)",
                 (str(uuid7()), _stamp(due_at), topic),
             )
 
@@ -366,29 +367,31 @@ class Store:
     def next_reflection(self) -> Result[datetime | None, AppError]:
         def run(connection: sqlite3.Connection) -> datetime | None:
             row = connection.execute(
-                "SELECT due_at FROM reflections ORDER BY due_at LIMIT 1"
+                "SELECT due_at FROM reflections WHERE wakeup_id IS NULL ORDER BY due_at LIMIT 1"
             ).fetchone()
             return None if row is None else datetime.fromisoformat(row["due_at"])
 
         return self._read(run, empty=None)
 
     def record_wakeup(
-        self, now: datetime, *, heartbeat: bool
+        self, now: datetime, *, heartbeat: bool, recover: bool = False
     ) -> Result[Record | None, AppError]:
         def run(connection: sqlite3.Connection) -> Record | None:
             due = connection.execute(
-                "SELECT * FROM reflections WHERE due_at <= ? ORDER BY due_at, reflection_id",
-                (_stamp(now),),
+                "SELECT reflection_id, due_at, topic FROM reflections "
+                "WHERE due_at <= ? AND (? OR wakeup_id IS NULL) ORDER BY due_at, reflection_id",
+                (_stamp(now), recover),
             ).fetchall()
             if not heartbeat and not due:
                 return None
             kind = RecordKind.HEARTBEAT if heartbeat else RecordKind.REFLECTION
             stamp = _stamp(now)
+            wakeup_id = str(uuid7())
             row = connection.execute(
                 "INSERT INTO records (record_id, kind, occurred_at, received_at, source, name, content, data_json) "
                 "VALUES (?, ?, ?, ?, 'runtime', ?, '', ?) RETURNING *",
                 (
-                    str(uuid7()),
+                    wakeup_id,
                     kind.value,
                     stamp,
                     stamp,
@@ -399,8 +402,20 @@ class Store:
                     ),
                 ),
             ).fetchone()
-            connection.execute("DELETE FROM reflections WHERE due_at <= ?", (stamp,))
+            connection.execute(
+                "UPDATE reflections SET wakeup_id = ? "
+                "WHERE due_at <= ? AND (? OR wakeup_id IS NULL)",
+                (wakeup_id, stamp, recover),
+            )
             return _record(row)
+
+        return self._write(run)
+
+    def complete_wakeup(self, wakeup_id: str) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "DELETE FROM reflections WHERE wakeup_id = ?", (wakeup_id,)
+            )
 
         return self._write(run)
 

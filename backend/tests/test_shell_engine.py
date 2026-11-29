@@ -367,6 +367,42 @@ async def test_startup_heartbeat_reconsiders_overdue_reflection_and_periodic_con
 
 
 @pytest.mark.anyio
+async def test_restart_recovers_reflection_interrupted_during_decision(
+    tmp_path: Path,
+) -> None:
+    class InterruptedModel(_Model):
+        async def decide(
+            self, prompt: str, instructions: str, start_tool: StartTool
+        ) -> Result[CharacterDecision, AppError]:
+            await super().decide(prompt, instructions, start_tool)
+            await asyncio.Future()
+            return Ok(CharacterDecision())
+
+    due_at = datetime.now(UTC) - timedelta(minutes=10)
+    topic = "Check how the interview went."
+    assert Store(tmp_path / "state.db").schedule(due_at, topic) == Ok(None)
+
+    interrupted = InterruptedModel()
+    async with _running(tmp_path, interrupted):
+        await _read(interrupted.decisions)
+
+    recovered = _Model()
+    async with _running(tmp_path, recovered) as (engine, _store, _settings):
+        prompt, _instructions = await _read(recovered.decisions)
+        current = prompt.split("Current stimulus:\n")[1]
+        assert '"kind": "heartbeat"' in current
+        assert due_at.isoformat(timespec="microseconds") in current
+        assert topic in current
+        await _read(recovered.memories)
+        assert engine.get_timeline() == Ok(())
+
+    next_startup = _Model()
+    async with _running(tmp_path, next_startup):
+        prompt, _instructions = await _read(next_startup.decisions)
+        assert topic not in prompt.split("Current stimulus:\n")[1]
+
+
+@pytest.mark.anyio
 async def test_reply_failure_can_still_update_memory(tmp_path: Path) -> None:
     class FailingModel(_Model):
         async def decide(
@@ -731,7 +767,7 @@ async def test_startup_reports_memory_initialization_error_and_llm_start_failure
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("fault", ["read", "write", "race"])
+@pytest.mark.parametrize("fault", ["read", "write", "race", "completion"])
 async def test_scheduler_reports_storage_faults_and_handles_already_consumed_reflection(
     tmp_path: Path,
     fault: str,
@@ -757,13 +793,21 @@ async def test_scheduler_reports_storage_faults_and_handles_already_consumed_ref
             return super().next_reflection()
 
         def record_wakeup(
-            self, now: datetime, *, heartbeat: bool
+            self, now: datetime, *, heartbeat: bool, recover: bool = False
         ) -> Result[Record | None, AppError]:
             self.wakeup_attempted = True
             if fault == "write" and not self.fault_reported:
                 self.fault_reported = True
                 return Err(AppError(AppErrorKind.STORAGE, "Cannot record wakeup"))
-            return super().record_wakeup(now, heartbeat=heartbeat and fault != "race")
+            return super().record_wakeup(
+                now, heartbeat=heartbeat and fault != "race", recover=recover
+            )
+
+        def complete_wakeup(self, wakeup_id: str) -> Result[None, AppError]:
+            if fault == "completion" and not self.fault_reported:
+                self.fault_reported = True
+                return Err(AppError(AppErrorKind.STORAGE, "Cannot complete wakeup"))
+            return super().complete_wakeup(wakeup_id)
 
     async with (
         _running(tmp_path, model, store_type=SchedulerStore, interval=0.05) as (
@@ -780,10 +824,13 @@ async def test_scheduler_reports_storage_faults_and_handles_already_consumed_ref
             assert engine.get_timeline() == Ok(())
         else:
             error = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
-            assert error.content == (
-                "Scheduler storage unavailable"
-                if fault == "read"
-                else "Cannot record wakeup"
+            assert (
+                error.content
+                == {
+                    "read": "Scheduler storage unavailable",
+                    "write": "Cannot record wakeup",
+                    "completion": "Cannot complete wakeup",
+                }[fault]
             )
             prompt, _instructions = await _read(model.decisions)
             assert '"kind": "heartbeat"' in prompt
