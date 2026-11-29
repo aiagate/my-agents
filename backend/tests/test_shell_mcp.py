@@ -116,3 +116,30 @@ def test_build_toolsets_isolates_stdio_env_and_disables_instructions() -> None:
     assert http_ts.include_instructions is False
     assert isinstance(http_ts.client.transport, StreamableHttpTransport)
     assert http_ts.client.transport.headers == {"X-Key": "hdr-secret"}
+
+
+def test_parse_webhook_subscription_for_authenticated_https_mcp() -> None:
+    data = {
+        "locations": {
+            "url": "https://mcp.example/mcp",
+            "headers": {"Authorization": "Bearer example"},
+            "events": {
+                "name": "location.recorded",
+                "arguments": {"tid": "IP"},
+                "callback_url": "https://agent.example/mcp/webhooks/locations",
+            },
+        },
+    }
+    parsed = parse_mcp_servers(json.dumps(data))
+    assert isinstance(parsed, Ok)
+    (server,) = parsed.value
+    assert isinstance(server, HttpMcpServer)
+    assert server.events is not None
+    assert server.events.arguments == {"tid": "IP"}
+
+    data["locations"]["url"] = "http://mcp.example/mcp"
+    assert_err(
+        parse_mcp_servers(json.dumps(data)),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="Invalid MCP server 'locations': events require HTTPS and authenticated MCP headers.",
+    )

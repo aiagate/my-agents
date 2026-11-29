@@ -5,7 +5,7 @@ import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass
 from typing import Protocol
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 import httpx2
 from cryptography.hazmat.primitives import hashes, serialization
@@ -42,7 +42,6 @@ class PushSubscription:
 
 @dataclass(frozen=True, slots=True)
 class PushPayload:
-    conversation_id: str
     title: str
     body: str
     url: str
@@ -52,10 +51,9 @@ class PushPayload:
     @classmethod
     def from_notice(cls, notice: ProactiveNotice) -> PushPayload:
         return cls(
-            conversation_id=notice.conversation_id,
             title=notice.speaker_name,
             body=notice.content[:200],
-            url=f"/?c={quote(notice.conversation_id, safe='')}",
+            url="/",
             tag=f"proactive:{notice.event_id}",
             event_id=notice.event_id,
         )
@@ -238,7 +236,6 @@ class WebPushDeliverer:
                 "body": payload.body,
                 "url": payload.url,
                 "tag": payload.tag,
-                "conversation_id": payload.conversation_id,
                 "event_id": payload.event_id,
             },
             ensure_ascii=False,

@@ -186,17 +186,15 @@ def test_push_models_are_immutable_and_build_payload_from_notice() -> None:
     assert subscription.auth.get_secret_value() == "auth-secret"
     assert "auth-secret" not in repr(subscription)
     assert payload == PushPayload(
-        conversation_id="push:demo",
         title="Sora",
         body="x" * 200,
-        url="/?c=push%3Ademo",
+        url="/",
         tag="proactive:evt_99",
         event_id="evt_99",
     )
 
     mutation: str = "mutated"
-    field_name = "conversation_id"
-    for frozen in (subscription, payload):
+    for frozen, field_name in ((subscription, "endpoint"), (payload, "title")):
         with pytest.raises(
             (AttributeError, TypeError), match="cannot assign|read-only"
         ):

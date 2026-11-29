@@ -9,6 +9,8 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    HttpUrl,
+    JsonValue,
     TypeAdapter,
     ValidationError,
     model_validator,
@@ -27,11 +29,26 @@ class StdioMcpServer:
     cwd: Path | None = None
 
 
+class McpEventSubscription(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: Annotated[str, Field(min_length=1)]
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+    callback_url: HttpUrl
+
+    @model_validator(mode="after")
+    def _validate_callback(self) -> Self:
+        if self.callback_url.scheme != "https":
+            raise ValueError("callback_url must use HTTPS.")
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class HttpMcpServer:
     name: str
     url: SecretStr
     headers: tuple[tuple[str, SecretStr], ...] = ()
+    events: McpEventSubscription | None = None
 
 
 type McpServerSpec = StdioMcpServer | HttpMcpServer
@@ -51,6 +68,8 @@ class _ServerInput(BaseModel):
     url: SecretStr | None = None
     headers: dict[str, SecretStr] = Field(default_factory=dict)
 
+    events: McpEventSubscription | None = None
+
     @model_validator(mode="after")
     def _validate_source(self) -> Self:
         if self.url is not None:
@@ -58,7 +77,14 @@ class _ServerInput(BaseModel):
                 raise ValueError("must use either 'url' or 'command'.")
             if not self.url.get_secret_value().startswith(("http://", "https://")):
                 raise ValueError("url must start with http:// or https://.")
+            if self.events is not None and (
+                not self.url.get_secret_value().startswith("https://")
+                or not self.headers
+            ):
+                raise ValueError("events require HTTPS and authenticated MCP headers.")
             return self
+        if self.events is not None:
+            raise ValueError("events require 'url'.")
         if self.headers:
             raise ValueError("headers require 'url'.")
         if not self.command:
@@ -71,6 +97,7 @@ class _ServerInput(BaseModel):
                 name=name,
                 url=self.url,
                 headers=tuple(self.headers.items()),
+                events=self.events,
             )
         return StdioMcpServer(
             name=name,

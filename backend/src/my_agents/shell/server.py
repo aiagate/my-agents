@@ -5,25 +5,21 @@ import re
 from base64 import urlsafe_b64decode
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from http import HTTPStatus
 from os import environ
 from pathlib import Path
-from typing import Annotated, assert_never
+from typing import assert_never
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid7
 
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric import ec
-from flow_res import Result, is_err
+from flow_res import is_err
 from pydantic import (
     BaseModel,
     ConfigDict,
-    Field,
     SecretStr,
-    StrictStr,
     ValidationError,
     field_validator,
 )
@@ -38,11 +34,12 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from my_agents.core.types import (
+    DEFAULT_CONVERSATION_ID,
     AppError,
     AppErrorKind,
     TimelineItem,
+    TimelineKind,
 )
-from my_agents.shell.embeddings import OpenAIEmbeddingProvider
 from my_agents.shell.engine import CharacterEngine
 from my_agents.shell.llm import Llm, static_secrets
 from my_agents.shell.logger import (
@@ -54,7 +51,8 @@ from my_agents.shell.logger import (
     write_stderr,
     write_stdout,
 )
-from my_agents.shell.memory_index import MemoryIndex
+from my_agents.shell.mcp import HttpMcpServer
+from my_agents.shell.mcp_events import McpEventReceiver
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import PushSubscription, WebPushService
 from my_agents.shell.settings import Settings, load_settings
@@ -64,11 +62,11 @@ MAX_BODY_BYTES = 64 * 1024
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 _DEFAULT_SSE_RETRY_MS = 3000
 _DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
+_SSE_REPLAY_BATCH_SIZE = 200
 
 
 _BASE64URL = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_MAX_CONVERSATION_ID = 128
 
 
 def _status_for(kind: AppErrorKind) -> int:
@@ -94,36 +92,15 @@ def _error(error: AppError) -> JSONResponse:
     )
 
 
-def _ok[T](
-    result: Result[T, AppError],
-    status_code: int = HTTPStatus.OK,
-) -> Response:
-    if is_err(result):
-        return _error(result.error)
-    return JSONResponse(_to_json(result.value), status_code=status_code)
-
-
-def _to_json(value: object) -> object:
-    match value:
-        case datetime():
-            return value.isoformat()
-        case StrEnum():
-            return value.value
-        case _ if is_dataclass(value):
-            return {
-                field.name: _to_json(getattr(value, field.name))
-                for field in fields(value)
-            }
-        case list() | tuple() as items:
-            return [_to_json(item) for item in items]
-        case _:
-            return value
-
-
-def _collection[T](name: str, result: Result[tuple[T, ...], AppError]) -> Response:
-    if is_err(result):
-        return _error(result.error)
-    return JSONResponse({name: _to_json(result.value)})
+def _timeline_json(item: TimelineItem) -> dict[str, str | None]:
+    return {
+        "kind": item.kind.value,
+        "content": item.content,
+        "created_at": item.created_at.isoformat(),
+        "item_id": item.item_id,
+        "event_id": item.event_id,
+        "origin": item.origin,
+    }
 
 
 def _cursor(raw: str) -> str:
@@ -140,16 +117,6 @@ def _decode_base64url(value: str) -> bytes:
         return urlsafe_b64decode(value + "=" * (-len(value) % 4))
     except (binascii.Error, ValueError) as exc:
         raise ValueError("invalid base64url") from exc
-
-
-def _valid_conversation_id(value: object) -> str | None:
-    if not isinstance(value, str) or not value:
-        return "default"
-    if len(value) > _MAX_CONVERSATION_ID or any(
-        ord(char) < 0x20 or ord(char) == 0x7F for char in value
-    ):
-        return None
-    return value
 
 
 class _PushKeysInput(BaseModel):
@@ -183,10 +150,6 @@ class _PushSubscriptionInput(BaseModel):
 
     endpoint: str
     keys: _PushKeysInput
-    conversation_id: (
-        Annotated[StrictStr, Field(min_length=1, max_length=_MAX_CONVERSATION_ID)]
-        | None
-    ) = None
 
     @field_validator("endpoint")
     @classmethod
@@ -210,17 +173,6 @@ class _PushSubscriptionInput(BaseModel):
             raise ValueError("endpoint has an invalid port") from exc
         return value
 
-    @field_validator("conversation_id")
-    @classmethod
-    def _validate_conversation_id(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if len(value) > _MAX_CONVERSATION_ID or any(
-            ord(char) < 0x20 or ord(char) == 0x7F for char in value
-        ):
-            raise ValueError("conversation_id is invalid")
-        return value
-
 
 def _push_subscription(raw: dict[str, object]) -> PushSubscription | None:
     try:
@@ -232,12 +184,14 @@ def _push_subscription(raw: dict[str, object]) -> PushSubscription | None:
         p256dh=parsed.keys.p256dh,
         auth=SecretStr(parsed.keys.auth),
         created_at=datetime.now(UTC),
-        conversation_id=parsed.conversation_id,
     )
 
 
 def _sse(item: TimelineItem, *, include_id: bool = True) -> str:
-    data = f"data: {json.dumps(_to_json(item), ensure_ascii=False)}\n\n"
+    payload = _timeline_json(item)
+    if item.kind is TimelineKind.ERROR and not item.item_id:
+        payload["item_id"] = str(uuid7())
+    data = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
     if not include_id:
         return data
     return f"id: {item.item_id}\n{data}"
@@ -275,26 +229,14 @@ async def _body(request: Request) -> dict[str, object] | JSONResponse:
     return parsed
 
 
-def _conversation(raw: dict[str, object]) -> str | None:
-    return _valid_conversation_id(raw.get("conversation_id", "default"))
-
-
-def _invalid_conversation() -> JSONResponse:
-    return JSONResponse(
-        {"error": "invalid_conversation_id"},
-        status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
-    )
-
-
 async def _stream(
     engine: CharacterEngine,
-    conversation_id: str,
     after_id: str | None,
     *,
     keepalive_seconds: float = _DEFAULT_SSE_KEEPALIVE_SECONDS,
     retry_ms: int = _DEFAULT_SSE_RETRY_MS,
 ) -> AsyncGenerator[str]:
-    subscription = engine.subscribe(conversation_id)
+    subscription = engine.subscribe()
     pending: asyncio.Task[TimelineItem] | None = asyncio.create_task(
         anext(subscription)
     )
@@ -303,18 +245,31 @@ async def _stream(
     try:
         yield f"retry: {retry_ms}\n\n"
         if after_id is not None:
-            replayed = await asyncio.to_thread(
-                engine.get_timeline,
-                conversation_id,
-                limit=200,
-                after_id=after_id,
-            )
-            if not is_err(replayed):
+            while True:
+                replayed = await asyncio.to_thread(
+                    engine.get_timeline,
+                    limit=_SSE_REPLAY_BATCH_SIZE,
+                    after_id=last_id,
+                )
+                if is_err(replayed):
+                    yield _sse(
+                        TimelineItem(
+                            TimelineKind.ERROR,
+                            DEFAULT_CONVERSATION_ID,
+                            replayed.error.message,
+                            datetime.now(UTC),
+                            item_id=str(uuid7()),
+                        ),
+                        include_id=False,
+                    )
+                    return
                 for item in replayed.value:
                     if item.item_id > last_id:
                         last_id = item.item_id
                     replayed_ids.add(item.item_id)
                     yield _sse(item)
+                if len(replayed.value) < _SSE_REPLAY_BATCH_SIZE:
+                    break
         while True:
             if pending is None:
                 pending = asyncio.create_task(anext(subscription))
@@ -330,6 +285,9 @@ async def _stream(
                 item = current.result()
             except StopAsyncIteration:
                 return
+            if item.kind is TimelineKind.STATUS or not item.item_id:
+                yield _sse(item, include_id=False)
+                continue
             if after_id is None:
                 yield _sse(item)
                 continue
@@ -357,22 +315,13 @@ def create_app(
     push: WebPushService,
     *,
     web_dist_dir: Path | None = None,
+    mcp_receivers: Mapping[str, McpEventReceiver] | None = None,
     sse_keepalive_seconds: float = _DEFAULT_SSE_KEEPALIVE_SECONDS,
 ) -> Starlette:
+    receivers = dict(mcp_receivers or {})
+
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse({"status": "ok", "service": "my-agents"})
-
-    async def ingest(request: Request) -> Response:
-        raw = await _body(request)
-        if isinstance(raw, JSONResponse):
-            return raw
-        body = dict(raw)
-        conversation_id = _conversation(body)
-        if conversation_id is None:
-            return _invalid_conversation()
-        body.pop("conversation_id", None)
-        result = await engine.ingest_event(conversation_id, body)
-        return _ok(result, status_code=HTTPStatus.ACCEPTED)
 
     async def chat(request: Request) -> Response:
         raw = await _body(request)
@@ -381,18 +330,14 @@ def create_app(
         message = raw.get("message")
         if not isinstance(message, str):
             return JSONResponse({"error": "message_required"}, status_code=422)
-        conversation_id = _conversation(raw)
-        if conversation_id is None:
-            return _invalid_conversation()
-        result = await engine.submit_message(conversation_id, message)
-        return _ok(result)
+        result = await engine.submit_message(message)
+        if is_err(result):
+            return _error(result.error)
+        return JSONResponse(
+            {"message_id": result.value.message_id}, status_code=HTTPStatus.ACCEPTED
+        )
 
     async def stream(request: Request) -> Response:
-        conversation_id = _valid_conversation_id(
-            request.query_params.get("conversation_id", "default")
-        )
-        if conversation_id is None:
-            return _invalid_conversation()
         raw_cursor = request.query_params.get("since")
         if raw_cursor is None:
             raw_cursor = request.headers.get("last-event-id")
@@ -405,7 +350,6 @@ def create_app(
         return StreamingResponse(
             _stream(
                 engine,
-                conversation_id,
                 after_id,
                 keepalive_seconds=sse_keepalive_seconds,
             ),
@@ -418,76 +362,13 @@ def create_app(
             limit = int(request.query_params.get("limit", "50"))
         except ValueError:
             return JSONResponse({"error": "invalid_limit"}, status_code=400)
-        conversation_id = _valid_conversation_id(
-            request.query_params.get("conversation_id", "default")
-        )
-        if conversation_id is None:
-            return _invalid_conversation()
         result = await asyncio.to_thread(
             engine.get_timeline,
-            conversation_id,
             limit=limit,
         )
-        return _collection("items", result)
-
-    async def conversations(request: Request) -> Response:
-        try:
-            limit = int(request.query_params.get("limit", "100"))
-        except ValueError:
-            return JSONResponse({"error": "invalid_limit"}, status_code=400)
-        result = await asyncio.to_thread(engine.list_conversations, limit=limit)
-        return _collection("conversations", result)
-
-    async def context(request: Request) -> Response:
-        conversation_id = _valid_conversation_id(
-            request.query_params.get("conversation_id", "default")
-        )
-        if conversation_id is None:
-            return _invalid_conversation()
-        result = await engine.context_snapshot(conversation_id)
-        return _ok(result)
-
-    async def event_detail(request: Request) -> Response:
-        event_id = request.path_params["event_id"]
-        result = await asyncio.to_thread(engine.get_event, event_id)
         if is_err(result):
             return _error(result.error)
-        if result.value is None:
-            return JSONResponse({"error": "not_found"}, status_code=404)
-        return JSONResponse(_to_json(result.value))
-
-    async def memory(_request: Request) -> Response:
-        result = await asyncio.to_thread(engine.get_memory_snapshot)
-        return _ok(result)
-
-    async def memory_reindex(request: Request) -> Response:
-        guarded = await _guard(request)
-        if isinstance(guarded, JSONResponse):
-            return guarded
-        result = await engine.reindex_memory()
-        return _ok(result)
-
-    async def memory_audit(request: Request) -> Response:
-        try:
-            limit = int(request.query_params.get("limit", "50"))
-        except ValueError:
-            return JSONResponse({"error": "invalid_limit"}, status_code=400)
-        result = await asyncio.to_thread(engine.list_memory_audit, limit=limit)
-        return _collection("items", result)
-
-    async def reset(request: Request) -> Response:
-        guarded = await _guard(request)
-        if isinstance(guarded, JSONResponse):
-            return guarded
-        conversation_id = _valid_conversation_id(
-            request.query_params.get("conversation_id", "default")
-        )
-        if conversation_id is None:
-            return _invalid_conversation()
-        result = await asyncio.to_thread(engine.reset_conversation, conversation_id)
-        if is_err(result):
-            return _error(result.error)
-        return JSONResponse({"deleted_messages": result.value})
+        return JSONResponse({"items": [_timeline_json(item) for item in result.value]})
 
     async def vapid_public_key(_request: Request) -> JSONResponse:
         return JSONResponse({"public_key": push.public_key})
@@ -541,6 +422,29 @@ def create_app(
             status_code=HTTPStatus.NOT_FOUND,
         )
 
+    async def mcp_webhook(request: Request) -> Response:
+        receiver = receivers.get(request.path_params["server_name"])
+        if receiver is None:
+            return JSONResponse({"error": "not_found"}, status_code=404)
+        body = await _guard(request)
+        if isinstance(body, JSONResponse):
+            return body
+        return await receiver.receive(request, body)
+
+    async def run_receiver(name: str, receiver: McpEventReceiver) -> None:
+        try:
+            await receiver.run()
+        except Exception as exc:
+            await engine.report_error(
+                "mcp_subscription_failed",
+                AppError(
+                    AppErrorKind.LLM,
+                    receiver.redact(
+                        f"MCP Events subscription for {name} failed: {exc}"
+                    ),
+                ),
+            )
+
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncGenerator[None]:
         started = await engine.start()
@@ -550,25 +454,25 @@ def create_app(
             )
             await engine.aclose()
             raise RuntimeError(started.error.message)
+        tasks = [
+            asyncio.create_task(run_receiver(name, receiver))
+            for name, receiver in receivers.items()
+        ]
         try:
             yield
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await engine.aclose()
 
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
-        Route("/events", ingest, methods=["POST"]),
         Route("/chat", chat, methods=["POST"]),
         Route("/stream", stream, methods=["GET"]),
         Route("/timeline", timeline, methods=["GET"]),
-        Route("/conversations", conversations, methods=["GET"]),
-        Route("/context", context, methods=["GET"]),
-        Route("/events/{event_id}", event_detail, methods=["GET"]),
-        Route("/memory", memory, methods=["GET"]),
-        Route("/memory/reindex", memory_reindex, methods=["POST"]),
-        Route("/memory/audit", memory_audit, methods=["GET"]),
-        Route("/reset", reset, methods=["POST"]),
+        Route("/mcp/webhooks/{server_name}", mcp_webhook, methods=["POST"]),
         Route("/push/vapid-public-key", vapid_public_key, methods=["GET"]),
         Route("/push/subscriptions", subscribe_push, methods=["POST"]),
         Route("/push/subscriptions", unsubscribe_push, methods=["DELETE"]),
@@ -608,9 +512,12 @@ def serve(
     port: int,
     *,
     web_dist_dir: Path | None = None,
+    mcp_receivers: Mapping[str, McpEventReceiver] | None = None,
 ) -> None:
     uvicorn.run(
-        create_app(engine, push, web_dist_dir=web_dist_dir),
+        create_app(
+            engine, push, web_dist_dir=web_dist_dir, mcp_receivers=mcp_receivers
+        ),
         host=host,
         port=port,
         log_level="warning",
@@ -646,7 +553,10 @@ def _runtime(
     *,
     base_env: Mapping[str, str],
     redactions: Sequence[SecretStr] = (),
-) -> tuple[CharacterEngine, WebPushService]:
+) -> tuple[CharacterEngine, WebPushService, dict[str, McpEventReceiver]]:
+    servers = settings.mcp_servers
+    if is_err(servers):
+        raise RuntimeError(servers.error.message)
     store = Store(settings.db_path)
     workspace = MemoryWorkspace(settings.memory_dir)
     initialized = workspace.ensure_initialized()
@@ -655,16 +565,10 @@ def _runtime(
     standing = workspace.read_standing()
     if is_err(standing):
         raise RuntimeError(standing.error.message)
-    memory_index = MemoryIndex(settings.memory_index_path)
-    embeddings = OpenAIEmbeddingProvider.from_settings(settings, redactions=redactions)
-    if is_err(embeddings):
-        raise RuntimeError(embeddings.error.message)
     llm = Llm.from_settings(
         settings,
         store=store,
         workspace=workspace,
-        memory_index=memory_index,
-        embeddings=embeddings.value,
         logger=logger,
         base_env=base_env,
     )
@@ -676,15 +580,20 @@ def _runtime(
     engine = CharacterEngine(
         store,
         workspace,
-        memory_index,
-        embeddings.value,
         llm.value,
         settings,
         logger,
         proactive_channel=push.value.channel,
         redactions=redactions,
     )
-    return engine, push.value
+    receivers = {
+        server.name: McpEventReceiver(
+            server, server.events, engine.ingest_observation, engine.report_error
+        )
+        for server in servers.value
+        if isinstance(server, HttpMcpServer) and server.events is not None
+    }
+    return engine, push.value, receivers
 
 
 def run_server(
@@ -700,15 +609,12 @@ def run_server(
         return 1
     settings = loaded.value
     redactions = static_secrets(settings)
-    resolved_embedding_key = settings.resolved_embedding_api_key
-    if resolved_embedding_key is not None:
-        redactions = (*redactions, resolved_embedding_key)
     logger = _try_logger(settings.log_path, write_error, redactions=redactions)
     if logger is None:
         return 1
     try:
         try:
-            engine, push = _runtime(
+            engine, push, receivers = _runtime(
                 settings,
                 logger,
                 base_env=resolved_env,
@@ -726,6 +632,7 @@ def run_server(
             settings.server_host,
             settings.server_port,
             web_dist_dir=_web_dist_dir(settings),
+            mcp_receivers=receivers,
         )
         return 0
     finally:
