@@ -97,6 +97,7 @@ async def _running(
     interval: float = 900,
     store_type: type[Store] = Store,
     budget: int = 16000,
+    clock: Callable[[], datetime] | None = None,
 ) -> AsyncGenerator[tuple[CharacterEngine, Store, Settings]]:
     settings = Settings(
         data_dir=tmp_path,
@@ -106,7 +107,13 @@ async def _running(
     store = store_type(settings.db_path)
     workspace = MemoryWorkspace(settings.memory_dir)
     engine = CharacterEngine(
-        store, workspace, model, settings, NOOP_LOGGER, proactive_channel=push
+        store,
+        workspace,
+        model,
+        settings,
+        NOOP_LOGGER,
+        proactive_channel=push,
+        clock=clock,
     )
     assert await engine.start() == Ok(None)
     try:
@@ -878,3 +885,93 @@ async def test_restart_before_due_keeps_reflection_pending_until_its_time(
         assert topic in reflection
         assert '"kind": "reflection"' in reflection.split("Current stimulus:\n")[1]
         assert reopened.next_reflection() == Ok(None)
+
+
+class _PendingJudgment(_Model):
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self.message = message
+        self.pending = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def decide(
+        self, prompt: str, instructions: str, start_tool: StartTool
+    ) -> Result[CharacterDecision, AppError]:
+        current = prompt.split("Current stimulus:\n")[1]
+        if self.message in current:
+            self.pending.set()
+            await self.release.wait()
+        return await super().decide(prompt, instructions, start_tool)
+
+
+@pytest.mark.anyio
+async def test_kyoto_correction_during_pending_llm_judgment(tmp_path: Path) -> None:
+    model = _PendingJudgment("Tokyo forecast?")
+    model.decision = lambda stimulus, _tool: CharacterDecision(
+        speech="Kyoto forecast, understood." if "I meant Kyoto." in stimulus else None
+    )
+    async with (
+        _running(tmp_path, model) as (engine, _store, _settings),
+        aclosing(engine.subscribe()) as stream,
+    ):
+        await _read(model.decisions)
+        assert isinstance(await engine.submit_message("Tokyo forecast?"), Ok)
+        await asyncio.wait_for(model.pending.wait(), timeout=3)
+        assert isinstance(await engine.submit_message("I meant Kyoto."), Ok)
+        timeline = engine.get_timeline()
+        assert isinstance(timeline, Ok)
+        assert any(item.content == "I meant Kyoto." for item in timeline.value)
+        model.release.set()
+        async with asyncio.timeout(3):
+            while True:
+                prompt, _ = await model.decisions.get()
+                if "Kyoto" in prompt.split("Current stimulus:\n")[1]:
+                    break
+        assert "I meant Kyoto." in prompt
+        assert "Tokyo forecast?" in prompt
+        await _until(stream, lambda item: item.content == "Kyoto forecast, understood.")
+
+
+@pytest.mark.anyio
+async def test_restart_recovers_due_reflection_before_its_judgment(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 11, 30, 9, tzinfo=UTC)
+    due = now + timedelta(milliseconds=100)
+    topic = "Revisit the interview."
+    model = _PendingJudgment("Hold this judgment.")
+    model.decision = lambda stimulus, _tool: CharacterDecision(
+        reflection=ReflectionRequest(due_at=due, topic=topic)
+        if "Plan a reflection." in stimulus
+        else None
+    )
+
+    def clock() -> datetime:
+        return now
+
+    async with _running(tmp_path, model, clock=clock) as (engine, store, _settings):
+        await _read(model.decisions)
+        assert isinstance(await engine.submit_message("Plan a reflection."), Ok)
+        assert isinstance(await engine.submit_message("Hold this judgment."), Ok)
+        await asyncio.wait_for(model.pending.wait(), timeout=3)
+        assert store.next_reflection() == Ok(due)
+        now = due + timedelta(seconds=1)
+        async with asyncio.timeout(3):
+            while True:
+                records = store.recent_records(limit=20)
+                assert isinstance(records, Ok)
+                if any(
+                    record.kind is RecordKind.REFLECTION for record in records.value
+                ):
+                    break
+                await asyncio.sleep(0.01)
+        assert model.decisions.qsize() == 1
+        assert "Plan a reflection." in (await _read(model.decisions))[0]
+
+    restarted = _Model()
+    async with _running(tmp_path, restarted, clock=clock):
+        prompt, _ = await _read(restarted.decisions)
+        current = prompt.split("Current stimulus:\n")[1]
+        assert '"kind": "heartbeat"' in current
+        assert topic in current, current
+        assert due.isoformat(timespec="microseconds") in current, current

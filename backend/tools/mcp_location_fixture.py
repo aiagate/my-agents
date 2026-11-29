@@ -37,6 +37,7 @@ class Subscribe(RequestParams):
     name: str
     arguments: dict[str, JsonValue]
     delivery: Delivery
+    cursor: str | None = None
 
 
 def send_webhook(
@@ -157,9 +158,14 @@ def issue_fixture_certificate(root: Path) -> tuple[Path, Path]:
 
 @contextmanager
 def location_fixture(
-    root: Path, callback_port: int, started: Event, release: Event
+    root: Path,
+    callback_port: int,
+    started: Event,
+    release: Event,
+    *,
+    extension: LocationEvents | None = None,
 ) -> Generator[tuple[int, LocationEvents, Path]]:
-    extension = LocationEvents(callback_port)
+    extension = extension or LocationEvents(callback_port)
     verifier = StaticTokenVerifier(
         {LOCATION_AUTHORIZATION.removeprefix("Bearer "): {"client_id": "my-agents"}}
     )
