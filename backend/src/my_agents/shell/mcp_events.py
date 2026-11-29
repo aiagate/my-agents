@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import json
 import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Literal
 
 from fastmcp import Client
@@ -31,6 +33,7 @@ from my_agents.core.types import (
     redact_secrets,
 )
 from my_agents.shell.mcp import HttpMcpServer, McpEventSubscription
+from my_agents.shell.store import Store
 
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 
@@ -103,17 +106,31 @@ class McpEventReceiver:
         subscription: McpEventSubscription,
         ingest: ObservationSink,
         report_error: Callable[[str, AppError], Awaitable[None]],
+        *,
+        store: Store,
     ) -> None:
         self._server = server
         self._subscription = subscription
         self._ingest = ingest
         self._report_error = report_error
+        self._store = store
+        self._subscription_key = sha256(
+            json.dumps(
+                [
+                    server.name,
+                    server.url.get_secret_value(),
+                    subscription.model_dump(mode="json"),
+                ],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
         self._secret = SecretStr(
             "whsec_" + base64.b64encode(secrets.token_bytes(32)).decode()
         )
         self._webhook = Webhook(self._secret.get_secret_value())
         self._id: str | None = None
         self._cursor: str | None = None
+        self._cursor_revision = 0
         self._lock = asyncio.Lock()
         self._seen: dict[tuple[str, str], float] = {}
         self._terminated = asyncio.Event()
@@ -132,7 +149,25 @@ class McpEventReceiver:
             ),
         )
 
+    async def _set_cursor(self, cursor: str | None) -> Result[None, AppError]:
+        result = await asyncio.to_thread(
+            self._store.save_mcp_event_cursor, self._subscription_key, cursor
+        )
+        if not is_err(result):
+            self._cursor = cursor
+            self._cursor_revision += 1
+        return result
+
     async def run(self, *, transport: StreamableHttpTransport | None = None) -> None:
+        if self._terminated.is_set():
+            return
+        async with self._lock:
+            saved = await asyncio.to_thread(
+                self._store.mcp_event_cursor, self._subscription_key
+            )
+            if is_err(saved):
+                raise RuntimeError(saved.error.message)
+            self._cursor = saved.value
         transport = transport or StreamableHttpTransport(
             self._server.url.get_secret_value(),
             headers={
@@ -140,7 +175,7 @@ class McpEventReceiver:
             },
         )
         async with Client(
-            transport, extensions=[advertise(EVENTS_EXTENSION)]
+            transport, timeout=30.0, extensions=[advertise(EVENTS_EXTENSION)]
         ) as client:
             discovery = await client.session.discover()
             if EVENTS_EXTENSION not in (discovery.capabilities.extensions or {}):
@@ -166,7 +201,7 @@ class McpEventReceiver:
                         "Configured MCP event does not offer webhook delivery."
                     )
             while True:
-                previous_cursor = self._cursor
+                cursor_revision = self._cursor_revision
                 result = await client.session.send_request(
                     _SubscribeRequest(
                         params={
@@ -177,16 +212,19 @@ class McpEventReceiver:
                                 "url": str(self._subscription.callback_url),
                                 "secret": self._secret.get_secret_value(),
                             },
-                            "cursor": previous_cursor,
+                            "cursor": self._cursor,
                         },
                     ),
                     _Subscription,
                 )
-                if self._terminated.is_set():
-                    return
-                self._id = result.id
-                if self._cursor == previous_cursor:
-                    self._cursor = result.cursor
+                async with self._lock:
+                    if self._terminated.is_set():
+                        return
+                    self._id = result.id
+                    if self._cursor_revision == cursor_revision:
+                        saved_cursor = await self._set_cursor(result.cursor)
+                        if is_err(saved_cursor):
+                            raise RuntimeError(saved_cursor.error.message)
                 if result.truncated:
                     await self._report(
                         "mcp_event_gap", "the provider cannot replay all events."
@@ -239,9 +277,12 @@ class McpEventReceiver:
                 )
                 if is_err(result):
                     return Response(status_code=503)
-                self._cursor = delivery.cursor
+                # A replay after a crash between the writes is deduplicated by eventId.
+                if is_err(await self._set_cursor(delivery.cursor)):
+                    return Response(status_code=503)
             elif isinstance(delivery, _Gap):
-                self._cursor = delivery.cursor
+                if is_err(await self._set_cursor(delivery.cursor)):
+                    return Response(status_code=503)
                 await self._report(
                     "mcp_event_gap", "the provider cannot replay all events."
                 )

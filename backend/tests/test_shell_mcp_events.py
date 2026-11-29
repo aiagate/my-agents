@@ -2,6 +2,8 @@ import asyncio
 import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -22,6 +24,7 @@ from starlette.types import ASGIApp
 from my_agents.core.types import AppError, AppErrorKind, EventReceipt, EventStatus
 from my_agents.shell.mcp import HttpMcpServer, McpEventSubscription
 from my_agents.shell.mcp_events import EVENTS_EXTENSION, McpEventReceiver
+from my_agents.shell.store import Store
 
 
 class Delivery(RequestParams):
@@ -72,6 +75,8 @@ class MockLocationEvents(ServerExtension):
         self.available = True
         self.expiring = True
         self.refresh_gate: asyncio.Event | None = None
+        self.expire_refresh = False
+        self.gap_after_refresh = False
 
     def methods(self) -> tuple[MethodBinding, ...]:
         return (
@@ -121,12 +126,16 @@ class MockLocationEvents(ServerExtension):
         self.subscribed.put_nowait(params)
         if not first and self.refresh_gate is not None:
             await self.refresh_gate.wait()
+        expires = first or self.expire_refresh
+        if not first:
+            self.expire_refresh = False
+        gap = self.gap_after_refresh and not expires
         return {
             "resultType": "complete",
             "id": "sub_location",
-            "refreshBefore": datetime.now(UTC).isoformat() if first else None,
-            "cursor": "begin" if first else "refreshed",
-            "truncated": first,
+            "refreshBefore": datetime.now(UTC).isoformat() if expires else None,
+            "cursor": "begin" if first else ("after-quiet-gap" if gap else "refreshed"),
+            "truncated": first or gap,
         }
 
 
@@ -163,13 +172,17 @@ def mock_transport(app: ASGIApp) -> StreamableHttpTransport:
 @pytest.mark.parametrize("terminate_during_refresh", [False, True])
 async def test_signed_events_and_unnotified_mcp_history(
     terminate_during_refresh: bool,
+    tmp_path: Path,
 ) -> None:
     observed: list[tuple[str, str, str, datetime, Mapping[str, JsonValue]]] = []
     errors: list[tuple[str, AppError]] = []
     fail_ingest = False
+    refresh_applied = asyncio.Event()
 
     async def report_error(event: str, error: AppError) -> None:
         errors.append((event, error))
+        if event == "mcp_event_gap" and len(errors) == 3:
+            refresh_applied.set()
 
     async def ingest(
         source: str,
@@ -188,11 +201,14 @@ async def test_signed_events_and_unnotified_mcp_history(
         arguments={"tid": "IP"},
         callback_url=HttpUrl("https://agent.example/hooks/location"),
     )
+    source = HttpMcpServer("location", SecretStr("https://mock.example/mcp"))
+    db_path = tmp_path / "character.sqlite"
     receiver = McpEventReceiver(
-        HttpMcpServer("location", SecretStr("https://mock.example/mcp")),
+        source,
         subscription,
         ingest,
         report_error,
+        store=Store(db_path),
     )
 
     async def receive(request: HttpRequest) -> Response:
@@ -205,8 +221,10 @@ async def test_signed_events_and_unnotified_mcp_history(
         transport=httpx2.ASGITransport(app=callback_app)
     ) as callback:
         extension = MockLocationEvents(callback)
-        if terminate_during_refresh:
-            extension.refresh_gate = asyncio.Event()
+        refresh_gate = asyncio.Event()
+        extension.refresh_gate = refresh_gate
+        extension.expire_refresh = not terminate_during_refresh
+        extension.gap_after_refresh = not terminate_during_refresh
         server = FastMCP("mock-location")
         server.add_extension(extension)
         server.tool(movement_history)
@@ -299,6 +317,24 @@ async def test_signed_events_and_unnotified_mcp_history(
                     {"type": "gap", "cursor": "after-gap"},
                 )
                 assert gap.status_code == 204
+                if not terminate_during_refresh:
+                    after_gap = await deliver(
+                        callback,
+                        delivery,
+                        "msg_location_after_gap",
+                        {
+                            **payload,
+                            "eventId": "upstream-3",
+                            "cursor": "after-occurrence",
+                        },
+                    )
+                    assert after_gap.status_code == 204
+                    refresh_gate.set()
+                    next_refresh = await asyncio.wait_for(
+                        extension.subscribed.get(), timeout=3
+                    )
+                    assert next_refresh.cursor == "after-occurrence"
+                    await asyncio.wait_for(refresh_applied.wait(), timeout=3)
                 termination: dict[str, JsonValue] = {
                     "type": "terminated",
                     "error": {"code": -32024, "message": "Access revoked"},
@@ -312,9 +348,10 @@ async def test_signed_events_and_unnotified_mcp_history(
                 )
                 assert repeated_end.status_code == 410
                 assert repeated_end.content == b""
-                if extension.refresh_gate is not None:
-                    extension.refresh_gate.set()
+                refresh_gate.set()
                 await asyncio.wait_for(task, timeout=3)
+                await asyncio.wait_for(receiver.run(transport=mock_transport(app)), 3)
+                assert extension.subscribed.empty()
                 assert [
                     (event, error.kind, error.message) for event, error in errors
                 ] == [
@@ -322,6 +359,17 @@ async def test_signed_events_and_unnotified_mcp_history(
                         "mcp_event_gap",
                         AppErrorKind.LLM,
                         "MCP Events subscription for location: the provider cannot replay all events.",
+                    ),
+                    *(
+                        [
+                            (
+                                "mcp_event_gap",
+                                AppErrorKind.LLM,
+                                "MCP Events subscription for location: the provider cannot replay all events.",
+                            )
+                        ]
+                        if not terminate_during_refresh
+                        else []
                     ),
                     (
                         "mcp_event_gap",
@@ -334,6 +382,14 @@ async def test_signed_events_and_unnotified_mcp_history(
                         "MCP Events subscription for location: Access revoked",
                     ),
                 ]
+                receiver = McpEventReceiver(
+                    source, subscription, ingest, report_error, store=Store(db_path)
+                )
+                task = asyncio.create_task(receiver.run(transport=mock_transport(app)))
+                resumed = await asyncio.wait_for(extension.subscribed.get(), timeout=3)
+                assert resumed.cursor == (
+                    "after-gap" if terminate_during_refresh else "after-quiet-gap"
+                )
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -348,7 +404,7 @@ async def test_signed_events_and_unnotified_mcp_history(
     ],
 )
 async def test_subscription_requires_advertised_webhooks(
-    advertised: bool, message: str
+    advertised: bool, message: str, tmp_path: Path
 ) -> None:
     async def ingest(
         _source: str,
@@ -371,6 +427,7 @@ async def test_subscription_requires_advertised_webhooks(
         subscription,
         ingest,
         report_error,
+        store=Store(tmp_path / "character.sqlite"),
     )
     async with httpx2.AsyncClient() as callback:
         provider = FastMCP("mock-location")
@@ -382,3 +439,87 @@ async def test_subscription_requires_advertised_webhooks(
         async with app.lifespan(app):
             with pytest.raises(RuntimeError, match=message):
                 await receiver.run(transport=mock_transport(app))
+
+
+@pytest.mark.anyio
+async def test_subscription_and_webhook_report_cursor_storage_failure(
+    tmp_path: Path,
+) -> None:
+    database = Store(tmp_path / "character.sqlite")
+    storage_error = AppError(AppErrorKind.STORAGE, "cannot save cursor")
+    observed: list[str] = []
+
+    async def ingest(
+        _source: str,
+        event_id: str,
+        _name: str,
+        _timestamp: datetime,
+        _data: Mapping[str, JsonValue],
+    ) -> Result[EventReceipt, AppError]:
+        observed.append(event_id)
+        return Ok(EventReceipt(event_id, False, EventStatus.RECEIVED))
+
+    async def report_error(_event: str, _error: AppError) -> None:
+        raise AssertionError("The provider must retry the unacknowledged delivery")
+
+    receiver = McpEventReceiver(
+        HttpMcpServer("location", SecretStr("https://mock.example/mcp")),
+        McpEventSubscription(
+            name="location.recorded",
+            arguments={"tid": "IP"},
+            callback_url=HttpUrl("https://agent.example/hooks/location"),
+        ),
+        ingest,
+        report_error,
+        store=database,
+    )
+
+    with (
+        patch.object(database, "mcp_event_cursor", return_value=Err(storage_error)),
+        pytest.raises(RuntimeError, match="cannot save cursor"),
+    ):
+        await receiver.run()
+
+    async def receive(request: HttpRequest) -> Response:
+        return await receiver.receive(request, await request.body())
+
+    callback_app = Starlette(
+        routes=[Route("/hooks/location", receive, methods=["POST"])]
+    )
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=callback_app)
+    ) as callback:
+        extension = MockLocationEvents(callback)
+        server = FastMCP("mock-location")
+        server.add_extension(extension)
+        app = server.http_app(stateless_http=True, json_response=True)
+        async with app.lifespan(app):
+            with patch.object(
+                database, "save_mcp_event_cursor", return_value=Err(storage_error)
+            ):
+                with pytest.raises(RuntimeError, match="cannot save cursor"):
+                    await receiver.run(transport=mock_transport(app))
+                subscribe = extension.subscribed.get_nowait()
+                gap = await deliver(
+                    callback,
+                    subscribe.delivery,
+                    "msg_gap_example",
+                    {"type": "gap", "cursor": "after-gap"},
+                )
+                assert gap.status_code == 503
+                assert gap.content == b""
+                occurrence = await deliver(
+                    callback,
+                    subscribe.delivery,
+                    "msg_location_example",
+                    {
+                        "eventId": "upstream-1",
+                        "name": "location.recorded",
+                        "timestamp": "2026-11-30T01:00:00Z",
+                        "data": {"tid": "IP"},
+                        "cursor": "after-occurrence",
+                    },
+                )
+                assert occurrence.status_code == 503
+                assert occurrence.content == b""
+                assert observed == ["upstream-1"]

@@ -432,18 +432,24 @@ def create_app(
         return await receiver.receive(request, body)
 
     async def run_receiver(name: str, receiver: McpEventReceiver) -> None:
-        try:
-            await receiver.run()
-        except Exception as exc:
-            await engine.report_error(
-                "mcp_subscription_failed",
-                AppError(
-                    AppErrorKind.LLM,
-                    receiver.redact(
-                        f"MCP Events subscription for {name} failed: {exc}"
+        delay = 1.0
+        while True:
+            try:
+                await receiver.run()
+            except Exception as exc:
+                await engine.report_error(
+                    "mcp_subscription_failed",
+                    AppError(
+                        AppErrorKind.LLM,
+                        receiver.redact(
+                            f"MCP Events subscription for {name} failed: {exc}"
+                        ),
                     ),
-                ),
-            )
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60.0)
+            else:
+                return
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncGenerator[None]:
@@ -588,7 +594,11 @@ def _runtime(
     )
     receivers = {
         server.name: McpEventReceiver(
-            server, server.events, engine.ingest_observation, engine.report_error
+            server,
+            server.events,
+            engine.ingest_observation,
+            engine.report_error,
+            store=store,
         )
         for server in servers.value
         if isinstance(server, HttpMcpServer) and server.events is not None

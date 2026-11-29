@@ -390,7 +390,7 @@ def test_decision_error_is_reported_after_acceptance(tmp_path: Path) -> None:
 def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
     tmp_path: Path,
 ) -> None:
-    engine, push, _store, _llm, _logger = _build_engine(tmp_path)
+    engine, push, store, _llm, _logger = _build_engine(tmp_path)
     receiver = McpEventReceiver(
         HttpMcpServer("location", SecretStr("https://location.example/mcp")),
         McpEventSubscription(
@@ -399,10 +399,18 @@ def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
         ),
         engine.ingest_observation,
         engine.report_error,
+        store=store,
     )
     app = create_app(engine, push, mcp_receivers={"location": receiver})
+    retried = Event()
+
+    async def recovered() -> None:
+        retried.set()
+
     with (
-        patch.object(receiver, "run", side_effect=RuntimeError("provider unavailable")),
+        patch.object(
+            receiver, "run", side_effect=RuntimeError("provider unavailable")
+        ) as run,
         TestClient(app) as client,
     ):
         assert client.post("/mcp/webhooks/unknown").status_code == HTTPStatus.NOT_FOUND
@@ -424,6 +432,8 @@ def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
             error["content"]
             == "MCP Events subscription for location failed: provider unavailable"
         )
+        run.side_effect = recovered
+        assert retried.wait(timeout=3)
 
 
 def test_lifespan_start_failure_logs_and_serve_delegates_to_uvicorn(

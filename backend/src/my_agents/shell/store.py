@@ -22,7 +22,7 @@ from my_agents.core.types import (
 )
 from my_agents.shell.push import PushSubscription
 
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 11
 
 _SCHEMA_STATEMENTS = (
     """
@@ -56,6 +56,12 @@ _SCHEMA_STATEMENTS = (
         auth TEXT NOT NULL,
         conversation_id TEXT,
         created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE mcp_event_cursors (
+        subscription_key TEXT PRIMARY KEY,
+        cursor TEXT NOT NULL
     )
     """,
 )
@@ -284,6 +290,34 @@ class Store:
                 (source, external_id),
             ).fetchone()
             return _record(existing), True
+
+        return self._write(run)
+
+    def mcp_event_cursor(self, subscription_key: str) -> Result[str | None, AppError]:
+        def run(connection: sqlite3.Connection) -> str | None:
+            row = connection.execute(
+                "SELECT cursor FROM mcp_event_cursors WHERE subscription_key = ?",
+                (subscription_key,),
+            ).fetchone()
+            return str(row["cursor"]) if row is not None else None
+
+        return self._read(run, empty=None)
+
+    def save_mcp_event_cursor(
+        self, subscription_key: str, cursor: str | None
+    ) -> Result[None, AppError]:
+        def run(connection: sqlite3.Connection) -> None:
+            if cursor is None:
+                connection.execute(
+                    "DELETE FROM mcp_event_cursors WHERE subscription_key = ?",
+                    (subscription_key,),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO mcp_event_cursors VALUES (?, ?) "
+                    "ON CONFLICT(subscription_key) DO UPDATE SET cursor = excluded.cursor",
+                    (subscription_key, cursor),
+                )
 
         return self._write(run)
 
