@@ -78,6 +78,8 @@ def completion(
 
 def mock_handler(
     heartbeat: threading.Event,
+    *,
+    observe_only: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -115,6 +117,8 @@ def mock_handler(
                 result = completion(body, function["name"], {"edit": edit})
             elif '"kind": "heartbeat"' in stimulus:
                 heartbeat.set()
+                result = completion(body, function["name"], {})
+            elif observe_only:
                 result = completion(body, function["name"], {})
             else:
                 if '"kind": "observation"' in stimulus:
