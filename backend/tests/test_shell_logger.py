@@ -8,6 +8,7 @@ from my_agents.shell.logger import (
     JsonlLogger,
     LogEntry,
     LogLevel,
+    StderrErrorLogger,
     write_stderr,
     write_stdout,
 )
@@ -15,7 +16,28 @@ from my_agents.shell.logger import (
 
 def test_noop_logger_accepts_entries() -> None:
     NOOP_LOGGER.log(LogEntry(LogLevel.INFO, "event"))
+    assert NOOP_LOGGER.close() is None
     assert LogLevel.ERROR.value == "error"
+
+
+def test_stderr_error_logger_skips_info_and_emits_redacted_errors() -> None:
+    messages: list[str] = []
+    logger = StderrErrorLogger(messages.append, redactions=(SecretStr("sk-secret"),))
+
+    logger.log(LogEntry(LogLevel.INFO, "ignored", "sk-secret"))
+    assert messages == []
+    logger.log(LogEntry(LogLevel.ERROR, "boom", "failed with sk-secret"))
+    assert messages == ["Error: [boom] failed with ***"]
+    assert logger.close() is None
+
+
+def test_stderr_error_logger_defaults_to_stderr(capsys) -> None:
+    logger = StderrErrorLogger()
+
+    logger.log(LogEntry(LogLevel.ERROR, "startup", "cannot start"))
+    logger.close()
+
+    assert capsys.readouterr().err == "Error: [startup] cannot start\n"
 
 
 def test_jsonl_logger_writes_structured_lines_and_permissions(tmp_path: Path) -> None:

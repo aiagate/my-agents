@@ -123,5 +123,5 @@ backend/pyproject.toml（Ruff / ty）と .githooks/ にある。レイヤーは 
 | --- | --- |
 | `pydantic-ai-slim` | LLM エージェント実行 |
 | `flow-res` | `Result` 型によるエラーハンドリング |
-| `httpx2` | Web Push 配信の非同期 HTTP クライアント |
+| `httpx2` | Web Push 配信・埋め込み API 呼び出しの非同期 HTTP クライアント |
 | `webpush` | RFC 8030 `aes128gcm` 暗号化と VAPID 署名 |

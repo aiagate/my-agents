@@ -25,6 +25,7 @@ from my_agents.core.memory import (
     format_daily_compaction_digest,
     format_daily_demotions,
     format_daily_extraction,
+    validate_note_slug,
 )
 from my_agents.core.types import (
     AppError,
@@ -194,6 +195,8 @@ class CharacterEngine:
             group = self._subscribers.get(conversation_id)
             if group is not None:
                 group.discard(queue)
+                if not group:
+                    self._subscribers.pop(conversation_id, None)
 
     async def _load_state(
         self, conversation_id: str
@@ -512,7 +515,7 @@ class CharacterEngine:
                     provenance=provenance,
                 )
             )
-        rendered_daily = "".join(section for section in daily_sections if section)
+        rendered_daily = "\n".join(section for section in daily_sections if section)
         if rendered_daily:
             rel_path = daily_rel_path(now, tz)
             existing = await self._call_store(
@@ -537,7 +540,10 @@ class CharacterEngine:
 
         note_texts: dict[str, str] = {}
         for op in plan.note_ops:
-            rel_path = f"notes/{op.slug}.md"
+            slug = validate_note_slug(op.slug)
+            if is_err(slug):
+                return slug
+            rel_path = f"notes/{slug.value}.md"
             if rel_path in note_texts:
                 existing_text = note_texts[rel_path]
             else:

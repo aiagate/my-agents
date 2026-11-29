@@ -152,6 +152,13 @@ class OpenAIEmbeddingProvider:
                 )
             )
         ordered = sorted(payload.data, key=lambda item: item.index)
+        if tuple(item.index for item in ordered) != tuple(range(len(texts))):
+            return Err(
+                _llm_error(
+                    "Embedding response indices must cover 0..N-1 without duplicates.",
+                    self._redactions,
+                )
+            )
         dimension = len(ordered[0].embedding)
         if dimension == 0:
             return Err(

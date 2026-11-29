@@ -56,6 +56,8 @@ from my_agents.shell.settings import Settings, load_settings
 from my_agents.shell.store import EventCommit, MessageEntry, Store
 from tests.helpers import assert_err
 
+_SUBSCRIBERS_NAME = "_subscribers"
+
 
 @dataclass
 class _SpyLogger(IAppLogger):
@@ -360,6 +362,7 @@ class _FaultWorkspace(MemoryWorkspace):
         self.failures: dict[str, AppError] = dict(failures or {})
         self.fail_on_read_standing: int | None = None
         self.read_standing_calls = 0
+        self.read_optional_calls: list[str] = []
 
     def ensure_initialized(self) -> Result[None, AppError]:
         failure = self.failures.get("ensure_initialized")
@@ -385,6 +388,7 @@ class _FaultWorkspace(MemoryWorkspace):
         return super().list_files(prefix)
 
     def read_optional(self, rel_path: str) -> Result[str, AppError]:
+        self.read_optional_calls.append(rel_path)
         failure = self.failures.get("read_optional")
         if failure is not None:
             return Err(failure)
@@ -885,6 +889,7 @@ async def test_engine_submit_message_and_post_turn_memory(tmp_path: Path) -> Non
     )
     daily = (root / "daily" / "2026-05-01.md").read_text(encoding="utf-8")
     assert "Core Memory 降格" in daily
+    assert "\n\n## " in daily
 
     await _wait_for(lambda: _audit_count(store) >= 8)
     audits = store.list_memory_audit(limit=50)
@@ -988,10 +993,10 @@ async def test_engine_post_turn_failures_are_logged(tmp_path: Path) -> None:
             MemoryExtractionPlan(
                 note_ops=(
                     NoteUpdateOp(
-                        slug="Bad Slug",
+                        slug="work",
                         heading="H",
                         action="append",
-                        content="x",
+                        content="",
                         reason="r",
                     ),
                 )
@@ -1015,10 +1020,7 @@ async def test_engine_post_turn_failures_are_logged(tmp_path: Path) -> None:
             for e in case_logger.entries
             if e.event == "post_turn_memory_failed"
         ][-1]
-        if label == "note":
-            assert "Note slug" in failure_message
-        else:
-            assert "Cannot append empty text." in failure_message
+        assert "Cannot append empty text." in failure_message
         await case_engine.aclose()
 
     workspace_faults = (
@@ -1671,6 +1673,7 @@ async def test_engine_subscriber_cleanup_and_post_turn_cancellation(
     assert (await second_item).content == "reply text"
     await first.aclose()
     await second.aclose()
+    assert "shared" not in getattr(engine, _SUBSCRIBERS_NAME)
 
     llm.extract_started = asyncio.Event()
     llm.extract_gate = asyncio.Event()
@@ -1768,6 +1771,41 @@ async def test_engine_post_turn_read_and_note_failures(tmp_path: Path) -> None:
     )
     await note_engine.aclose()
 
+    slug_fault = _FaultWorkspace(
+        tmp_path / "note-slug" / "memory",
+        failures={"read_note": AppError(AppErrorKind.STORAGE, "note read failed")},
+    )
+    slug_engine, _store, slug_llm, slug_logger, _index = _make_engine(
+        tmp_path / "note-slug", workspace=slug_fault
+    )
+    assert isinstance(await slug_engine.start(), Ok)
+    slug_llm.extract_result = Ok(
+        MemoryExtractionPlan(
+            note_ops=(
+                NoteUpdateOp(
+                    slug="../escape",
+                    heading="Projects",
+                    action="append",
+                    content="- alpha",
+                    reason="r",
+                ),
+            )
+        )
+    )
+    assert isinstance(await slug_engine.submit_message("default", "hello"), Ok)
+    await _wait_for(
+        lambda: any(e.event == "post_turn_memory_failed" for e in slug_logger.entries)
+    )
+    slug_failure = [
+        e.message for e in slug_logger.entries if e.event == "post_turn_memory_failed"
+    ][-1]
+    assert "Note slug" in slug_failure
+    assert "note read failed" not in slug_failure
+    assert not any(
+        rel_path.startswith("notes/") for rel_path in slug_fault.read_optional_calls
+    )
+    await slug_engine.aclose()
+
 
 @pytest.mark.anyio
 async def test_engine_compaction_without_digest(tmp_path: Path) -> None:
@@ -1844,7 +1882,33 @@ async def test_engine_subscriber_branch_when_others_remain(tmp_path: Path) -> No
     assert (await first_pending).content == "reply text"
     assert (await second_pending).content == "reply text"
     await first.aclose()
+    assert len(getattr(engine, _SUBSCRIBERS_NAME)["branch"]) == 1
     assert isinstance(await engine.submit_message("branch", "again"), Ok)
     assert (await second.__anext__()).content == "reply text"
     await second.aclose()
+
+
+@pytest.mark.anyio
+async def test_engine_subscriber_normal_exit_keeps_other_subscription(
+    tmp_path: Path,
+) -> None:
+    engine, _store, _llm, _logger, _index = _make_engine(tmp_path)
+    assert isinstance(await engine.start(), Ok)
+    stream = engine.subscribe("normal")
+    pending = asyncio.create_task(stream.__anext__())
+    await asyncio.sleep(0)
+    assert isinstance(await engine.submit_message("normal", "hello"), Ok)
+    assert (await pending).content == "reply text"
+    for index in range(65):
+        assert isinstance(await engine.submit_message("normal", f"flood-{index}"), Ok)
+    other = engine.subscribe("normal")
+    other_pending = asyncio.create_task(other.__anext__())
+    await asyncio.sleep(0)
+    with pytest.raises(StopAsyncIteration):
+        await stream.__anext__()
+    assert len(getattr(engine, _SUBSCRIBERS_NAME)["normal"]) == 1
+    assert isinstance(await engine.submit_message("normal", "after"), Ok)
+    assert (await other_pending).content == "reply text"
+    await other.aclose()
+    await engine.aclose()
     await engine.aclose()

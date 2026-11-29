@@ -47,11 +47,11 @@ from my_agents.shell.embeddings import OpenAIEmbeddingProvider
 from my_agents.shell.engine import CharacterEngine
 from my_agents.shell.llm import Llm, static_secrets
 from my_agents.shell.logger import (
-    NOOP_LOGGER,
     IAppLogger,
     JsonlLogger,
     LogEntry,
     LogLevel,
+    StderrErrorLogger,
     write_stderr,
     write_stdout,
 )
@@ -604,7 +604,7 @@ def _try_logger(
     redactions: Sequence[SecretStr] = (),
 ) -> IAppLogger | None:
     if path is None:
-        return NOOP_LOGGER
+        return StderrErrorLogger(write_error, redactions=redactions)
     try:
         return JsonlLogger.open(path, redactions=redactions)
     except OSError as exc:

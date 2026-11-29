@@ -1,7 +1,7 @@
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -50,6 +50,26 @@ def write_stdout(message: str) -> None:
 def write_stderr(message: str) -> None:
     sys.stderr.write(f"{message}\n")
     sys.stderr.flush()
+
+
+class StderrErrorLogger:
+    def __init__(
+        self,
+        write_error: Callable[[str], None] = write_stderr,
+        *,
+        redactions: Sequence[SecretStr] = (),
+    ) -> None:
+        self._write_error = write_error
+        self._redactions: tuple[SecretStr, ...] = tuple(redactions)
+
+    def log(self, entry: LogEntry, /) -> None:
+        if entry.level is not LogLevel.ERROR:
+            return
+        message = redact_secrets(entry.message, self._redactions)
+        self._write_error(f"Error: [{entry.event}] {message}")
+
+    def close(self) -> None:
+        return
 
 
 class JsonlLogger:

@@ -239,6 +239,18 @@ async def test_embed_redacts_http_status_and_transport_failures() -> None:
             ("one", "two"),
             "mismatched dimensions",
         ),
+        (
+            '{"data": [{"index": 0, "embedding": [1.0]}, '
+            '{"index": 0, "embedding": [1.0]}]}',
+            ("one", "two"),
+            "indices must cover 0..N-1 without duplicates",
+        ),
+        (
+            '{"data": [{"index": 1, "embedding": [1.0]}, '
+            '{"index": 2, "embedding": [1.0]}]}',
+            ("one", "two"),
+            "indices must cover 0..N-1 without duplicates",
+        ),
     ],
 )
 async def test_embed_rejects_invalid_payloads(

@@ -41,7 +41,7 @@ from my_agents.core.types import (
 from my_agents.shell.embeddings import EmbeddingProvider
 from my_agents.shell.engine import CharacterEngine
 from my_agents.shell.llm import ChatReply
-from my_agents.shell.logger import IAppLogger, LogEntry
+from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.memory_index import MemoryIndex
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import ProactiveDeliverer
@@ -826,10 +826,17 @@ def test_main_uses_log_path_and_starts_the_server(tmp_path: Path) -> None:
     assert log_path.read_text(encoding="utf-8") == ""
 
 
-def test_main_uses_noop_logger_and_default_web_dist(tmp_path: Path) -> None:
+def test_main_uses_stderr_logger_and_default_web_dist(tmp_path: Path, capsys) -> None:
     outputs: list[str] = []
+
+    def fake_serve(engine: object, host: str, port: int, **options: object) -> None:
+        del host, port, options
+        assert isinstance(engine, CharacterEngine)
+        engine.logger.log(LogEntry(LogLevel.INFO, "ignored", "sk-test-key"))
+        engine.logger.log(LogEntry(LogLevel.ERROR, "boom", "failed sk-test-key"))
+
     with (
-        patch("my_agents.shell.server.serve"),
+        patch("my_agents.shell.server.serve", side_effect=fake_serve),
         patch.object(Path, "is_file", return_value=True),
     ):
         assert (
@@ -845,6 +852,7 @@ def test_main_uses_noop_logger_and_default_web_dist(tmp_path: Path) -> None:
             == 0
         )
     assert outputs == ["my-agents listening on http://127.0.0.1:8123"]
+    assert capsys.readouterr().err == "Error: [boom] failed ***\n"
 
 
 def test_main_uses_process_environment_when_env_is_omitted(

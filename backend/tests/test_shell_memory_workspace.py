@@ -208,8 +208,15 @@ def test_write_files_atomic_rejects_soul_and_invalid_paths_before_writing(
     workspace = _initialized(tmp_path)
     root = tmp_path / "data" / "memory"
 
+    for rel_path in ("SOUL.md", "soul.md", "Soul.md"):
+        assert_err(
+            workspace.write_files_atomic(((rel_path, "# Replaced\n"),)),
+            kind=AppErrorKind.VALIDATION,
+            message_contains="SOUL.md is read-only.",
+        )
+    (root / "notes" / "soul-link.md").symlink_to(root / "SOUL.md")
     assert_err(
-        workspace.write_files_atomic((("SOUL.md", "# Replaced\n"),)),
+        workspace.write_files_atomic((("notes/soul-link.md", "# Replaced\n"),)),
         kind=AppErrorKind.VALIDATION,
         message_contains="SOUL.md is read-only.",
     )
@@ -222,6 +229,9 @@ def test_write_files_atomic_rejects_soul_and_invalid_paths_before_writing(
     )
     assert not (root / "notes" / "written.md").exists()
     assert (root / "SOUL.md").read_text(encoding="utf-8") == DEFAULT_SOUL_MD
+    assert (root / "notes" / "soul-link.md").read_text(
+        encoding="utf-8"
+    ) == DEFAULT_SOUL_MD
 
 
 def test_write_files_atomic_reports_lock_and_write_failures(tmp_path: Path) -> None:

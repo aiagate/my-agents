@@ -144,6 +144,51 @@ class _FaultStore(Store):
         return super().list_memory_access_stats()
 
 
+class _FaultWorkspace(MemoryWorkspace):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        failures: dict[str, AppError] | None = None,
+    ) -> None:
+        super().__init__(root)
+        self._failures = failures or {}
+
+    def list_files(
+        self, prefix: str = ""
+    ) -> Result[tuple[tuple[str, int, tuple[str, ...]], ...], AppError]:
+        failure = self._failures.get("list_files")
+        if failure is not None:
+            return Err(failure)
+        return super().list_files(prefix)
+
+    def grep(
+        self,
+        pattern: str,
+        *,
+        path_prefix: str = "",
+        context_lines: int = 2,
+        limit: int = 20,
+    ) -> Result[tuple[str, ...], AppError]:
+        failure = self._failures.get("grep")
+        if failure is not None:
+            return Err(failure)
+        return super().grep(
+            pattern,
+            path_prefix=path_prefix,
+            context_lines=context_lines,
+            limit=limit,
+        )
+
+    def read_lines(
+        self, rel_path: str, *, start_line: int = 1, end_line: int = 120
+    ) -> Result[str, AppError]:
+        failure = self._failures.get("read_lines")
+        if failure is not None:
+            return Err(failure)
+        return super().read_lines(rel_path, start_line=start_line, end_line=end_line)
+
+
 def _now() -> datetime:
     return datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
 
@@ -400,6 +445,7 @@ async def test_chat_toolbox_read_event_and_memory_tools(tmp_path: Path) -> None:
         await fault_box.read_event("evt_1")
         == "Could not read the event ledger: db offline"
     )
+    assert fault_box.fatal_error == AppError(AppErrorKind.STORAGE, "db offline")
 
     listed = await box.memory_list("notes/")
     assert "- notes/a.md (" in listed
@@ -500,6 +546,58 @@ async def test_chat_toolbox_tool_errors_are_returned_and_redacted(
         "Could not read memory file:"
     )
     assert box.fatal_error is None
+
+    fault = _FaultWorkspace(
+        tmp_path / "data" / "fault-memory",
+        failures={
+            "list_files": AppError(AppErrorKind.STORAGE, "list gone"),
+            "grep": AppError(AppErrorKind.STORAGE, "grep gone"),
+            "read_lines": AppError(AppErrorKind.STORAGE, "read gone"),
+        },
+    )
+    assert isinstance(fault.ensure_initialized(), Ok)
+    list_box = ChatToolbox(
+        store,
+        fault,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=100,
+        clock=_now,
+    )
+    assert (
+        await list_box.memory_list("notes/") == "Could not list memory files: list gone"
+    )
+    assert list_box.fatal_error == AppError(AppErrorKind.STORAGE, "list gone")
+
+    grep_box = ChatToolbox(
+        store,
+        fault,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=100,
+        clock=_now,
+    )
+    assert (
+        await grep_box.memory_grep("alpha") == "Could not grep memory files: grep gone"
+    )
+    assert grep_box.fatal_error == AppError(AppErrorKind.STORAGE, "grep gone")
+
+    read_box = ChatToolbox(
+        store,
+        fault,
+        index,
+        _FakeEmbeddings(),
+        "default",
+        recall_token_budget=100,
+        clock=_now,
+    )
+    assert (
+        await read_box.memory_read("notes/a.md")
+        == "Could not read memory file: read gone"
+    )
+    assert read_box.fatal_error == AppError(AppErrorKind.STORAGE, "read gone")
 
 
 @pytest.mark.anyio
@@ -613,6 +711,38 @@ async def test_llm_chat_history_tools_and_fatal_error(tmp_path: Path) -> None:
     assert isinstance(fatal, Err)
     assert "topsecret-key" not in fatal.error.message
     assert "***" in fatal.error.message
+
+    def call_read_event(
+        messages: list[ModelMessage], _info: AgentInfo
+    ) -> ModelResponse:
+        if not _has_tool_return(messages):
+            return ModelResponse(
+                parts=[ToolCallPart("read_event", {"event_id": "evt_1"})]
+            )
+        return ModelResponse(parts=[TextPart("読み取りました。")])
+
+    read_fault_store = _FaultStore(
+        tmp_path / "data" / "read-fault.db",
+        failures={"get_event_in": AppError(AppErrorKind.STORAGE, "ledger offline")},
+    )
+    read_fault_llm = Llm(
+        FunctionModel(call_read_event),
+        store=read_fault_store,
+        workspace=workspace,
+        memory_index=index,
+        embeddings=_FakeEmbeddings(),
+        logger=_SpyLogger(),
+        recall_token_budget=88,
+        clock=_now,
+    )
+    storage_fatal = await read_fault_llm.chat("default", "read the event", clean_ctx)
+    assert_err(
+        storage_fatal,
+        kind=AppErrorKind.STORAGE,
+        message_contains="ledger offline",
+    )
+    assert isinstance(storage_fatal, Err)
+    assert storage_fatal.error.kind is AppErrorKind.STORAGE
 
     assert [entry.event for entry in logger.entries] == ["chat_completed"] * 5
 

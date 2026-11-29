@@ -147,6 +147,10 @@ class ChatToolbox:
     def fatal_error(self) -> AppError | None:
         return self._fatal_error
 
+    def _record_if_fatal(self, error: AppError) -> None:
+        if error.kind in {AppErrorKind.LLM, AppErrorKind.STORAGE}:
+            self._fatal_error = error
+
     async def read_event(
         self,
         event_id: Annotated[str, Field(description="Event ledger ID to read.")],
@@ -155,6 +159,7 @@ class ChatToolbox:
             self._store.get_event_in, self._conversation_id, event_id
         )
         if isinstance(result, Err):
+            self._record_if_fatal(result.error)
             return f"Could not read the event ledger: {result.error.message}"
         if result.value is None:
             return f"Event not found: {event_id}"
@@ -169,6 +174,7 @@ class ChatToolbox:
     ) -> str:
         result = await asyncio.to_thread(self._workspace.list_files, prefix)
         if isinstance(result, Err):
+            self._record_if_fatal(result.error)
             return f"Could not list memory files: {result.error.message}"
         if not result.value:
             return "No memory files matched."
@@ -192,7 +198,7 @@ class ChatToolbox:
     ) -> str:
         stats = await asyncio.to_thread(self._store.list_memory_access_stats)
         if isinstance(stats, Err):
-            self._fatal_error = stats.error
+            self._record_if_fatal(stats.error)
             return f"Memory search failed: {stats.error.message}"
         result = await self._memory_index.search_hybrid(
             query,
@@ -205,8 +211,8 @@ class ChatToolbox:
             exclude_standing=False,
         )
         if isinstance(result, Err):
+            self._record_if_fatal(result.error)
             if result.error.kind in {AppErrorKind.LLM, AppErrorKind.STORAGE}:
-                self._fatal_error = result.error
                 return f"Memory search failed: {result.error.message}"
             return f"Memory search rejected: {result.error.message}"
         if not result.value:
@@ -235,6 +241,7 @@ class ChatToolbox:
             limit=limit,
         )
         if isinstance(result, Err):
+            self._record_if_fatal(result.error)
             return f"Could not grep memory files: {result.error.message}"
         if not result.value:
             return "No matches."
@@ -253,6 +260,7 @@ class ChatToolbox:
             end_line=end_line,
         )
         if isinstance(result, Err):
+            self._record_if_fatal(result.error)
             return f"Could not read memory file: {result.error.message}"
         if not result.value:
             return "No lines matched."

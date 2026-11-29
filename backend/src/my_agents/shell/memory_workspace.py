@@ -170,12 +170,13 @@ class MemoryWorkspace:
         self, updates: Sequence[tuple[str, str]]
     ) -> Result[None, AppError]:
         targets: list[tuple[Path, str]] = []
+        root = self._root.resolve()
         for rel_path, content in updates:
-            if rel_path == "SOUL.md":
-                return Err(_validation("SOUL.md is read-only."))
             resolved = self._resolve(rel_path)
             if is_err(resolved):
                 return Err(resolved.error)
+            if resolved.value.relative_to(root).as_posix().casefold() == "soul.md":
+                return Err(_validation("SOUL.md is read-only."))
             targets.append((resolved.value, content))
         try:
             with self._lock():
