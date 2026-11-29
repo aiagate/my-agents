@@ -27,5 +27,8 @@ data/
 memory/
 artifacts/
 
+# Ignore AI slop
+docs/
+
 # macOS
 .DS_Store
