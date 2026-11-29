@@ -1,11 +1,9 @@
-import errno
 from pathlib import Path
-from unittest.mock import patch
 
 from flow_res import Ok
 
 from my_agents.core.memory import DEFAULT_MEMORY_MD, DEFAULT_SOUL_MD, DEFAULT_USER_MD
-from my_agents.core.types import AppErrorKind
+from my_agents.core.types import AppErrorKind, MemoryEdit
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from tests.helpers import assert_err
 
@@ -63,17 +61,11 @@ def test_ensure_initialized_reports_unusable_data_dir(tmp_path: Path) -> None:
     )
 
 
-def test_read_standing_returns_soul_and_optional_documents(tmp_path: Path) -> None:
+def test_read_standing_returns_soul_and_summary(tmp_path: Path) -> None:
     workspace = _initialized(tmp_path)
     root = tmp_path / "data" / "memory"
     _write(root, "USER.md", "# USER\n\n- likes tea\n")
     _write(root, "MEMORY.md", "# MEMORY\n\n## Facts\n\n- works remotely\n")
-    _write(
-        root,
-        "PROACTIVE_PREFERENCES.md",
-        "# PROACTIVE\n\n- quiet mornings\n",
-    )
-
     standing = workspace.read_standing()
 
     assert isinstance(standing, Ok)
@@ -81,14 +73,9 @@ def test_read_standing_returns_soul_and_optional_documents(tmp_path: Path) -> No
     assert standing.value.soul.body == DEFAULT_SOUL_MD.strip()
     assert standing.value.user_md == "# USER\n\n- likes tea\n"
     assert standing.value.memory_md == "# MEMORY\n\n## Facts\n\n- works remotely\n"
-    assert (
-        standing.value.proactive_preferences_md == "# PROACTIVE\n\n- quiet mornings\n"
-    )
-
     defaults = _initialized(tmp_path / "fresh").read_standing()
     assert isinstance(defaults, Ok)
     assert defaults.value.user_md == DEFAULT_USER_MD
-    assert defaults.value.proactive_preferences_md == ""
 
 
 def test_read_standing_rejects_missing_empty_and_invalid_soul(tmp_path: Path) -> None:
@@ -182,159 +169,6 @@ def test_read_optional_handles_missing_invalid_and_escaping_paths(
     )
 
 
-def test_write_files_atomic_writes_all_updates(tmp_path: Path) -> None:
-    workspace = _initialized(tmp_path)
-    root = tmp_path / "data" / "memory"
-
-    result = workspace.write_files_atomic(
-        (
-            ("notes/alpha.md", "# Alpha\n"),
-            ("daily/2026-05-01.md", "# 2026-05-01\n\n- entry\n"),
-        )
-    )
-
-    assert isinstance(result, Ok)
-    assert result.value is None
-    assert (root / "notes" / "alpha.md").read_text(encoding="utf-8") == "# Alpha\n"
-    assert (root / "daily" / "2026-05-01.md").read_text(encoding="utf-8") == (
-        "# 2026-05-01\n\n- entry\n"
-    )
-    assert workspace.write_files_atomic(()) == Ok(None)
-
-
-def test_write_files_atomic_rejects_soul_and_invalid_paths_before_writing(
-    tmp_path: Path,
-) -> None:
-    workspace = _initialized(tmp_path)
-    root = tmp_path / "data" / "memory"
-
-    for rel_path in ("SOUL.md", "soul.md", "Soul.md"):
-        assert_err(
-            workspace.write_files_atomic(((rel_path, "# Replaced\n"),)),
-            kind=AppErrorKind.VALIDATION,
-            message_contains="SOUL.md is read-only.",
-        )
-    (root / "notes" / "soul-link.md").symlink_to(root / "SOUL.md")
-    assert_err(
-        workspace.write_files_atomic((("notes/soul-link.md", "# Replaced\n"),)),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="SOUL.md is read-only.",
-    )
-    assert_err(
-        workspace.write_files_atomic(
-            (("notes/written.md", "content\n"), ("notes/missing.txt", "bad"))
-        ),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="must end with '.md'",
-    )
-    assert not (root / "notes" / "written.md").exists()
-    assert (root / "SOUL.md").read_text(encoding="utf-8") == DEFAULT_SOUL_MD
-    assert (root / "notes" / "soul-link.md").read_text(
-        encoding="utf-8"
-    ) == DEFAULT_SOUL_MD
-
-
-def test_write_files_atomic_reports_lock_and_write_failures(tmp_path: Path) -> None:
-    workspace = _initialized(tmp_path)
-    root = tmp_path / "data" / "memory"
-
-    with patch("fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks")):
-        assert_err(
-            workspace.write_files_atomic((("notes/locked.md", "locked\n"),)),
-            kind=AppErrorKind.STORAGE,
-            message_contains="no locks",
-        )
-
-    with patch(
-        "tempfile.NamedTemporaryFile",
-        side_effect=OSError(errno.EACCES, "temp denied"),
-    ):
-        assert_err(
-            workspace.write_files_atomic((("notes/temp.md", "x\n"),)),
-            kind=AppErrorKind.STORAGE,
-            message_contains="temp denied",
-        )
-
-    assert_err(
-        workspace.write_files_atomic((("notes/surrogate.md", "\ud800"),)),
-        kind=AppErrorKind.STORAGE,
-        message_contains="Cannot write memory file",
-    )
-    assert (root / "notes" / "surrogate.md").exists() is False
-    assert sorted(path.name for path in (root / "notes").iterdir()) == []
-
-
-def test_write_files_atomic_creates_missing_subdirectories(tmp_path: Path) -> None:
-    root = tmp_path / "data" / "memory"
-    root.mkdir(parents=True)
-    (root / "SOUL.md").write_text("# Manual\n", encoding="utf-8")
-    workspace = MemoryWorkspace(root)
-
-    result = workspace.write_files_atomic(
-        (
-            ("notes/deeper/nested.md", "nested\n"),
-            ("daily/2026-05-02.md", "# day\n"),
-        )
-    )
-
-    assert result == Ok(None)
-    assert (root / "notes" / "deeper" / "nested.md").read_text(
-        encoding="utf-8"
-    ) == "nested\n"
-    assert (root / "daily" / "2026-05-02.md").read_text(encoding="utf-8") == "# day\n"
-
-
-def test_iter_markdown_files_walks_visible_nested_files(tmp_path: Path) -> None:
-    workspace = _initialized(tmp_path)
-    root = tmp_path / "data" / "memory"
-    _write(root, "daily/2026-05-01.md", "# Daily\n")
-    _write(root, ".hidden.md", "hidden\n")
-    _write(root, ".secret/nested.md", "hidden dir\n")
-    _write(root, "notes/raw.txt", "ignored\n")
-    expected = _write(root, "notes/beta.md", "# Beta\n")
-
-    listed = workspace.iter_markdown_files()
-
-    assert isinstance(listed, Ok)
-    rel_paths = [entry[0] for entry in listed.value]
-    assert rel_paths == [
-        "MEMORY.md",
-        "SOUL.md",
-        "USER.md",
-        "daily/2026-05-01.md",
-        "notes/beta.md",
-    ]
-    beta = listed.value[-1]
-    assert beta[1] == expected
-    assert beta[2] > 0
-    assert beta[3] == len("# Beta\n")
-    assert MemoryWorkspace(tmp_path / "absent").iter_markdown_files() == Ok(())
-
-
-def test_iter_markdown_files_rejects_escaping_and_broken_links(
-    tmp_path: Path,
-) -> None:
-    workspace = _initialized(tmp_path)
-    root = tmp_path / "data" / "memory"
-    outside = tmp_path / "outside.md"
-    outside.write_text("outside\n", encoding="utf-8")
-    (root / "escape.md").symlink_to(outside)
-
-    assert_err(
-        workspace.iter_markdown_files(),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="escapes the memory directory",
-    )
-
-    (root / "escape.md").unlink()
-    (root / "broken.md").symlink_to(root / "gone.md")
-    assert_err(
-        workspace.iter_markdown_files(),
-        kind=AppErrorKind.STORAGE,
-        message_contains="Cannot read memory file metadata",
-    )
-
-
 def test_list_files_returns_sizes_and_headings(tmp_path: Path) -> None:
     workspace = _initialized(tmp_path)
     root = tmp_path / "data" / "memory"
@@ -387,7 +221,7 @@ def test_list_files_rejects_invalid_prefix_and_unreadable_files(
     (root / "escape.md").symlink_to(outside)
     assert_err(
         workspace.list_files(),
-        kind=AppErrorKind.VALIDATION,
+        kind=AppErrorKind.STORAGE,
         message_contains="escapes the memory directory",
     )
 
@@ -475,7 +309,7 @@ def test_grep_bounds_total_bytes_and_reports_workspace_errors(
     (root / "escape.md").symlink_to(outside)
     assert_err(
         workspace.grep("needle"),
-        kind=AppErrorKind.VALIDATION,
+        kind=AppErrorKind.STORAGE,
         message_contains="escapes the memory directory",
     )
 
@@ -548,49 +382,130 @@ def test_read_lines_enforces_byte_budget_and_argument_validation(
     )
 
 
-def test_read_snapshot_reports_existence_and_read_errors(tmp_path: Path) -> None:
+def test_memory_edits_can_change_personality_and_keep_unrelated_text(
+    tmp_path: Path,
+) -> None:
     workspace = _initialized(tmp_path)
-    root = tmp_path / "data" / "memory"
-    _write(root, "notes/a.md", "# A\n")
+    assert workspace.apply_edit(
+        MemoryEdit(path="SOUL.md", before="# Sora", after="# Hana")
+    ) == Ok(None)
+    assert workspace.apply_edit(
+        MemoryEdit(
+            path="notes/interview/prep.md", before=None, after="Bring a portfolio."
+        )
+    ) == Ok(None)
+    assert workspace.apply_edit(
+        MemoryEdit(path="notes/interview/prep.md", before=None, after="Plan travel.")
+    ) == Ok(None)
+    assert workspace.apply_edit(
+        MemoryEdit(
+            path="notes/interview/prep.md",
+            before="portfolio",
+            after="printed portfolio",
+        )
+    ) == Ok(None)
+    standing = workspace.read_standing()
+    assert isinstance(standing, Ok)
+    assert standing.value.soul.name == "Hana"
+    assert "対話方針" in standing.value.soul.body
+    assert workspace.read_optional("notes/interview/prep.md") == Ok(
+        "Bring a printed portfolio.\n\nPlan travel.\n"
+    )
 
-    assert workspace.read_snapshot("notes/a.md") == Ok((True, "# A\n"))
-    assert workspace.read_snapshot("notes/missing.md") == Ok((False, ""))
+
+def test_memory_edit_rejects_missing_excerpt_invalid_personality_and_failed_writes(
+    tmp_path: Path,
+) -> None:
+    workspace = _initialized(tmp_path)
     assert_err(
-        workspace.read_snapshot("../outside.md"),
+        workspace.apply_edit(
+            MemoryEdit(path="MEMORY.md", before="missing", after="new")
+        ),
+        kind=AppErrorKind.CONFLICT,
+        message_contains="missing or ambiguous",
+    )
+    assert_err(
+        workspace.apply_edit(MemoryEdit(path="SOUL.md", before="# Sora", after="Sora")),
+        kind=AppErrorKind.VALIDATION,
+        message_contains="needs a '# <name>' heading",
+    )
+    assert_err(
+        workspace.apply_edit(MemoryEdit(path="../escape.md", before=None, after="new")),
         kind=AppErrorKind.VALIDATION,
         message_contains="non-normal segment",
     )
-    (root / "notes" / "binary.md").write_bytes(b"\xff\xfe")
+    root = tmp_path / "data" / "memory"
+    (root / "blocked").write_text("not a directory")
     assert_err(
-        workspace.read_snapshot("notes/binary.md"),
+        workspace.apply_edit(
+            MemoryEdit(path="blocked/new.md", before=None, after="new")
+        ),
         kind=AppErrorKind.STORAGE,
-        message_contains="Cannot read memory file",
+        message_contains="Cannot write memory file",
+    )
+    assert workspace.read_optional("SOUL.md") == Ok(DEFAULT_SOUL_MD)
+    assert workspace.read_optional("MEMORY.md") == Ok(DEFAULT_MEMORY_MD)
+
+
+def test_workspace_reports_broken_summary_and_broken_note(tmp_path: Path) -> None:
+    workspace = _initialized(tmp_path)
+    root = tmp_path / "data" / "memory"
+    (root / "MEMORY.md").write_bytes(b"\xff")
+    assert_err(
+        workspace.read_standing(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="Cannot read memory file MEMORY.md",
+    )
+    assert_err(
+        workspace.apply_edit(MemoryEdit(path="MEMORY.md", before=None, after="new")),
+        kind=AppErrorKind.STORAGE,
+        message_contains="Cannot read memory file MEMORY.md",
+    )
+    (root / "MEMORY.md").unlink()
+    (root / "dangling.md").symlink_to(root / "missing.md")
+    assert_err(
+        workspace.list_files(),
+        kind=AppErrorKind.STORAGE,
+        message_contains="Cannot read memory file metadata",
     )
 
 
-def test_remove_files_deletes_targets_and_rejects_invalid_paths(
+def test_workspace_ignores_non_markdown_and_hidden_files(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    assert workspace.list_files() == Ok(())
+    root = tmp_path / "data" / "memory"
+    _write(root, ".hidden.md", "hidden")
+    _write(root, ".hidden/note.md", "hidden")
+    _write(root, "notes/file.txt", "hidden")
+    assert workspace.apply_edit(
+        MemoryEdit(path="notes/blank.md", before=None, after="")
+    ) == Ok(None)
+    assert workspace.list_files() == Ok((("notes/blank.md", 0, ()),))
+
+
+def test_invalid_unicode_write_preserves_existing_file_and_removes_tempfile(
     tmp_path: Path,
 ) -> None:
     workspace = _initialized(tmp_path)
     root = tmp_path / "data" / "memory"
-    target = _write(root, "notes/a.md", "# A\n")
-
-    assert workspace.remove_files(("notes/a.md",)) == Ok(None)
-    assert not target.exists()
-    assert workspace.remove_files(("notes/missing.md",)) == Ok(None)
+    before = set(root.iterdir())
     assert_err(
-        workspace.remove_files(("../outside.md",)),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="non-normal segment",
-    )
-    assert_err(
-        workspace.remove_files(("SOUL.md",)),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="SOUL.md is read-only.",
-    )
-    (root / "notes" / "directory.md").mkdir()
-    assert_err(
-        workspace.remove_files(("notes/directory.md",)),
+        workspace.apply_edit(MemoryEdit(path="MEMORY.md", before=None, after="\ud800")),
         kind=AppErrorKind.STORAGE,
-        message_contains="Cannot remove memory file",
+        message_contains="Cannot write memory file",
     )
+    assert workspace.read_optional("MEMORY.md") == Ok(DEFAULT_MEMORY_MD)
+    assert set(root.iterdir()) == before
+
+
+def test_unusable_memory_lock_reports_write_failure(tmp_path: Path) -> None:
+    workspace = _initialized(tmp_path)
+    lock = tmp_path / "data" / ".memory.lock"
+    lock.unlink()
+    lock.mkdir()
+    assert_err(
+        workspace.apply_edit(MemoryEdit(path="MEMORY.md", before=None, after="new")),
+        kind=AppErrorKind.STORAGE,
+        message_contains="Cannot write memory file",
+    )
+    assert workspace.read_optional("MEMORY.md") == Ok(DEFAULT_MEMORY_MD)

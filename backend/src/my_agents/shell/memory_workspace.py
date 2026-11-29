@@ -1,7 +1,7 @@
 import fcntl
 import os
 import tempfile
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -14,16 +14,11 @@ from my_agents.core.memory import (
     normalize_memory_rel_path,
     parse_soul,
 )
-from my_agents.core.types import AppError, AppErrorKind, StandingMemory
+from my_agents.core.types import AppError, AppErrorKind, MemoryEdit, StandingMemory
 
 _MAX_GREP_BYTES = 16 * 1024
 _MAX_READ_LINES = 200
 _MAX_READ_BYTES = 16 * 1024
-_OPTIONAL_STANDING_FILES = (
-    "USER.md",
-    "MEMORY.md",
-    "PROACTIVE_PREFERENCES.md",
-)
 
 
 def _validation(message: str) -> AppError:
@@ -60,40 +55,19 @@ def _read_text(path: Path, rel_path: str) -> Result[str, AppError]:
 
 
 def _write_atomic(path: Path, content: str) -> None:
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary.replace(path)
-    except OSError, UnicodeError:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        raise
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False
+    ) as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+        Path(handle.name).replace(path)
 
 
 class MemoryWorkspace:
     def __init__(self, root: Path) -> None:
         self._root = root
         self._lock_path = root.parent / ".memory.lock"
-        self._blocked: AppError | None = None
-
-    def block_reads(self, error: AppError) -> None:
-        self._blocked = error
-
-    def clear_block(self) -> None:
-        self._blocked = None
-
-    @property
-    def blocked_error(self) -> AppError | None:
-        return self._blocked
-
-    def _integrity_error(self) -> AppError | None:
-        return self._blocked
 
     @contextmanager
     def _lock(self) -> Generator[None]:
@@ -101,23 +75,16 @@ class MemoryWorkspace:
         handle = os.open(self._lock_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
-        except BaseException:
-            os.close(handle)
-            raise
-        try:
             yield
         finally:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            finally:
-                os.close(handle)
+            os.close(handle)
 
     def _resolve(self, rel_path: str) -> Result[Path, AppError]:
         normalized = normalize_memory_rel_path(rel_path)
         if is_err(normalized):
             return Err(normalized.error)
         root = self._root.resolve()
-        resolved = (root / normalized.value).resolve(strict=False)
+        resolved = (root / normalized.value).resolve()
         if not resolved.is_relative_to(root):
             return Err(
                 _validation(
@@ -127,9 +94,6 @@ class MemoryWorkspace:
         return Ok(resolved)
 
     def _read(self, rel_path: str) -> Result[str, AppError]:
-        blocked = self._integrity_error()
-        if blocked is not None:
-            return Err(blocked)
         resolved = self._resolve(rel_path)
         if is_err(resolved):
             return Err(resolved.error)
@@ -160,20 +124,13 @@ class MemoryWorkspace:
         soul = parse_soul(soul_text.value)
         if is_err(soul):
             return Err(soul.error)
-        optional: list[str] = []
-        for rel_path in _OPTIONAL_STANDING_FILES:
-            text = self.read_optional(rel_path)
-            if is_err(text):
-                return Err(text.error)
-            optional.append(text.value)
-        return Ok(
-            StandingMemory(
-                soul=soul.value,
-                user_md=optional[0],
-                memory_md=optional[1],
-                proactive_preferences_md=optional[2],
-            )
-        )
+        user = self._read("USER.md")
+        if is_err(user):
+            return user
+        summary = self._read("MEMORY.md")
+        if is_err(summary):
+            return summary
+        return Ok(StandingMemory(soul.value, user.value, summary.value))
 
     def read_optional(self, rel_path: str) -> Result[str, AppError]:
         resolved = self._resolve(rel_path)
@@ -183,62 +140,45 @@ class MemoryWorkspace:
             return Ok("")
         return _read_text(resolved.value, rel_path)
 
-    def read_snapshot(self, rel_path: str) -> Result[tuple[bool, str], AppError]:
-        resolved = self._resolve(rel_path)
+    def apply_edit(self, edit: MemoryEdit) -> Result[None, AppError]:
+        resolved = self._resolve(edit.path)
         if is_err(resolved):
-            return Err(resolved.error)
-        if not resolved.value.exists():
-            return Ok((False, ""))
-        text = _read_text(resolved.value, rel_path)
-        if is_err(text):
-            return Err(text.error)
-        return Ok((True, text.value))
-
-    def remove_files(self, rel_paths: Sequence[str]) -> Result[None, AppError]:
-        targets: list[Path] = []
-        root = self._root.resolve()
-        for rel_path in rel_paths:
-            resolved = self._resolve(rel_path)
-            if is_err(resolved):
-                return Err(resolved.error)
-            if resolved.value.relative_to(root).as_posix().casefold() == "soul.md":
-                return Err(_validation("SOUL.md is read-only."))
-            targets.append(resolved.value)
+            return resolved
+        path = resolved.value
         try:
             with self._lock():
-                for path in targets:
-                    path.unlink(missing_ok=True)
-        except OSError as exc:
-            return Err(_storage(f"Cannot remove memory file: {exc}"))
-        return Ok(None)
-
-    def write_files_atomic(
-        self, updates: Sequence[tuple[str, str]]
-    ) -> Result[None, AppError]:
-        targets: list[tuple[Path, str]] = []
-        root = self._root.resolve()
-        for rel_path, content in updates:
-            resolved = self._resolve(rel_path)
-            if is_err(resolved):
-                return Err(resolved.error)
-            if resolved.value.relative_to(root).as_posix().casefold() == "soul.md":
-                return Err(_validation("SOUL.md is read-only."))
-            targets.append((resolved.value, content))
-        try:
-            with self._lock():
-                for path, content in targets:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    _write_atomic(path, content)
+                existing = self.read_optional(edit.path)
+                if is_err(existing):
+                    return existing
+                current = existing.value
+                if edit.before is None:
+                    updated = "\n\n".join(
+                        part for part in (current.rstrip(), edit.after.strip()) if part
+                    )
+                    if updated:
+                        updated += "\n"
+                elif not edit.before or current.count(edit.before) != 1:
+                    return Err(
+                        AppError(
+                            AppErrorKind.CONFLICT,
+                            f"Memory passage is missing or ambiguous: {edit.path}",
+                        )
+                    )
+                else:
+                    updated = current.replace(edit.before, edit.after, 1)
+                if path == self._root.resolve() / "SOUL.md":
+                    checked = parse_soul(updated)
+                    if is_err(checked):
+                        return checked
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(path, updated)
         except (OSError, UnicodeError) as exc:
             return Err(_storage(f"Cannot write memory file: {exc}"))
         return Ok(None)
 
-    def iter_markdown_files(
+    def _iter_markdown_files(
         self,
     ) -> Result[tuple[tuple[str, Path, int, int], ...], AppError]:
-        blocked = self._integrity_error()
-        if blocked is not None:
-            return Err(blocked)
         if not self._root.exists():
             return Ok(())
         root = self._root.resolve()
@@ -252,7 +192,7 @@ class MemoryWorkspace:
                 try:
                     if not path.resolve().is_relative_to(root):
                         return Err(
-                            _validation(
+                            _storage(
                                 "Memory file escapes the memory directory: "
                                 f"{path.relative_to(self._root).as_posix()}"
                             )
@@ -276,7 +216,7 @@ class MemoryWorkspace:
         validated = _validate_prefix(prefix)
         if is_err(validated):
             return Err(validated.error)
-        listed = self.iter_markdown_files()
+        listed = self._iter_markdown_files()
         if is_err(listed):
             return Err(listed.error)
         files: list[tuple[str, int, tuple[str, ...]]] = []
@@ -311,7 +251,7 @@ class MemoryWorkspace:
         validated = _validate_prefix(path_prefix)
         if is_err(validated):
             return Err(validated.error)
-        listed = self.iter_markdown_files()
+        listed = self._iter_markdown_files()
         if is_err(listed):
             return Err(listed.error)
         needle = pattern.casefold()

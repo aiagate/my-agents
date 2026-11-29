@@ -8,9 +8,6 @@ from pydantic import ValidationError
 
 from my_agents.core.types import (
     AppErrorKind,
-    ContextBudget,
-    ProactivePolicy,
-    SecretStr,
 )
 from my_agents.shell.settings import (
     DEFAULT_LLM_BASE_URL,
@@ -25,34 +22,21 @@ def _settings(**values: object) -> Settings:
     return Settings.model_validate(values)
 
 
-def test_settings_defaults_expose_paths_and_budget_properties(tmp_path: Path) -> None:
+def test_settings_defaults_expose_runtime_settings_and_paths(tmp_path: Path) -> None:
     settings = _settings(DATA_DIR=tmp_path)
 
     assert settings.llm_model is None
     assert settings.llm_base_url == DEFAULT_LLM_BASE_URL
     assert settings.llm_api_key is None
-    assert settings.embedding_model is None
-    assert settings.embedding_base_url is None
-    assert settings.embedding_api_key is None
     assert settings.timezone == DEFAULT_TIMEZONE
-    assert settings.event_max_concurrency == 4
+    assert settings.heartbeat_interval_seconds == 900.0
     assert settings.llm_timeout_seconds == 60.0
     assert settings.llm_max_retries == 2
     assert settings.context_input_budget_tokens == 16000
-    assert settings.compaction_trigger_tokens == 6000
-    assert settings.recall_token_budget == 1500
-    assert settings.core_memory_max_chars == 4096
     assert settings.db_path == tmp_path / "state.db"
-    assert settings.memory_index_path == tmp_path / "memory_index.db"
     assert settings.memory_dir == tmp_path / "memory"
-    assert settings.resolved_embedding_base_url == DEFAULT_LLM_BASE_URL
-    assert settings.resolved_embedding_api_key is None
     assert settings.tzinfo == ZoneInfo("Asia/Tokyo")
     assert isinstance(settings.tzinfo, tzinfo)
-    assert settings.context_budget == ContextBudget(16000, 6000, 1500, 4096)
-    assert settings.proactive_policy == ProactivePolicy(
-        5, 22, 7, 10, tz=ZoneInfo("Asia/Tokyo")
-    )
     assert isinstance(settings.mcp_servers, Ok)
     assert settings.mcp_servers.value == ()
     assert settings.web_dist_dir is None
@@ -64,10 +48,7 @@ def test_settings_defaults_expose_paths_and_budget_properties(tmp_path: Path) ->
 def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "LLM_MODEL=from-dotenv\n"
-        "LLM_API_KEY=llm-secret-from-file\n"
-        "EMBEDDING_MODEL=dotenv-embed\n"
-        "PROACTIVE_DAILY_CAP=9\n",
+        "LLM_MODEL=from-dotenv\nLLM_API_KEY=llm-secret-from-file\n",
         encoding="utf-8",
     )
 
@@ -75,15 +56,9 @@ def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> Non
         env={
             "LLM_MODEL": "from-env",
             "LLM_BASE_URL": "https://llm.example/v1",
-            "EMBEDDING_MODEL": "embed-env",
-            "EMBEDDING_BASE_URL": "https://embed.example/v1/",
-            "EMBEDDING_API_KEY": "embed-secret",
             "DATA_DIR": str(tmp_path / "app"),
             "TIMEZONE": "UTC",
             "CONTEXT_INPUT_BUDGET_TOKENS": "9000",
-            "COMPACTION_TRIGGER_TOKENS": "4000",
-            "RECALL_TOKEN_BUDGET": "900",
-            "CORE_MEMORY_MAX_CHARS": "2048",
             "MCP_SERVERS_JSON": '{"s":{"command":"python"}}',
         },
         env_path=env_file,
@@ -95,55 +70,12 @@ def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> Non
     assert settings.llm_base_url == "https://llm.example/v1"
     assert settings.llm_api_key is not None
     assert settings.llm_api_key.get_secret_value() == "llm-secret-from-file"
-    assert settings.embedding_model == "embed-env"
-    assert settings.embedding_base_url == "https://embed.example/v1/"
-    assert settings.embedding_api_key is not None
-    assert settings.embedding_api_key.get_secret_value() == "embed-secret"
     assert settings.db_path == tmp_path / "app" / "state.db"
     assert settings.timezone == "UTC"
     assert settings.tzinfo.utcoffset(None) is not None
-    assert settings.context_budget == ContextBudget(9000, 4000, 900, 2048)
-    assert settings.proactive_daily_cap == 9
+    assert settings.context_input_budget_tokens == 9000
     assert isinstance(settings.mcp_servers, Ok)
     assert settings.mcp_servers.value[0].name == "s"
-
-
-def test_settings_blank_values_fall_back_and_resolved_secrets_prefer_embedding(
-    tmp_path: Path,
-) -> None:
-    settings = _settings(
-        DATA_DIR=tmp_path,
-        LLM_BASE_URL="   ",
-        LLM_API_KEY="llm-key",
-        EMBEDDING_BASE_URL=" ",
-        EMBEDDING_API_KEY=" ",
-        TIMEZONE="Europe/Berlin",
-        LOG_PATH=" ",
-        WEB_DIST_DIR=" ",
-    )
-
-    assert settings.llm_base_url == DEFAULT_LLM_BASE_URL
-    assert settings.embedding_base_url is None
-    assert settings.embedding_api_key is None
-    assert settings.resolved_embedding_base_url == DEFAULT_LLM_BASE_URL
-    resolved = settings.resolved_embedding_api_key
-    assert isinstance(resolved, SecretStr)
-    assert resolved.get_secret_value() == "llm-key"
-    assert settings.log_path is None
-    assert settings.web_dist_dir is None
-    assert settings.tzinfo == ZoneInfo("Europe/Berlin")
-
-    overridden = _settings(
-        DATA_DIR=tmp_path,
-        LLM_API_KEY="llm-key",
-        EMBEDDING_API_KEY="embed-key",
-        EMBEDDING_BASE_URL="https://embed.example/v1",
-        LLM_BASE_URL="https://llm.example/v1",
-    )
-    assert overridden.resolved_embedding_base_url == "https://embed.example/v1"
-    resolved_override = overridden.resolved_embedding_api_key
-    assert isinstance(resolved_override, SecretStr)
-    assert resolved_override.get_secret_value() == "embed-key"
 
 
 def test_settings_timezone_defaults_and_rejects_unknown_values() -> None:
@@ -164,20 +96,16 @@ def test_settings_timezone_defaults_and_rejects_unknown_values() -> None:
     assert "Unknown IANA timezone" in error.message
 
 
-def test_settings_event_max_concurrency_is_positive_and_parsed() -> None:
-    concurrency = load_settings(env={"EVENT_MAX_CONCURRENCY": "8"})
-    assert isinstance(concurrency, Ok)
-    assert concurrency.value.event_max_concurrency == 8
-    assert_err(
-        load_settings(env={"EVENT_MAX_CONCURRENCY": "0"}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="EVENT_MAX_CONCURRENCY",
-    )
-    assert_err(
-        load_settings(env={"EVENT_MAX_CONCURRENCY": "-1"}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="EVENT_MAX_CONCURRENCY",
-    )
+def test_settings_parses_positive_heartbeat_intervals() -> None:
+    loaded = load_settings(env={"HEARTBEAT_INTERVAL_SECONDS": "7.5"})
+    assert isinstance(loaded, Ok)
+    assert loaded.value.heartbeat_interval_seconds == 7.5
+    for invalid in ("0", "-1", "nan", "inf", "bad"):
+        assert_err(
+            load_settings(env={"HEARTBEAT_INTERVAL_SECONDS": invalid}),
+            kind=AppErrorKind.VALIDATION,
+            message_contains="HEARTBEAT_INTERVAL_SECONDS",
+        )
 
 
 def test_settings_llm_timeout_and_retries_validation() -> None:
@@ -202,35 +130,6 @@ def test_settings_llm_timeout_and_retries_validation() -> None:
             kind=AppErrorKind.VALIDATION,
             message_contains="LLM_MAX_RETRIES",
         )
-
-
-def test_settings_budget_relations_and_positive_bounds_are_validated() -> None:
-    with pytest.raises(
-        ValidationError, match="COMPACTION_TRIGGER_TOKENS must be less than"
-    ):
-        _settings(CONTEXT_INPUT_BUDGET_TOKENS=100, COMPACTION_TRIGGER_TOKENS=100)
-    with pytest.raises(ValidationError, match="RECALL_TOKEN_BUDGET must be less than"):
-        _settings(
-            CONTEXT_INPUT_BUDGET_TOKENS=100,
-            COMPACTION_TRIGGER_TOKENS=50,
-            RECALL_TOKEN_BUDGET=100,
-        )
-    with pytest.raises(
-        ValidationError, match="COMPACTION_TRIGGER_TOKENS must be less than"
-    ):
-        _settings(CONTEXT_INPUT_BUDGET_TOKENS=100, COMPACTION_TRIGGER_TOKENS=200)
-
-    error = assert_err(
-        load_settings(env={"CONTEXT_INPUT_BUDGET_TOKENS": "0"}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="Invalid setting 'CONTEXT_INPUT_BUDGET_TOKENS'",
-    )
-    assert "greater than 0" in error.message
-    assert_err(
-        load_settings(env={"RECALL_TOKEN_BUDGET": "-1"}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="Invalid setting 'RECALL_TOKEN_BUDGET'",
-    )
 
 
 def test_settings_resolves_optional_paths_and_rejects_broken_home(
@@ -307,10 +206,3 @@ def test_load_settings_reports_every_invalid_field_and_settings_scope() -> None:
     )
     assert "Invalid setting 'CONTEXT_INPUT_BUDGET_TOKENS'" in error.message
     assert "; " in error.message
-
-    scoped = assert_err(
-        load_settings(env={"COMPACTION_TRIGGER_TOKENS": "20000"}),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="Invalid setting 'settings'",
-    )
-    assert "COMPACTION_TRIGGER_TOKENS must be less than" in scoped.message
