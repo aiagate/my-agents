@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
@@ -41,6 +42,7 @@ from my_agents.core.types import (
     SecretStr,
     redact_secrets,
 )
+from my_agents.shell.engine import StartTool, outward_only
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.mcp import McpServerSpec, StdioMcpServer, build_toolsets
 from my_agents.shell.memory_workspace import MemoryWorkspace
@@ -60,8 +62,6 @@ _TRANSIENT_EXCEPTIONS: tuple[type[Exception], ...] = (
     ModelServerError,
     ModelUnavailableError,
 )
-
-type StartTool = Callable[[str, Awaitable[object]], str]
 
 
 def _is_transient_error(exc: Exception) -> bool:
@@ -109,7 +109,7 @@ class BackgroundToolset(WrapperToolset[None]):
             async with asyncio.timeout(self.timeout):
                 return await self.wrapped.call_tool(name, tool_args, ctx, tool)
 
-        return self.start(name, run())
+        return self.start(name, run(), json.dumps(tool_args, ensure_ascii=False))
 
 
 class LookupTools:
@@ -128,7 +128,7 @@ class LookupTools:
         query: Annotated[
             str,
             Field(
-                description="Text to look for in original conversation or observations.",
+                description="Text to look for in original conversation, observations, or tool results.",
                 min_length=1,
             ),
         ],
@@ -197,7 +197,7 @@ class LookupTools:
             tools=[
                 Tool(
                     self.search_records,
-                    description="Search the original conversation and observation records.",
+                    description="Search original conversation, observations, and tool results.",
                 ),
                 Tool(
                     self.read_record, description="Read the original record by its ID."
@@ -329,6 +329,8 @@ class Llm:
         event: str,
         conversation_id: str,
         invoke: Callable[[], Awaitable[AgentRunResult[T]]],
+        *,
+        can_retry: Callable[[], bool] = lambda: True,
     ) -> Result[T, AppError]:
         started = time.monotonic()
         attempt = 0
@@ -338,7 +340,11 @@ class Llm:
                     result = await invoke()
             except Exception as exc:
                 duration_ms = round((time.monotonic() - started) * 1000.0, 2)
-                if attempt < self._max_retries and _is_transient_error(exc):
+                if (
+                    attempt < self._max_retries
+                    and _is_transient_error(exc)
+                    and can_retry()
+                ):
                     delay = self._retry_base_delay * (2**attempt)
                     self._logger.log(
                         LogEntry(
@@ -395,11 +401,19 @@ class Llm:
         self, prompt: str, instructions: str, start_tool: StartTool
     ) -> Result[CharacterDecision, AppError]:
         lookup = LookupTools(self._store, self._workspace)
+        effects_started = False
+
+        def start_once(name: str, work: Awaitable[object], purpose: str = "", /) -> str:
+            nonlocal effects_started
+            effects_started = True
+            return start_tool(name, work, self.redact(purpose))
+
         tools = [
             lookup.toolset(),
             *(
-                BackgroundToolset(toolset, start_tool, self._timeout_seconds)
+                BackgroundToolset(toolset, start_once, self._timeout_seconds)
                 for toolset in self._external_toolsets
+                if start_tool is not outward_only
             ),
         ]
         result = await self._run(
@@ -412,6 +426,7 @@ class Llm:
                 toolsets=tools,
                 usage_limits=_REQUEST_LIMITS,
             ),
+            can_retry=lambda: not effects_started,
         )
         if lookup.error is not None:
             return Err(AppError(lookup.error.kind, self.redact(lookup.error.message)))

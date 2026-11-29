@@ -2,7 +2,7 @@ import asyncio
 import importlib
 import json
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -28,7 +28,7 @@ from my_agents.core.types import (
     TimelineItem,
     TimelineKind,
 )
-from my_agents.shell.engine import CharacterEngine
+from my_agents.shell.engine import CharacterEngine, StartTool
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.mcp import HttpMcpServer, McpEventSubscription
 from my_agents.shell.mcp_events import McpEventReceiver
@@ -102,13 +102,14 @@ class _FakeLlm:
         self,
         prompt: str,
         instructions: str,
-        start_tool: Callable[[str, Awaitable[object]], str],
+        start_tool: StartTool,
     ) -> Result[CharacterDecision, AppError]:
         del instructions, start_tool
-        if "first user message" in prompt and self.release is not None:
+        current = prompt.rsplit("Current stimulus:\n", maxsplit=1)[-1]
+        if "first user message" in current and self.release is not None:
             self.entered.set()
             assert await asyncio.to_thread(self.release.wait, 5)
-        if "server test user message" in prompt or "first user message" in prompt:
+        if "server test user message" in current or "first user message" in current:
             return self.decision
         return Ok(CharacterDecision())
 

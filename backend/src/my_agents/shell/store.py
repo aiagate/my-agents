@@ -337,10 +337,10 @@ class Store:
     ) -> Result[tuple[Record, ...], AppError]:
         def run(connection: sqlite3.Connection) -> tuple[Record, ...]:
             rows = connection.execute(
-                "SELECT * FROM records WHERE kind IN ('user', 'assistant', 'observation') "
+                "SELECT * FROM records WHERE kind IN ('user', 'assistant', 'observation', 'tool_result') "
                 "AND (instr(lower(content), lower(?)) > 0 "
                 "OR instr(lower(name), lower(?)) > 0 "
-                "OR (kind = 'observation' AND instr(lower(data_json), lower(?)) > 0)) "
+                "OR (kind IN ('observation', 'tool_result') AND instr(lower(data_json), lower(?)) > 0)) "
                 "ORDER BY record_id DESC LIMIT ?",
                 (query, query, query, limit),
             )

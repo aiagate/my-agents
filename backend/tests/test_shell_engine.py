@@ -939,7 +939,7 @@ async def test_restart_recovers_due_reflection_before_its_judgment(
     now = datetime(2026, 11, 30, 9, tzinfo=UTC)
     due = now + timedelta(milliseconds=100)
     topic = "Revisit the interview."
-    model = _PendingJudgment("Hold this judgment.")
+    model = _PendingJudgment(topic)
     model.decision = lambda stimulus, _tool: CharacterDecision(
         reflection=ReflectionRequest(due_at=due, topic=topic)
         if "Plan a reflection." in stimulus
@@ -952,8 +952,9 @@ async def test_restart_recovers_due_reflection_before_its_judgment(
     async with _running(tmp_path, model, clock=clock) as (engine, store, _settings):
         await _read(model.decisions)
         assert isinstance(await engine.submit_message("Plan a reflection."), Ok)
-        assert isinstance(await engine.submit_message("Hold this judgment."), Ok)
-        await asyncio.wait_for(model.pending.wait(), timeout=3)
+        assert "Plan a reflection." in (await _read(model.decisions))[0]
+        await _read(model.memories)
+        await _read(model.memories)
         assert store.next_reflection() == Ok(due)
         now = due + timedelta(seconds=1)
         async with asyncio.timeout(3):
@@ -965,8 +966,8 @@ async def test_restart_recovers_due_reflection_before_its_judgment(
                 ):
                     break
                 await asyncio.sleep(0.01)
-        assert model.decisions.qsize() == 1
-        assert "Plan a reflection." in (await _read(model.decisions))[0]
+        await asyncio.wait_for(model.pending.wait(), timeout=3)
+        assert model.decisions.empty()
 
     restarted = _Model()
     async with _running(tmp_path, restarted, clock=clock):
@@ -975,3 +976,100 @@ async def test_restart_recovers_due_reflection_before_its_judgment(
         assert '"kind": "heartbeat"' in current
         assert topic in current, current
         assert due.isoformat(timespec="microseconds") in current, current
+
+
+@pytest.mark.anyio
+async def test_stale_speech_can_be_revised_without_restarting_background_work(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finish_tool = asyncio.Event()
+    rechecked = asyncio.Event()
+    calls = 0
+
+    async def search() -> str:
+        nonlocal calls
+        calls += 1
+        await finish_tool.wait()
+        return "A 4-person option"
+
+    class Model(_Model):
+        async def decide(
+            self, prompt: str, instructions: str, start_tool: StartTool
+        ) -> Result[CharacterDecision, AppError]:
+            current = prompt.split("Current stimulus:\n")[1]
+            if "Pending outward response (undelivered)" in current:
+                assert "There are four of us." in prompt
+                assert "Got it, four." in prompt
+                assert "The two-seat ride works." in current
+                assert "Check for a four-seat ride" in prompt
+                assert "Scheduled" not in start_tool("search", search())
+                rechecked.set()
+                return Ok(CharacterDecision(speech="I’m checking a four-seat ride."))
+            if '"content": "Find us a ride."' in current:
+                assert "Scheduled" in start_tool(
+                    "search", search(), "Check for a four-seat ride"
+                )
+                started.set()
+                await release.wait()
+                return Ok(CharacterDecision(speech="The two-seat ride works."))
+            if '"content": "There are four of us."' in current:
+                assert "Check for a four-seat ride" in prompt
+                return Ok(CharacterDecision(speech="Got it, four."))
+            return await super().decide(prompt, instructions, start_tool)
+
+    model = Model()
+    async with (
+        _running(tmp_path, model) as (engine, store, _settings),
+        aclosing(engine.subscribe()) as stream,
+    ):
+        await _read(model.decisions)
+        origin = await engine.submit_message("Find us a ride.")
+        assert isinstance(origin, Ok)
+        await asyncio.wait_for(started.wait(), timeout=3)
+        assert isinstance(await engine.submit_message("There are four of us."), Ok)
+        await _until(stream, lambda item: item.content == "Got it, four.")
+        release.set()
+        await _until(
+            stream, lambda item: item.content == "I’m checking a four-seat ride."
+        )
+        assert rechecked.is_set()
+        assert calls == 1
+        finish_tool.set()
+        prompt, _ = await _read(model.decisions)
+        assert "A 4-person option" in prompt
+        assert "I’m checking a four-seat ride." in prompt
+        assert "The two-seat ride works." not in prompt
+        assert "Check for a four-seat ride" in prompt
+        records = store.search_records("A 4-person option", limit=6)
+        assert isinstance(records, Ok)
+        assert [record.related_id for record in records.value] == [
+            origin.value.message_id
+        ]
+
+
+@pytest.mark.anyio
+async def test_active_work_leaves_room_for_current_message(tmp_path: Path) -> None:
+    release = asyncio.Event()
+
+    async def search() -> None:
+        await release.wait()
+
+    def decide(current: str, tool: StartTool) -> CharacterDecision:
+        if "Start both searches." in current:
+            tool("first_search", search(), "A" * 500)
+            tool("second_search", search(), "B" * 500)
+        return CharacterDecision()
+
+    model = _Model(decide)
+    async with _running(tmp_path, model, budget=1200) as (engine, _store, _settings):
+        await _read(model.decisions)
+        assert isinstance(await engine.submit_message("Start both searches."), Ok)
+        await _read(model.decisions)
+        check_in = "Still there? " + "X" * 300
+        assert isinstance(await engine.submit_message(check_in), Ok)
+        prompt, _ = await _read(model.decisions)
+        assert check_in in prompt
+        assert "second_search" in prompt
+        assert "first_search" not in prompt

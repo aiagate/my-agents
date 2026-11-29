@@ -42,12 +42,17 @@ class _Logger:
         return
 
 
-def _never_start_tool(_name: str, _tool: Awaitable[object]) -> str:
+def _never_start_tool(
+    _name: str, _tool: Awaitable[object], _purpose: str = "", /
+) -> str:
     raise AssertionError("Unexpected external tool")
 
 
 @pytest.mark.anyio
-async def test_external_tool_is_scheduled_while_model_can_reply(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fails_after_tool", [False, True])
+async def test_external_tool_is_scheduled_while_model_can_reply(
+    tmp_path: Path, fails_after_tool: bool
+) -> None:
     release = asyncio.Event()
     tasks: list[asyncio.Future[object]] = []
     registered: list[str] = []
@@ -58,7 +63,7 @@ async def test_external_tool_is_scheduled_while_model_can_reply(tmp_path: Path) 
         await release.wait()
         return "Kyoto: sunny"
 
-    def start_tool(name: str, work: Awaitable[object]) -> str:
+    def start_tool(name: str, work: Awaitable[object], _purpose: str = "", /) -> str:
         registered.append(name)
         tasks.append(asyncio.ensure_future(work))
         return "Scheduled; completion will arrive separately."
@@ -71,6 +76,8 @@ async def test_external_tool_is_scheduled_while_model_can_reply(tmp_path: Path) 
             assert "weather" in [item.name for item in info.function_tools]
             return ModelResponse(parts=[ToolCallPart("weather", {})])
         assert results[0].content == "Scheduled; completion will arrive separately."
+        if fails_after_tool:
+            raise TimeoutError("provider deadline ended")
         return ModelResponse(
             parts=[ToolCallPart(info.output_tools[0].name, {"speech": "I’ll check."})]
         )
@@ -86,9 +93,15 @@ async def test_external_tool_is_scheduled_while_model_can_reply(tmp_path: Path) 
     assert await llm.start() == Ok(None)
     try:
         async with asyncio.timeout(3):
-            assert await llm.decide("Weather?", "Character", start_tool) == Ok(
-                CharacterDecision(speech="I’ll check.")
-            )
+            decision = await llm.decide("Weather?", "Character", start_tool)
+            if fails_after_tool:
+                assert_err(
+                    decision,
+                    kind=AppErrorKind.LLM,
+                    message_contains="provider deadline ended",
+                )
+            else:
+                assert decision == Ok(CharacterDecision(speech="I’ll check."))
             assert registered == ["weather"]
             assert not tasks[0].done()
             release.set()
