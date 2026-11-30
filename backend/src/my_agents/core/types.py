@@ -6,15 +6,11 @@ __all__ = [
     "DEFAULT_CONVERSATION_ID",
     "EventReceipt",
     "EventStatus",
-    "MemoryDecision",
-    "MemoryEdit",
     "MessageOrigin",
     "ProactiveNotice",
     "Record",
     "RecordKind",
-    "ReflectionRequest",
     "SecretStr",
-    "SoulDocument",
     "StandingMemory",
     "TimelineItem",
     "TimelineKind",
@@ -63,14 +59,8 @@ class TimelineKind(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class SoulDocument:
-    name: str
-    body: str
-
-
-@dataclass(frozen=True, slots=True)
 class StandingMemory:
-    soul: SoulDocument
+    soul_md: str
     user_md: str = ""
     memory_md: str = ""
 
@@ -144,17 +134,6 @@ class Record:
     external_id: str | None = None
 
 
-class ReflectionRequest(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    due_at: AwareDatetime = Field(
-        description="When to reconsider this topic, with a time zone."
-    )
-    topic: str = Field(
-        min_length=1, description="What to reconsider in the situation at that time."
-    )
-
-
 class CharacterDecision(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -163,27 +142,4 @@ class CharacterDecision(BaseModel):
     )
     reaction: str | None = Field(
         default=None, description="An emoji or brief reaction when suitable."
-    )
-    reflection: ReflectionRequest | None = Field(
-        default=None, description="A topic to reconsider at a specific future time."
-    )
-
-
-class MemoryEdit(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    path: str = Field(
-        description="Relative Markdown path such as MEMORY.md, USER.md, SOUL.md, or notes/interview.md."
-    )
-    before: str | None = Field(
-        description="Exact existing passage to replace, or null to append to the file."
-    )
-    after: str = Field(description="Replacement or appended Markdown.")
-
-
-class MemoryDecision(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    edit: MemoryEdit | None = Field(
-        default=None, description="An optional lasting memory or personality update."
     )

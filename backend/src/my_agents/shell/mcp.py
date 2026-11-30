@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.toolsets import PrefixedToolset
 
 from my_agents.core.types import AppError, AppErrorKind, SecretStr
 
@@ -188,5 +189,8 @@ def build_toolsets(
     servers: Sequence[McpServerSpec],
     *,
     base_env: Mapping[str, str],
-) -> tuple[MCPToolset[None], ...]:
-    return tuple(_toolset(server, base_env) for server in servers)
+) -> tuple[PrefixedToolset[None], ...]:
+    return tuple(
+        _toolset(server, base_env).prefixed(f"mcp{index}")
+        for index, server in enumerate(servers, start=1)
+    )

@@ -21,7 +21,7 @@ echo "exit=$result"
 test "$result" -eq 0
 ```
 
-E2E は `/health`、起動時 HEARTBEAT、MCP Events の購読と署名検証、MCP ツールの実行中に受け付けた発言、結果到着後の文脈、SSE 再配信、Markdown 更新、記憶の読み書きの失敗、モデル障害、SIGINT 後の終了を確認する。
+E2E は `/health`、起動時 HEARTBEAT による無言の記憶更新、MCP Events の購読と署名検証、MCP ツールの実行中に受け付けた発言、結果到着後の文脈、SSE 再配信、会話後の Markdown 更新とその失敗、記憶ディレクトリ外への読み取り拒否、モデル障害、SIGINT 後の終了を確認する。
 
 ## 手動起動
 

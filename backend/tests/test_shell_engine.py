@@ -8,24 +8,37 @@ from pathlib import Path
 
 import pytest
 from flow_res import Err, Ok, Result
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from my_agents.core.types import (
     AppError,
     AppErrorKind,
     CharacterDecision,
-    MemoryDecision,
-    MemoryEdit,
     MessageOrigin,
     ProactiveNotice,
     Record,
     RecordKind,
-    ReflectionRequest,
     TimelineItem,
     TimelineKind,
 )
-from my_agents.shell.engine import CharacterEngine, StartTool
+from my_agents.shell.engine import (
+    CharacterEngine,
+    EngineLlm,
+    ScheduleReflection,
+    StartTool,
+)
+from my_agents.shell.llm import Llm
 from my_agents.shell.logger import NOOP_LOGGER
 from my_agents.shell.memory_workspace import MemoryWorkspace
+from my_agents.shell.references import RecordId, References
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import Store
 from tests.helpers import assert_err
@@ -36,7 +49,8 @@ class _Model:
     decision: Callable[[str, StartTool], CharacterDecision] = lambda _prompt, _tool: (
         CharacterDecision()
     )
-    memory: Callable[[str], Awaitable[Result[MemoryDecision, AppError]]] | None = None
+    memory: Callable[[str], Awaitable[Result[str, AppError]]] | None = None
+    schedule: Callable[[str, ScheduleReflection], Awaitable[None]] | None = None
     decisions: asyncio.Queue[tuple[str, str]] = field(default_factory=asyncio.Queue)
     memories: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
     closed: bool = False
@@ -48,18 +62,40 @@ class _Model:
         self.closed = True
 
     async def decide(
-        self, prompt: str, instructions: str, start_tool: StartTool
+        self,
+        prompt: str,
+        instructions: str,
+        start_tool: StartTool,
+        schedule_reflection: ScheduleReflection | None,
+        references: References[RecordId],
     ) -> Result[CharacterDecision, AppError]:
+        del references
+        current = prompt.split("Current stimulus:\n")[1]
+        if self.schedule is not None and schedule_reflection is not None:
+            await self.schedule(current, schedule_reflection)
         self.decisions.put_nowait((prompt, instructions))
-        return Ok(self.decision(prompt.split("Current stimulus:\n")[1], start_tool))
+        return Ok(self.decision(current, start_tool))
+
+    async def introspect(
+        self,
+        prompt: str,
+        instructions: str,
+        start_tool: StartTool,
+        schedule_reflection: ScheduleReflection | None,
+        references: References[RecordId],
+    ) -> Result[CharacterDecision, AppError]:
+        assert "private opportunity for introspection" in instructions
+        return await self.decide(
+            prompt, instructions, start_tool, schedule_reflection, references
+        )
 
     async def remember(
-        self, prompt: str, _instructions: str
-    ) -> Result[MemoryDecision, AppError]:
+        self, prompt: str, _instructions: str, _references: References[RecordId]
+    ) -> Result[str, AppError]:
         self.memories.put_nowait(prompt)
         if self.memory is not None:
             return await self.memory(prompt)
-        return Ok(MemoryDecision())
+        return Ok("Done.")
 
 
 @dataclass
@@ -88,10 +124,24 @@ async def _until(
     raise AssertionError("The timeline ended before the expected item arrived.")
 
 
+async def _wait_for_idle(engine: CharacterEngine) -> None:
+    async with aclosing(engine.subscribe()) as stream:
+        await _until(
+            stream,
+            lambda item: item.kind is TimelineKind.STATUS and item.content == "idle",
+        )
+
+
+async def _wait_for_startup(engine: CharacterEngine, model: _Model) -> None:
+    prompt, _ = await _read(model.decisions)
+    assert '"kind": "heartbeat"' in prompt.split("Current stimulus:\n")[1]
+    await _wait_for_idle(engine)
+
+
 @asynccontextmanager
 async def _running(
     tmp_path: Path,
-    model: _Model,
+    model: EngineLlm,
     *,
     push: _Push | None = None,
     interval: float = 900,
@@ -145,8 +195,7 @@ async def test_tool_completion_uses_new_context_without_blocking_next_utterance(
 
     model = _Model(decide)
     async with _running(tmp_path, model) as (engine, store, _settings):
-        await _read(model.decisions)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         async with aclosing(engine.subscribe()) as stream:
             assert (await anext(stream)).content == "idle"
             first = await engine.submit_message("Tokyo weather?")
@@ -194,7 +243,7 @@ async def test_tool_completion_uses_new_context_without_blocking_next_utterance(
 
 
 @pytest.mark.anyio
-async def test_memory_write_runs_in_parallel_with_conversation_and_failure_preserves_reply(
+async def test_pending_memory_update_allows_new_reply_and_memory_update(
     tmp_path: Path,
 ) -> None:
     release_edit = asyncio.Event()
@@ -206,22 +255,15 @@ async def test_memory_write_runs_in_parallel_with_conversation_and_failure_prese
             return CharacterDecision(speech="Bring a printed résumé.")
         return CharacterDecision()
 
-    async def remember(prompt: str) -> Result[MemoryDecision, AppError]:
+    async def remember(prompt: str) -> Result[str, AppError]:
         if "interview tomorrow" in prompt:
             await release_edit.wait()
-            return Ok(
-                MemoryDecision(
-                    edit=MemoryEdit(
-                        path="MEMORY.md", before="stale", after="interview tomorrow"
-                    )
-                )
-            )
-        return Ok(MemoryDecision())
+            return Err(AppError(AppErrorKind.LLM, "Memory tool failed"))
+        return Ok("Done.")
 
     model = _Model(decide, remember)
     async with _running(tmp_path, model) as (engine, _store, settings):
-        await _read(model.decisions)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         (settings.memory_dir / "MEMORY.md").write_text(
             "# MEMORY\n\nI care about this interview.\n"
         )
@@ -240,11 +282,10 @@ async def test_memory_write_runs_in_parallel_with_conversation_and_failure_prese
             await _until(stream, lambda item: item.content == "Bring a printed résumé.")
             next_prompt, _instructions = await _read(model.decisions)
             assert "My interview tomorrow makes me nervous." in next_prompt
+            assert "What should I bring?" in await _read(model.memories)
             release_edit.set()
             failure = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
-            assert (
-                "Memory passage is missing or ambiguous: MEMORY.md" in failure.content
-            )
+            assert failure.content == "Memory tool failed"
             await engine.submit_message("Thanks!")
             await _read(model.decisions)
         timeline = engine.get_timeline()
@@ -258,8 +299,7 @@ async def test_memory_read_failure_keeps_original_record_and_stops_response(
 ) -> None:
     model = _Model()
     async with _running(tmp_path, model) as (engine, store, settings):
-        await _read(model.decisions)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         (settings.memory_dir / "SOUL.md").write_bytes(b"\xff")
         async with aclosing(engine.subscribe()) as stream:
             accepted = await engine.submit_message("  Original wording.  ")
@@ -291,8 +331,9 @@ async def test_observation_is_preserved_and_push_only_delivers_character_speech(
     observed_at = now - timedelta(minutes=30)
     model = _Model(decide)
     push = _Push()
-    async with _running(tmp_path, model, push=push) as (engine, store, _settings):
-        await _read(model.decisions)
+    async with _running(tmp_path, model, push=push) as (engine, store, settings):
+        await _wait_for_startup(engine, model)
+        (settings.memory_dir / "SOUL.md").write_text("# Custom\n", encoding="utf-8")
         accepted = await engine.ingest_observation(
             "mcp-phone",
             "event-1",
@@ -328,28 +369,138 @@ async def test_observation_is_preserved_and_push_only_delivers_character_speech(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("from_heartbeat", [False, True])
 async def test_future_reflection_wakes_without_waiting_for_heartbeat(
-    tmp_path: Path,
+    tmp_path: Path, from_heartbeat: bool
 ) -> None:
-    def decide(current: str, _start_tool: StartTool) -> CharacterDecision:
-        if "plan for later" in current:
-            return CharacterDecision(
-                reflection=ReflectionRequest(
-                    due_at=datetime.now(UTC) + timedelta(seconds=0.25),
-                    topic="Recall the interview.",
+    async def schedule(current: str, tool: ScheduleReflection) -> None:
+        if ('"kind": "heartbeat"' if from_heartbeat else "plan for later") in current:
+            assert (
+                await tool(
+                    datetime.now(UTC) + timedelta(seconds=0.25), "Recall the interview."
                 )
+                == "Reflection scheduled."
             )
-        return CharacterDecision()
 
-    model = _Model(decide)
+    model = _Model(schedule=schedule)
     async with _running(tmp_path, model) as (engine, _store, _settings):
         initial, _instructions = await _read(model.decisions)
         assert '"kind": "heartbeat"' in initial
-        await engine.submit_message("plan for later")
-        await _read(model.decisions)
+        if not from_heartbeat:
+            await engine.submit_message("plan for later")
+            await _read(model.decisions)
         fresh, _instructions = await _read(model.decisions)
         assert '"kind": "reflection"' in fresh.split("Current stimulus:\n")[1]
         assert "Recall the interview." in fresh
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fails_after_tool", [False, True])
+async def test_character_corrects_reflection_time_inline_and_schedules_once(
+    tmp_path: Path, fails_after_tool: bool
+) -> None:
+    settings = Settings(data_dir=tmp_path)
+    store = Store(settings.db_path)
+    now = datetime.now(UTC)
+    future = now + timedelta(hours=1)
+    topic = "Revisit the interview."
+    decisions = 0
+    heartbeat_seen = asyncio.Event()
+
+    async def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal decisions
+        tools = {item.name for item in info.function_tools}
+        if not info.output_tools:
+            assert "schedule_reflection" not in tools
+            return ModelResponse(parts=[TextPart("Done.")])
+        assert "schedule_reflection" in tools
+        prompt = next(
+            part.content
+            for part in messages[0].parts
+            if isinstance(part, UserPromptPart)
+        )
+        assert isinstance(prompt, str)
+        if '"kind": "heartbeat"' in prompt.split("Current stimulus:\n", 1)[1]:
+            heartbeat_seen.set()
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+        results = [
+            part.content
+            for part in messages[-1].parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if not results:
+            decisions += 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "schedule_reflection",
+                        {
+                            "due_at": (now - timedelta(hours=1)).isoformat(),
+                            "topic": topic,
+                        },
+                    )
+                ]
+            )
+        if results == [
+            "Reflection time must be in the future. Supply a later due_at with a time zone."
+        ]:
+            assert await asyncio.to_thread(store.next_reflection) == Ok(None)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "schedule_reflection",
+                        {"due_at": future.isoformat(), "topic": topic},
+                    ),
+                    ToolCallPart(
+                        "schedule_reflection",
+                        {"due_at": future.isoformat(), "topic": topic},
+                    ),
+                ]
+            )
+        assert len(results) == 2
+        assert "Reflection scheduled." in results
+        assert "A reflection is already scheduled for this decision." in results
+        assert await asyncio.to_thread(store.next_reflection) == Ok(future)
+        if fails_after_tool:
+            raise TimeoutError("Provider timed out after inline scheduling")
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name, {"speech": "I’ll revisit the interview."}
+                )
+            ]
+        )
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=store,
+        workspace=MemoryWorkspace(settings.memory_dir),
+        logger=NOOP_LOGGER,
+        max_retries=1,
+        retry_base_delay=0,
+    )
+    async with _running(tmp_path, llm, clock=lambda: now) as (engine, _, _):
+        await asyncio.wait_for(heartbeat_seen.wait(), timeout=3)
+        await _wait_for_idle(engine)
+        async with aclosing(engine.subscribe()) as stream:
+            assert isinstance(await engine.submit_message("Plan a reflection."), Ok)
+            if fails_after_tool:
+                failed = await _until(
+                    stream, lambda item: item.kind is TimelineKind.ERROR
+                )
+                assert "Provider timed out after inline scheduling" in failed.content
+            else:
+                await _until(
+                    stream, lambda item: item.content == "I’ll revisit the interview."
+                )
+        assert decisions == 1
+        wakeup = store.record_wakeup(future, heartbeat=False)
+        assert isinstance(wakeup, Ok)
+        assert wakeup.value is not None
+        assert [
+            entry["topic"]
+            for entry in json.loads(wakeup.value.data_json)["reflections"]
+        ] == [topic]
 
 
 @pytest.mark.anyio
@@ -374,14 +525,96 @@ async def test_startup_heartbeat_reconsiders_overdue_reflection_and_periodic_con
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("memory_readable", [True, False])
+async def test_stale_heartbeat_speech_is_reconsidered_after_introspection(
+    tmp_path: Path, memory_readable: bool
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    revised_memory = "Outward response depends on this new update."
+
+    class Model(_Model):
+        async def introspect(
+            self,
+            prompt: str,
+            instructions: str,
+            start_tool: StartTool,
+            schedule_reflection: ScheduleReflection | None,
+            references: References[RecordId],
+        ) -> Result[CharacterDecision, AppError]:
+            del prompt, start_tool, references
+            assert schedule_reflection is not None
+            assert "schedule_reflection" in instructions
+            assert revised_memory not in instructions
+            assert not entered.is_set()
+            entered.set()
+            await release.wait()
+            memory_path = tmp_path / "memory" / "MEMORY.md"
+            memory_path.write_bytes(
+                revised_memory.encode() if memory_readable else b"\xff"
+            )
+            return Ok(CharacterDecision(speech="Are you free?"))
+
+        async def decide(
+            self,
+            prompt: str,
+            instructions: str,
+            start_tool: StartTool,
+            schedule_reflection: ScheduleReflection | None,
+            references: References[RecordId],
+        ) -> Result[CharacterDecision, AppError]:
+            current = prompt.split("Current stimulus:\n")[1]
+            if '"kind": "heartbeat"' in current:
+                assert schedule_reflection is None
+                assert "schedule_reflection" not in instructions
+                assert "Are you free?" in current
+                assert "I'm busy." in prompt
+                assert revised_memory in instructions
+                assert "private opportunity for introspection" not in instructions
+            return await super().decide(
+                prompt, instructions, start_tool, schedule_reflection, references
+            )
+
+    model = Model()
+    push = _Push()
+    async with _running(tmp_path, model, push=push) as (engine, _, settings):
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        memory_path = settings.memory_dir / "MEMORY.md"
+        assert isinstance(await engine.submit_message("I'm busy."), Ok)
+        assert "I'm busy." in (await _read(model.decisions))[0]
+        assert "I'm busy." in await _read(model.memories)
+        async with aclosing(engine.subscribe()) as stream:
+            release.set()
+            if memory_readable:
+                assert "Are you free?" in (await _read(model.decisions))[0]
+                assert memory_path.read_text() == revised_memory
+            else:
+                failure = await _until(
+                    stream, lambda item: item.kind is TimelineKind.ERROR
+                )
+                assert "Cannot read memory file MEMORY.md" in failure.content
+                assert model.decisions.empty()
+        await _wait_for_idle(engine)
+        assert model.memories.empty()
+        assert push.notices.empty()
+
+
+@pytest.mark.anyio
 async def test_restart_recovers_reflection_interrupted_during_decision(
     tmp_path: Path,
 ) -> None:
     class InterruptedModel(_Model):
         async def decide(
-            self, prompt: str, instructions: str, start_tool: StartTool
+            self,
+            prompt: str,
+            instructions: str,
+            start_tool: StartTool,
+            schedule_reflection: ScheduleReflection | None,
+            references: References[RecordId],
         ) -> Result[CharacterDecision, AppError]:
-            await super().decide(prompt, instructions, start_tool)
+            await super().decide(
+                prompt, instructions, start_tool, schedule_reflection, references
+            )
             await asyncio.Future()
             return Ok(CharacterDecision())
 
@@ -400,7 +633,8 @@ async def test_restart_recovers_reflection_interrupted_during_decision(
         assert '"kind": "heartbeat"' in current
         assert due_at.isoformat(timespec="microseconds") in current
         assert topic in current
-        await _read(recovered.memories)
+        await _wait_for_idle(engine)
+        assert recovered.memories.empty()
         assert engine.get_timeline() == Ok(())
 
     next_startup = _Model()
@@ -413,25 +647,29 @@ async def test_restart_recovers_reflection_interrupted_during_decision(
 async def test_reply_failure_can_still_update_memory(tmp_path: Path) -> None:
     class FailingModel(_Model):
         async def decide(
-            self, prompt: str, instructions: str, start_tool: StartTool
+            self,
+            prompt: str,
+            instructions: str,
+            start_tool: StartTool,
+            schedule_reflection: ScheduleReflection | None,
+            references: References[RecordId],
         ) -> Result[CharacterDecision, AppError]:
             if "Sora should speak gently." in prompt:
                 return Err(AppError(AppErrorKind.LLM, "Model decision failed"))
-            return await super().decide(prompt, instructions, start_tool)
-
-    async def remember(prompt: str) -> Result[MemoryDecision, AppError]:
-        if "Sora should speak gently." in prompt:
-            return Ok(
-                MemoryDecision(
-                    edit=MemoryEdit(path="SOUL.md", before=None, after="Speak gently.")
-                )
+            return await super().decide(
+                prompt, instructions, start_tool, schedule_reflection, references
             )
-        return Ok(MemoryDecision())
+
+    async def remember(prompt: str) -> Result[str, AppError]:
+        if "Sora should speak gently." in prompt:
+            soul = settings.memory_dir / "SOUL.md"
+            with soul.open("a", encoding="utf-8") as handle:
+                handle.write("\nSpeak gently.\n")
+        return Ok("Done.")
 
     model = FailingModel(memory=remember)
     async with _running(tmp_path, model) as (engine, _store, settings):
-        await _read(model.decisions)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         async with aclosing(engine.subscribe()) as stream:
             await engine.submit_message("Sora should speak gently.")
             error = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
@@ -500,7 +738,7 @@ async def test_unrecorded_inputs_fail_to_accept_and_storage_notice_can_be_transi
         _settings,
     ):
         assert isinstance(store, _FailingStore)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         store.blocked.update(
             {RecordKind.USER, RecordKind.OBSERVATION, RecordKind.ERROR}
         )
@@ -557,7 +795,7 @@ async def test_character_activity_reports_when_output_cannot_be_recorded(
         _settings,
     ):
         assert isinstance(store, _FailingStore)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         store.blocked.add(failed_kind)
         async with aclosing(engine.subscribe()) as stream:
             await engine.submit_message("Hello")
@@ -575,10 +813,10 @@ async def test_character_activity_reports_when_output_cannot_be_recorded(
 async def test_record_search_failure_stops_decision_but_memory_failure_is_also_reported(
     tmp_path: Path,
 ) -> None:
-    async def remember(prompt: str) -> Result[MemoryDecision, AppError]:
+    async def remember(prompt: str) -> Result[str, AppError]:
         if "Lost context" in prompt:
             return Err(AppError(AppErrorKind.LLM, "Could not decide what to remember"))
-        return Ok(MemoryDecision())
+        return Ok("Done.")
 
     model = _Model(memory=remember)
     async with _running(tmp_path, model, store_type=_FailingStore) as (
@@ -587,8 +825,7 @@ async def test_record_search_failure_stops_decision_but_memory_failure_is_also_r
         _settings,
     ):
         assert isinstance(store, _FailingStore)
-        await _read(model.decisions)
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         store.block_lookup = True
         async with aclosing(engine.subscribe()) as stream:
             await engine.submit_message("Lost context")
@@ -600,20 +837,18 @@ async def test_record_search_failure_stops_decision_but_memory_failure_is_also_r
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("past", [False, True])
-async def test_invalid_or_unwritable_reflection_is_visible(
+async def test_unwritable_reflection_is_reported(
     tmp_path: Path,
-    past: bool,
 ) -> None:
-    def decide(current: str, _start_tool: StartTool) -> CharacterDecision:
+    async def schedule(current: str, tool: ScheduleReflection) -> None:
         if '"kind": "user"' in current:
-            due = datetime.now(UTC) + timedelta(hours=-1 if past else 1)
-            return CharacterDecision(
-                reflection=ReflectionRequest(due_at=due, topic="Check back in")
+            assert (
+                await tool(datetime.now(UTC) + timedelta(hours=1), "Check back in")
+                == "The reflection could not be saved."
             )
-        return CharacterDecision()
 
-    async with _running(tmp_path, _Model(decide), store_type=_FailingStore) as (
+    model = _Model(schedule=schedule)
+    async with _running(tmp_path, model, store_type=_FailingStore) as (
         engine,
         store,
         _settings,
@@ -623,11 +858,9 @@ async def test_invalid_or_unwritable_reflection_is_visible(
         async with aclosing(engine.subscribe()) as stream:
             await engine.submit_message("Schedule a reflection")
             failed = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
-        assert failed.content == (
-            "Reflection time must be in the future."
-            if past
-            else "Cannot save reflection"
-        )
+        assert failed.content == "Cannot save reflection"
+        assert store.next_reflection() == Ok(None)
+        await _wait_for_idle(engine)
 
 
 @pytest.mark.anyio
@@ -635,7 +868,7 @@ async def test_context_budget_preserves_latest_input_and_hides_oversized_older_h
     tmp_path: Path,
 ) -> None:
     model = _Model()
-    async with _running(tmp_path, model, budget=1200) as (engine, _store, _settings):
+    async with _running(tmp_path, model, budget=1800) as (engine, _store, _settings):
         await _read(model.decisions)
         async with aclosing(engine.subscribe()) as stream:
             old = "Oldest input " + "A" * 7000
@@ -661,7 +894,9 @@ async def test_large_observation_keeps_full_source_and_uses_excerpt_for_decision
         )
         assert isinstance(accepted, Ok)
         prompt, _instructions = await _read(model.decisions)
-        assert "Use the record ID to read the full result" in prompt
+        assert "Use read_record with the record_id reference" in prompt
+        assert '"record_id": 1' in prompt.split("Current stimulus:\n")[1]
+        assert accepted.value.event_id not in prompt
         assert "last part" not in prompt
         record = store.get_record(accepted.value.event_id)
         assert isinstance(record, Ok)
@@ -685,8 +920,9 @@ async def test_proactive_delivery_error_leaves_speech_in_timeline(
             else CharacterDecision()
         )
 
+    model = _Model(decide)
     async with (
-        _running(tmp_path, _Model(decide), push=FailedPush()) as (
+        _running(tmp_path, model, push=FailedPush()) as (
             engine,
             _store,
             _settings,
@@ -698,6 +934,8 @@ async def test_proactive_delivery_error_leaves_speech_in_timeline(
         timeline = engine.get_timeline()
         assert isinstance(timeline, Ok)
         assert timeline.value[0].content == "Good morning."
+        await _wait_for_idle(engine)
+        assert model.memories.empty()
 
 
 @pytest.mark.anyio
@@ -709,7 +947,7 @@ async def test_slow_subscriber_disconnects_but_durable_timeline_remains(
         _running(tmp_path, model) as (engine, _store, _settings),
         aclosing(engine.subscribe()) as stream,
     ):
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         await anext(stream)
         for number in range(66):
             await engine.report_error(
@@ -858,7 +1096,7 @@ async def test_memory_read_failure_after_speech_is_reported_without_losing_reply
         _running(tmp_path, model) as (engine, _store, _settings),
         aclosing(engine.subscribe()) as stream,
     ):
-        await _read(model.memories)
+        await _wait_for_startup(engine, model)
         await engine.submit_message("Please remember this.")
         reply = await _until(stream, lambda item: item.content == "I heard you.")
         failure = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
@@ -895,13 +1133,20 @@ class _PendingJudgment(_Model):
         self.release = asyncio.Event()
 
     async def decide(
-        self, prompt: str, instructions: str, start_tool: StartTool
+        self,
+        prompt: str,
+        instructions: str,
+        start_tool: StartTool,
+        schedule_reflection: ScheduleReflection | None,
+        references: References[RecordId],
     ) -> Result[CharacterDecision, AppError]:
         current = prompt.split("Current stimulus:\n")[1]
         if self.message in current:
             self.pending.set()
             await self.release.wait()
-        return await super().decide(prompt, instructions, start_tool)
+        return await super().decide(
+            prompt, instructions, start_tool, schedule_reflection, references
+        )
 
 
 @pytest.mark.anyio
@@ -940,11 +1185,12 @@ async def test_restart_recovers_due_reflection_before_its_judgment(
     due = now + timedelta(milliseconds=100)
     topic = "Revisit the interview."
     model = _PendingJudgment(topic)
-    model.decision = lambda stimulus, _tool: CharacterDecision(
-        reflection=ReflectionRequest(due_at=due, topic=topic)
-        if "Plan a reflection." in stimulus
-        else None
-    )
+
+    async def schedule(current: str, tool: ScheduleReflection) -> None:
+        if "Plan a reflection." in current:
+            assert await tool(due, topic) == "Reflection scheduled."
+
+    model.schedule = schedule
 
     def clock() -> datetime:
         return now
@@ -953,7 +1199,6 @@ async def test_restart_recovers_due_reflection_before_its_judgment(
         await _read(model.decisions)
         assert isinstance(await engine.submit_message("Plan a reflection."), Ok)
         assert "Plan a reflection." in (await _read(model.decisions))[0]
-        await _read(model.memories)
         await _read(model.memories)
         assert store.next_reflection() == Ok(due)
         now = due + timedelta(seconds=1)
@@ -996,7 +1241,12 @@ async def test_stale_speech_can_be_revised_without_restarting_background_work(
 
     class Model(_Model):
         async def decide(
-            self, prompt: str, instructions: str, start_tool: StartTool
+            self,
+            prompt: str,
+            instructions: str,
+            start_tool: StartTool,
+            schedule_reflection: ScheduleReflection | None,
+            references: References[RecordId],
         ) -> Result[CharacterDecision, AppError]:
             current = prompt.split("Current stimulus:\n")[1]
             if "Pending outward response (undelivered)" in current:
@@ -1017,7 +1267,9 @@ async def test_stale_speech_can_be_revised_without_restarting_background_work(
             if '"content": "There are four of us."' in current:
                 assert "Check for a four-seat ride" in prompt
                 return Ok(CharacterDecision(speech="Got it, four."))
-            return await super().decide(prompt, instructions, start_tool)
+            return await super().decide(
+                prompt, instructions, start_tool, schedule_reflection, references
+            )
 
     model = Model()
     async with (
@@ -1063,7 +1315,7 @@ async def test_active_work_leaves_room_for_current_message(tmp_path: Path) -> No
         return CharacterDecision()
 
     model = _Model(decide)
-    async with _running(tmp_path, model, budget=1200) as (engine, _store, _settings):
+    async with _running(tmp_path, model, budget=1800) as (engine, _store, _settings):
         await _read(model.decisions)
         assert isinstance(await engine.submit_message("Start both searches."), Ok)
         await _read(model.decisions)

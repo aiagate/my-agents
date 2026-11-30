@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from flow_res import Ok
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -74,25 +76,37 @@ async def test_next_day_recall_distinguishes_search_results_from_spoken_advice(
     assert MemoryWorkspace(settings.memory_dir).ensure_initialized() == Ok(None)
     (settings.memory_dir / "MEMORY.md").write_text(f"# Memory\n\n{summary}\n")
 
-    model_input: asyncio.Future[tuple[str, str]] = (
+    model_input: asyncio.Future[tuple[str, str, str, int]] = (
         asyncio.get_running_loop().create_future()
     )
 
     def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not info.output_tools:
+            return ModelResponse(parts=[TextPart("Done.")])
         output = info.output_tools[0].name
         history = str(messages[0])
         if question in history and not model_input.done():
-            for part in messages[-1].parts:
-                if (
-                    isinstance(part, ToolReturnPart)
-                    and part.tool_name == "search_records"
-                ):
-                    model_input.set_result((history, str(part.content)))
-                    break
-            else:
+            evidence = {
+                part.tool_name: str(part.content)
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            }
+            if "search_records" not in evidence:
                 return ModelResponse(
                     parts=[ToolCallPart("search_records", {"query": "Boardwalk"})]
                 )
+            search_result = evidence["search_records"]
+            match = re.search(r'"related_id": (\d+)', search_result)
+            assert match is not None
+            reference = int(match[1])
+            if "read_record" not in evidence:
+                return ModelResponse(
+                    parts=[ToolCallPart("read_record", {"record_id": reference})]
+                )
+            model_input.set_result(
+                (history, search_result, evidence["read_record"], reference)
+            )
         return ModelResponse(parts=[ToolCallPart(output, {})])
 
     store = Store(settings.db_path)
@@ -106,18 +120,25 @@ async def test_next_day_recall_distinguishes_search_results_from_spoken_advice(
     assert await engine.start() == Ok(None)
     try:
         assert isinstance(await engine.submit_message(question), Ok)
-        context, evidence = await asyncio.wait_for(model_input, timeout=5)
+        context, evidence, read_result, reference = await asyncio.wait_for(
+            model_input, timeout=5
+        )
         assert question in context
         assert summary in context
         assert candidates in context
         assert '"kind": "tool_result"' in context
-        assert f'"related_id": "{trigger_id}"' in context
+        assert trigger_id not in context
+        assert f'"related_id": {reference}' in context
         assert today.date().isoformat() in context
         assert trigger in evidence
         assert spoken in evidence
         assert '"kind": "user"' in evidence
         assert '"kind": "assistant"' in evidence
-        assert f'"related_id": "{trigger_id}"' in evidence
+        assert trigger_id not in evidence
+        assert f'"related_id": {reference}' in evidence
         assert "Sky Wheel" not in evidence
+        assert trigger in read_result
+        assert trigger_id not in read_result
+        assert f'"record_id": {reference}' in read_result
     finally:
         await engine.aclose()

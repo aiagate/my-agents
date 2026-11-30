@@ -23,17 +23,17 @@ from my_agents.core.types import (
     AppError,
     AppErrorKind,
     CharacterDecision,
-    MemoryDecision,
     SecretStr,
     TimelineItem,
     TimelineKind,
 )
-from my_agents.shell.engine import CharacterEngine, StartTool
+from my_agents.shell.engine import CharacterEngine, ScheduleReflection, StartTool
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.mcp import HttpMcpServer, McpEventSubscription
 from my_agents.shell.mcp_events import McpEventReceiver
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import PushSubscription, WebPushService
+from my_agents.shell.references import RecordId, References
 from my_agents.shell.server import MAX_BODY_BYTES, create_app, main, serve
 from my_agents.shell.settings import load_settings
 from my_agents.shell.store import Store
@@ -103,6 +103,8 @@ class _FakeLlm:
         prompt: str,
         instructions: str,
         start_tool: StartTool,
+        _schedule_reflection: ScheduleReflection | None,
+        _references: References[RecordId],
     ) -> Result[CharacterDecision, AppError]:
         del instructions, start_tool
         current = prompt.rsplit("Current stimulus:\n", maxsplit=1)[-1]
@@ -113,11 +115,21 @@ class _FakeLlm:
             return self.decision
         return Ok(CharacterDecision())
 
+    async def introspect(
+        self,
+        _prompt: str,
+        _instructions: str,
+        _start_tool: StartTool,
+        _schedule_reflection: ScheduleReflection | None,
+        _references: References[RecordId],
+    ) -> Result[CharacterDecision, AppError]:
+        return Ok(CharacterDecision())
+
     async def remember(
-        self, prompt: str, instructions: str
-    ) -> Result[MemoryDecision, AppError]:
+        self, prompt: str, instructions: str, _references: References[RecordId]
+    ) -> Result[str, AppError]:
         del prompt, instructions
-        return Ok(MemoryDecision())
+        return Ok("Done.")
 
 
 class _FaultStore(Store):
@@ -483,14 +495,14 @@ def test_main_reports_settings_and_engine_failures(tmp_path: Path, capsys) -> No
     assert "MCP_SERVERS_JSON" in capsys.readouterr().err
 
 
-def test_main_reports_invalid_soul_and_push_configuration(
+def test_main_reports_unreadable_soul_and_invalid_push_configuration(
     tmp_path: Path, capsys
 ) -> None:
     bad_root = tmp_path / "bad-soul" / "memory"
     bad_root.mkdir(parents=True)
-    (bad_root / "SOUL.md").write_text("No heading\n", encoding="utf-8")
+    (bad_root / "SOUL.md").write_bytes(b"\xff")
     assert main(env={**_ENV, "DATA_DIR": str(tmp_path / "bad-soul")}) == 1
-    assert "needs a '# <name>' heading" in capsys.readouterr().err
+    assert "Cannot read memory file SOUL.md" in capsys.readouterr().err
 
     assert (
         main(

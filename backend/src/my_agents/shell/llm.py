@@ -10,7 +10,7 @@ from uuid import uuid4
 import httpx2
 from flow_res import Err, Ok, Result
 from openai import AsyncOpenAI
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 from pydantic_ai import (
     Agent,
     AgentRunResult,
@@ -19,6 +19,7 @@ from pydantic_ai import (
     Tool,
     UsageLimits,
 )
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import (
     ModelConnectionError,
     ModelHTTPError,
@@ -30,22 +31,22 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
+from pydantic_ai_harness.file_system import FileSystem
 
-from my_agents.core.context import record_evidence
 from my_agents.core.events import fence_untrusted
 from my_agents.core.types import (
     DEFAULT_CONVERSATION_ID,
     AppError,
     AppErrorKind,
     CharacterDecision,
-    MemoryDecision,
     SecretStr,
     redact_secrets,
 )
-from my_agents.shell.engine import StartTool, outward_only
+from my_agents.shell.engine import ScheduleReflection, StartTool, outward_only
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
 from my_agents.shell.mcp import McpServerSpec, StdioMcpServer, build_toolsets
 from my_agents.shell.memory_workspace import MemoryWorkspace
+from my_agents.shell.references import RecordId, References, record_evidence
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import Store
 
@@ -150,9 +151,9 @@ class BackgroundToolset(WrapperToolset[None]):
 
 
 class LookupTools:
-    def __init__(self, store: Store, workspace: MemoryWorkspace) -> None:
+    def __init__(self, store: Store, references: References[RecordId]) -> None:
         self._store = store
-        self._workspace = workspace
+        self._references = references
         self.error: AppError | None = None
 
     def _failed(self, error: AppError) -> str:
@@ -176,58 +177,34 @@ class LookupTools:
         if not records.value:
             return "No original records matched."
         return fence_untrusted(
-            "\n".join(record_evidence(item) for item in records.value), uuid4().hex
+            "\n".join(
+                record_evidence(item, self._references) for item in records.value
+            ),
+            uuid4().hex,
         )
 
     async def read_record(
         self,
-        record_id: Annotated[str, Field(description="ID of an original record.")],
+        record_id: Annotated[
+            int,
+            Field(
+                gt=0,
+                strict=True,
+                description="Positive integer reference for an original record in this run.",
+            ),
+        ],
     ) -> str:
-        record = await asyncio.to_thread(self._store.get_record, record_id)
+        original_id = self._references.resolve(record_id)
+        if original_id is None:
+            return "Unknown record reference. Use a reference from this run."
+        record = await asyncio.to_thread(self._store.get_record, original_id)
         if isinstance(record, Err):
             return self._failed(record.error)
         if record.value is None:
             return "The record was not found."
-        return fence_untrusted(record_evidence(record.value), uuid4().hex)
-
-    async def list_memory(self) -> str:
-        files = await asyncio.to_thread(self._workspace.list_files)
-        if isinstance(files, Err):
-            return self._failed(files.error)
-        return (
-            "\n".join(
-                f"{path}: {', '.join(headings)}"
-                for path, _size, headings in files.value
-            )
-            or "No Markdown memories found."
+        return fence_untrusted(
+            record_evidence(record.value, self._references), uuid4().hex
         )
-
-    async def search_memory(
-        self,
-        query: Annotated[
-            str,
-            Field(description="Text to look for in Markdown memories.", min_length=1),
-        ],
-    ) -> str:
-        hits = await asyncio.to_thread(self._workspace.grep, query, limit=8)
-        if isinstance(hits, Err):
-            return self._failed(hits.error)
-        if not hits.value:
-            return "No memories matched."
-        return "\n\n".join(hits.value)
-
-    async def read_memory(
-        self,
-        path: Annotated[str, Field(description="Relative Markdown path to read.")],
-        start_line: Annotated[int, Field(description="First line number.", ge=1)] = 1,
-        end_line: Annotated[int, Field(description="Last line number.", ge=1)] = 120,
-    ) -> str:
-        result = await asyncio.to_thread(
-            self._workspace.read_lines, path, start_line=start_line, end_line=end_line
-        )
-        if isinstance(result, Err):
-            return self._failed(result.error)
-        return result.value or "No lines matched."
 
     def toolset(self) -> FunctionToolset[None]:
         return FunctionToolset(
@@ -236,21 +213,7 @@ class LookupTools:
                     self.search_records,
                     description="Search original conversation, observations, and tool results.",
                 ),
-                Tool(
-                    self.read_record, description="Read the original record by its ID."
-                ),
-                Tool(
-                    self.list_memory,
-                    description="List available Markdown memories and their section headings.",
-                ),
-                Tool(
-                    self.search_memory,
-                    description="Search all Markdown memories for text.",
-                ),
-                Tool(
-                    self.read_memory,
-                    description="Read a range of lines from a Markdown memory.",
-                ),
+                Tool(self.read_record, description="Read a record by its reference."),
             ]
         )
 
@@ -271,7 +234,6 @@ class Llm:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._store = store
-        self._workspace = workspace
         self._logger = logger
         self._external_toolsets = tuple(external_toolsets)
         self._redactions: tuple[SecretStr, ...] = tuple(redactions)
@@ -282,10 +244,21 @@ class Llm:
         self._sleep = sleep
         self._stack: AsyncExitStack | None = None
         self._character: Agent[None, CharacterDecision] = Agent(
-            model, output_type=CharacterDecision
+            model,
+            output_type=CharacterDecision,
+            capabilities=[
+                LocalWorkspace(workspace.root, read_only=True),
+                FileSystem(read_only=True),
+            ],
         )
-        self._memory: Agent[None, MemoryDecision] = Agent(
-            model, output_type=MemoryDecision
+        self._memory: Agent[None, str] = Agent(
+            model,
+            capabilities=[LocalWorkspace(workspace.root), FileSystem()],
+        )
+        self._introspection: Agent[None, CharacterDecision] = Agent(
+            model,
+            output_type=CharacterDecision,
+            capabilities=[LocalWorkspace(workspace.root), FileSystem()],
         )
 
     @classmethod
@@ -435,44 +408,117 @@ class Llm:
             return Ok(result.output)
 
     async def decide(
-        self, prompt: str, instructions: str, start_tool: StartTool
+        self,
+        prompt: str,
+        instructions: str,
+        start_tool: StartTool,
+        schedule_reflection: ScheduleReflection | None,
+        references: References[RecordId],
     ) -> Result[CharacterDecision, AppError]:
-        lookup = LookupTools(self._store, self._workspace)
-        effects_started = False
+        return await self._decide(
+            self._character,
+            prompt,
+            instructions,
+            start_tool,
+            schedule_reflection,
+            references,
+        )
+
+    async def introspect(
+        self,
+        prompt: str,
+        instructions: str,
+        start_tool: StartTool,
+        schedule_reflection: ScheduleReflection | None,
+        references: References[RecordId],
+    ) -> Result[CharacterDecision, AppError]:
+        return await self._decide(
+            self._introspection,
+            prompt,
+            instructions,
+            start_tool,
+            schedule_reflection,
+            references,
+        )
+
+    async def _decide(
+        self,
+        agent: Agent[None, CharacterDecision],
+        prompt: str,
+        instructions: str,
+        start_tool: StartTool,
+        schedule_reflection: ScheduleReflection | None,
+        references: References[RecordId],
+    ) -> Result[CharacterDecision, AppError]:
+        # Writable filesystem tools can persist changes before a model failure.
+        effects_possible = agent is self._introspection
+        lookup_errors: list[AppError] = []
 
         def start_once(name: str, work: Awaitable[object], purpose: str = "", /) -> str:
-            nonlocal effects_started
-            effects_started = True
+            nonlocal effects_possible
+            effects_possible = True
             return start_tool(name, work, self.redact(purpose))
 
-        tools = [
-            lookup.toolset(),
-            *(
-                BackgroundToolset(toolset, start_once, self._timeout_seconds)
-                for toolset in self._external_toolsets
-                if start_tool is not outward_only
-            ),
+        tools: list[AbstractToolset[None]] = [
+            BackgroundToolset(toolset, start_once, self._timeout_seconds)
+            for toolset in self._external_toolsets
+            if start_tool is not outward_only
         ]
+        if schedule_reflection is not None:
+            schedule = schedule_reflection
+            reflection_tools: FunctionToolset[None] = FunctionToolset()
+
+            @reflection_tools.tool_plain(
+                name="schedule_reflection",
+                description="Schedule a private reflection to reconsider a topic later.",
+            )
+            async def schedule_reflection_tool(
+                due_at: Annotated[
+                    AwareDatetime,
+                    Field(
+                        description="Future ISO 8601 date and time with a time zone."
+                    ),
+                ],
+                topic: Annotated[
+                    str,
+                    Field(min_length=1, description="What to reconsider at that time."),
+                ],
+            ) -> str:
+                nonlocal effects_possible
+                effects_possible = True
+                return await schedule(due_at, topic)
+
+            tools.append(reflection_tools)
+
+        async def invoke() -> AgentRunResult[CharacterDecision]:
+            lookup = LookupTools(self._store, references.copy())
+            try:
+                return await agent.run(
+                    prompt,
+                    instructions=instructions,
+                    toolsets=[lookup.toolset(), *tools],
+                    usage_limits=_REQUEST_LIMITS,
+                )
+            finally:
+                if lookup.error is not None:
+                    lookup_errors.append(lookup.error)
+
         result = await self._run(
             "Character decision",
             "character_decision_completed",
             DEFAULT_CONVERSATION_ID,
-            lambda: self._character.run(
-                prompt,
-                instructions=instructions,
-                toolsets=tools,
-                usage_limits=_REQUEST_LIMITS,
-            ),
-            can_retry=lambda: not effects_started,
+            invoke,
+            can_retry=lambda: not effects_possible,
         )
-        if lookup.error is not None:
-            return Err(AppError(lookup.error.kind, self.redact(lookup.error.message)))
+        if lookup_errors:
+            lookup_error = lookup_errors[-1]
+            return Err(AppError(lookup_error.kind, self.redact(lookup_error.message)))
         return result
 
     async def remember(
-        self, prompt: str, instructions: str
-    ) -> Result[MemoryDecision, AppError]:
-        lookup = LookupTools(self._store, self._workspace)
+        self, prompt: str, instructions: str, references: References[RecordId]
+    ) -> Result[str, AppError]:
+        lookup = LookupTools(self._store, references)
         result = await self._run(
             "Memory decision",
             "memory_decision_completed",
@@ -483,6 +529,8 @@ class Llm:
                 toolsets=[lookup.toolset()],
                 usage_limits=_REQUEST_LIMITS,
             ),
+            # A tool may have already persisted a file before a model failure.
+            can_retry=lambda: False,
         )
         if lookup.error is not None:
             return Err(AppError(lookup.error.kind, self.redact(lookup.error.message)))

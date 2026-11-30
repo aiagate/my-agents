@@ -45,7 +45,9 @@ def wait_until[T](description: str, probe: Callable[[], T | None]) -> T:
 
 
 def completion(
-    body: dict[str, object], name: str, arguments: dict[str, object]
+    body: dict[str, object],
+    name: str | None = None,
+    arguments: dict[str, object] | None = None,
 ) -> dict[str, object]:
     return {
         "id": f"chatcmpl-{uuid4()}",
@@ -55,11 +57,13 @@ def completion(
         "choices": [
             {
                 "index": 0,
-                "finish_reason": "tool_calls",
+                "finish_reason": "stop" if name is None else "tool_calls",
                 "message": {
                     "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
+                    "content": "Done." if name is None else None,
+                    "tool_calls": []
+                    if name is None
+                    else [
                         {
                             "id": f"call-{uuid4()}",
                             "type": "function",
@@ -80,6 +84,7 @@ _SECOND_PURPOSE = "River boats seat two; checking whether groups can take turns.
 _HAIL = "Hey, can you hear me?"
 _CORRECTION = "Actually there are four of us."
 _ADVICE = "All four can ride the river boats by taking turns."
+_OUTSIDE_MEMORY = "Outside the memory directory."
 
 
 def mock_handler(
@@ -99,36 +104,64 @@ def mock_handler(
             )
             stimulus = prompt.rsplit("Current stimulus:", maxsplit=1)[-1]
             function = next(
-                tool["function"]
-                for tool in body["tools"]
-                if {"speech", "edit"}
-                & tool["function"]["parameters"].get("properties", {}).keys()
+                (
+                    tool["function"]
+                    for tool in body["tools"]
+                    if "speech" in tool["function"]["parameters"].get("properties", {})
+                ),
+                None,
             )
-            schema = function["parameters"]["properties"]
             status = 200
-            if "edit" in schema:
+            if function is None:
+                assert '"kind": "heartbeat"' not in stimulus
                 if '"Hill tram"' in stimulus:
                     assert "What you said:" not in stimulus
                     assert alternative_seen is not None
                     alternative_seen.set()
-                if "remember this" in prompt:
-                    edit = {
-                        "path": "MEMORY.md",
-                        "before": None,
-                        "after": "Prefers hojicha.",
-                    }
-                elif "reject memory" in prompt:
-                    edit = {
-                        "path": "MEMORY.md",
-                        "before": "Missing passage",
-                        "after": "Unexpected edit",
-                    }
+                if "reject memory" in prompt:
+                    result = completion(
+                        body,
+                        "edit_file",
+                        {
+                            "path": "MEMORY.md",
+                            "old_text": "Missing passage",
+                            "new_text": "Unexpected edit",
+                        },
+                    )
+                elif "remember this" in prompt and not any(
+                    msg["role"] == "tool" for msg in body["messages"]
+                ):
+                    result = completion(
+                        body,
+                        "edit_file",
+                        {
+                            "path": "MEMORY.md",
+                            "old_text": "# MEMORY",
+                            "new_text": "# MEMORY\n\nPrefers hojicha.",
+                        },
+                    )
                 else:
-                    edit = None
-                result = completion(body, function["name"], {"edit": edit})
+                    result = completion(body)
             elif '"kind": "heartbeat"' in stimulus:
-                heartbeat.set()
-                result = completion(body, function["name"], {})
+                assert "private opportunity for introspection" in prompt
+                assert {"read_file", "write_file", "edit_file", "search_records"} <= {
+                    tool["function"]["name"] for tool in body["tools"]
+                }
+                if observe_only or any(
+                    msg["role"] == "tool" for msg in body["messages"]
+                ):
+                    heartbeat.set()
+                    result = completion(body, function["name"], {})
+                else:
+                    result = completion(
+                        body,
+                        "edit_file",
+                        {
+                            "path": "MEMORY.md",
+                            "old_text": "# MEMORY",
+                            "new_text": "# MEMORY\n\nReflected during startup.",
+                        },
+                    )
             elif observe_only:
                 result = completion(body, function["name"], {})
             else:
@@ -144,10 +177,13 @@ def mock_handler(
                     if '"kind": "observation"' in stimulus:
                         assert "35.2" in stimulus
                         assert '"party_size": 2' in stimulus
+                    tools = {item["function"]["name"] for item in body["tools"]}
+                    assert {"read_file", "mcp1_read_file", "mcp2_read_file"} <= tools
+                    prefix = "mcp2" if _CORRECTION in stimulus else "mcp1"
                     tool = next(
                         item["function"]
                         for item in body["tools"]
-                        if item["function"]["name"].endswith("movement_history")
+                        if item["function"]["name"] == f"{prefix}_movement_history"
                     )
                     assert "my_agents_purpose" in tool["parameters"]["properties"]
                     purpose = (
@@ -185,17 +221,14 @@ def mock_handler(
                     assert _ADVICE in history
                     assert '"kind": "user"' not in history.split(_ADVICE)[-1]
                     result = completion(body, function["name"], {})
-                elif "search broken memory" in stimulus:
-                    if any(msg["role"] == "tool" for msg in body["messages"]):
-                        assert "Cannot read memory file notes/broken.md" in prompt
+                elif "read outside memory" in stimulus:
+                    if _OUTSIDE_MEMORY in prompt:
                         result = completion(
-                            body,
-                            function["name"],
-                            {"speech": "This speech must be suppressed."},
+                            body, function["name"], {"speech": _OUTSIDE_MEMORY}
                         )
                     else:
                         result = completion(
-                            body, "search_memory", {"query": "interview"}
+                            body, "read_file", {"path": "../outside.md"}
                         )
                 elif "fail decision" in stimulus:
                     status = 500
@@ -327,8 +360,10 @@ def drive(
     alternative_seen: threading.Event,
 ) -> None:
     assert heartbeat.wait(timeout=15), "startup heartbeat did not reach the model"
-    emit("Startup HEARTBEAT reached the model and produced no visible turn")
+    memory = root / "memory" / "MEMORY.md"
+    assert "Reflected during startup." in memory.read_text()
     assert timeline(port) == []
+    emit("Startup HEARTBEAT updated memory without adding a turn")
 
     status, payload = request(port, "POST", "/chat", {})
     assert (status, payload) == (422, {"error": "message_required"})
@@ -381,7 +416,6 @@ def drive(
     )
 
     submit(port, "remember this")
-    memory = root / "memory" / "MEMORY.md"
     wait_until(
         "Markdown update",
         lambda: True if "Prefers hojicha." in memory.read_text() else None,
@@ -418,23 +452,25 @@ def drive(
         "Model failure recorded, original message preserved, and token absent from logs"
     )
 
-    corrupted_memory = root / "memory" / "notes" / "broken.md"
-    corrupted_memory.write_bytes(b"\xff")
-    submit(port, "search broken memory")
-    failed_search = wait_until(
-        "memory search failure",
+    outside = root / "outside.md"
+    outside.write_text(_OUTSIDE_MEMORY, encoding="utf-8")
+    errors_before = [item for item in timeline(port) if item["kind"] == "error"]
+    submit(port, "read outside memory")
+    wait_until(
+        "memory root boundary failure",
         lambda: next(
             (
                 item
                 for item in timeline(port)
-                if item["kind"] == "error" and "notes/broken.md" in str(item["content"])
+                if item["kind"] == "error"
+                and item not in errors_before
+                and "read_file" in str(item["content"])
             ),
             None,
         ),
     )
-    assert "Cannot read memory file notes/broken.md" in str(failed_search["content"])
-    assert find_item(port, "turn", "This speech must be suppressed.") is None
-    emit("Memory search failed on invalid UTF-8, suppressing the attempted reply")
+    assert find_item(port, "turn", _OUTSIDE_MEMORY) is None
+    emit("The character could not read outside the memory directory")
 
 
 def run(root: Path) -> None:
@@ -468,6 +504,10 @@ def run(root: Path) -> None:
                         "arguments": {"tid": "IP"},
                         "callback_url": "https://agent.example/mcp/webhooks/location",
                     },
+                },
+                "場所の別名": {
+                    "url": f"https://127.0.0.1:{mcp_port}/mcp",
+                    "headers": {"Authorization": LOCATION_AUTHORIZATION},
                 },
             }
             env = server_env(

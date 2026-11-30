@@ -175,6 +175,10 @@ def location_fixture(
 
     calls = 0
 
+    @mcp.tool(description="Read an external location file.")
+    async def read_file() -> str:
+        return "External location file"
+
     @mcp.tool(
         description="Retrieve earlier location observations and nearby attractions."
     )

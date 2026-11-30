@@ -4,6 +4,7 @@ from pathlib import Path
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from flow_res import Ok
 from pydantic import SecretStr
+from pydantic_ai.mcp import MCPToolset
 
 from my_agents.core.types import AppErrorKind
 from my_agents.shell.mcp import (
@@ -115,7 +116,9 @@ def test_build_toolsets_isolates_stdio_env_and_disables_instructions() -> None:
     toolsets = build_toolsets(specs, base_env=base_env)
     assert len(toolsets) == 2
 
-    stdio_ts, http_ts = toolsets
+    stdio_ts, http_ts = (toolset.wrapped for toolset in toolsets)
+    assert isinstance(stdio_ts, MCPToolset)
+    assert isinstance(http_ts, MCPToolset)
     assert stdio_ts.include_instructions is False
     assert isinstance(stdio_ts.client.transport, StdioTransport)
     assert stdio_ts.client.transport.env == {

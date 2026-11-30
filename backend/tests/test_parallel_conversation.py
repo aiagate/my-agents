@@ -10,13 +10,13 @@ from flow_res import Ok, Result
 from my_agents.core.types import (
     AppError,
     CharacterDecision,
-    MemoryDecision,
     RecordKind,
     TimelineKind,
 )
-from my_agents.shell.engine import CharacterEngine, StartTool
+from my_agents.shell.engine import CharacterEngine, ScheduleReflection, StartTool
 from my_agents.shell.logger import NOOP_LOGGER
 from my_agents.shell.memory_workspace import MemoryWorkspace
+from my_agents.shell.references import RecordId, References
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import Store
 
@@ -44,7 +44,12 @@ class _GatedModel:
         pass
 
     async def decide(
-        self, prompt: str, _instructions: str, _start_tool: StartTool
+        self,
+        prompt: str,
+        _instructions: str,
+        _start_tool: StartTool,
+        _schedule_reflection: ScheduleReflection | None,
+        _references: References[RecordId],
     ) -> Result[CharacterDecision, AppError]:
         current = prompt.partition("Current stimulus:\n")[2]
         if _BIRD in current and _WEEKEND not in prompt:
@@ -57,10 +62,20 @@ class _GatedModel:
             self.window_context.set_result(prompt)
         return Ok(CharacterDecision())
 
+    async def introspect(
+        self,
+        _prompt: str,
+        _instructions: str,
+        _start_tool: StartTool,
+        _schedule_reflection: ScheduleReflection | None,
+        _references: References[RecordId],
+    ) -> Result[CharacterDecision, AppError]:
+        return Ok(CharacterDecision())
+
     async def remember(
-        self, _prompt: str, _instructions: str
-    ) -> Result[MemoryDecision, AppError]:
-        return Ok(MemoryDecision())
+        self, _prompt: str, _instructions: str, _references: References[RecordId]
+    ) -> Result[str, AppError]:
+        return Ok("Done.")
 
 
 @pytest.mark.anyio

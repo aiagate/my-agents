@@ -6,12 +6,13 @@ from pathlib import Path
 
 import pytest
 from fastmcp import FastMCP
-from flow_res import Ok
+from flow_res import Err, Ok, Result
 from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -19,15 +20,17 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 
 from my_agents.core.types import (
+    AppError,
     AppErrorKind,
     CharacterDecision,
-    MemoryDecision,
+    Record,
     RecordKind,
     SecretStr,
 )
 from my_agents.shell.llm import Llm, LookupTools, static_secrets
 from my_agents.shell.logger import LogEntry
 from my_agents.shell.memory_workspace import MemoryWorkspace
+from my_agents.shell.references import RecordId, References, record_evidence
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import Store
 from tests.helpers import assert_err
@@ -95,7 +98,9 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
     assert await llm.start() == Ok(None)
     try:
         async with asyncio.timeout(3):
-            decision = await llm.decide("Weather?", "Character", start_tool)
+            decision = await llm.decide(
+                "Weather?", "Character", start_tool, None, References[RecordId]()
+            )
             if fails_after_tool:
                 assert_err(
                     decision,
@@ -156,9 +161,9 @@ async def test_mcp_background_purpose_is_local_metadata(
     )
     assert await llm.start() == Ok(None)
     try:
-        assert await llm.decide("Weather?", "Character", start) == Ok(
-            CharacterDecision()
-        )
+        assert await llm.decide(
+            "Weather?", "Character", start, None, References[RecordId]()
+        ) == Ok(CharacterDecision())
         [(purpose, result)] = scheduled
         assert await result == "Sunny"
         if field_belongs_to_provider:
@@ -172,10 +177,7 @@ async def test_mcp_background_purpose_is_local_metadata(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("broken", [False, True])
-async def test_model_can_recall_records_and_memory_failure_blocks_output(
-    tmp_path: Path, broken: bool
-) -> None:
+async def test_model_can_recall_records_and_read_memory(tmp_path: Path) -> None:
     root = tmp_path / "memory"
     store = Store(tmp_path / "state.db")
     workspace = MemoryWorkspace(root)
@@ -189,18 +191,26 @@ async def test_model_can_recall_records_and_memory_failure_blocks_output(
         received_at=datetime.now(UTC),
     )
     assert isinstance(original, Ok)
+    record = original.value[0]
+    references = References[RecordId]()
+    prompt = f"When does it close?\n{record_evidence(record, references)}"
     note = root / "notes" / "shop.md"
-    note.write_bytes(b"\xff" if broken else b"Open on Sundays.")
+    note.write_text("Open on Sundays.", encoding="utf-8")
     calls = 0
 
     def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
+        assert {"write_file", "edit_file"}.isdisjoint(
+            tool.name for tool in info.function_tools
+        )
         if calls == 1:
+            assert '"record_id": 1' in prompt
+            assert record.record_id not in prompt
             return ModelResponse(
                 parts=[
                     ToolCallPart("search_records", {"query": "closes"}, "record"),
-                    ToolCallPart("search_memory", {"query": "no match"}, "memory"),
+                    ToolCallPart("read_file", {"path": "notes/shop.md"}, "memory"),
                 ]
             )
         found = {
@@ -208,9 +218,16 @@ async def test_model_can_recall_records_and_memory_failure_blocks_output(
             for part in messages[-1].parts
             if isinstance(part, ToolReturnPart)
         }
-        assert "It closes at eight." in str(found["record"])
-        expected = "Cannot read memory file" if broken else "No memories matched."
-        assert expected in str(found["memory"])
+        if calls == 2:
+            assert '"record_id": 1' in str(found["record"])
+            assert record.record_id not in str(found["record"])
+            assert "It closes at eight." in str(found["record"])
+            assert "Open on Sundays." in str(found["memory"])
+            return ModelResponse(
+                parts=[ToolCallPart("read_record", {"record_id": 1}, "original")]
+            )
+        assert '"record_id": 1' in str(found["original"])
+        assert "It closes at eight." in str(found["original"])
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -223,33 +240,26 @@ async def test_model_can_recall_records_and_memory_failure_blocks_output(
         FunctionModel(generate), store=store, workspace=workspace, logger=_Logger()
     )
     result = await llm.decide(
-        "When does it close?", "Look up original evidence", _never_start_tool
+        prompt, "Look up original evidence", _never_start_tool, None, references
     )
-    if broken:
-        assert_err(
-            result,
-            kind=AppErrorKind.STORAGE,
-            message_contains="Cannot read memory file",
-        )
-    else:
-        assert result == Ok(CharacterDecision(speech="It closes at eight."))
-    assert calls == 2
+    assert result == Ok(CharacterDecision(speech="It closes at eight."))
+    assert calls == 3
 
 
 @pytest.mark.anyio
-async def test_lookup_tools_distinguish_absent_records_and_memory_from_hits(
+async def test_lookup_tools_distinguish_absent_records_from_hits(
     tmp_path: Path,
 ) -> None:
-    workspace = MemoryWorkspace(tmp_path / "memory")
-    assert workspace.ensure_initialized() == Ok(None)
     store = Store(tmp_path / "state.db")
-    lookup = LookupTools(store, workspace)
-    assert await lookup.read_record("unlisted") == "The record was not found."
+    references = References[RecordId]()
+    lookup = LookupTools(store, references)
+    for invalid in (True, 0, -1, 1):
+        assert await lookup.read_record(invalid) == (
+            "Unknown record reference. Use a reference from this run."
+        )
+    missing = references.intern(RecordId("unlisted"))
+    assert await lookup.read_record(missing) == "The record was not found."
     assert await lookup.search_records("unlisted") == "No original records matched."
-    assert "SOUL.md: 対話方針" in await lookup.list_memory()
-    assert await lookup.read_memory("SOUL.md", 1, 1) == "L1: # Sora"
-    assert await lookup.read_memory("SOUL.md", 100, 110) == "No lines matched."
-    assert "Memory file not found" in await lookup.read_memory("unknown.md")
 
     now = datetime.now(UTC)
     original = store.append_record(
@@ -261,49 +271,144 @@ async def test_lookup_tools_distinguish_absent_records_and_memory_from_hits(
         received_at=now,
     )
     assert isinstance(original, Ok)
-    assert "Interview tomorrow." in await lookup.read_record(
-        original.value[0].record_id
+    record_id = original.value[0].record_id
+    search_result = await lookup.search_records("Interview")
+    assert record_id not in search_result
+    assert '"record_id": 2' in search_result
+    assert "Interview tomorrow." in await lookup.read_record(2)
+    assert await LookupTools(store, References[RecordId]()).read_record(2) == (
+        "Unknown record reference. Use a reference from this run."
     )
-    assert "Sora" in await lookup.search_memory("Sora")
 
 
 @pytest.mark.anyio
-async def test_memory_model_may_choose_no_change_after_transient_error(
+async def test_memory_model_can_write_markdown(tmp_path: Path) -> None:
+    workspace = MemoryWorkspace(tmp_path / "memory")
+    assert workspace.ensure_initialized() == Ok(None)
+
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert {"read_file", "write_file", "edit_file"} <= {
+            tool.name for tool in info.function_tools
+        }
+        if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "write_file",
+                        {
+                            "path": "notes/tea.md",
+                            "content": "# Tea\nPrefers hojicha.\n",
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("Saved.")])
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(tmp_path / "state.db"),
+        workspace=workspace,
+        logger=_Logger(),
+    )
+    assert await llm.remember(
+        "Prefers hojicha", "Instructions", References[RecordId]()
+    ) == Ok("Saved.")
+    assert (
+        workspace.root / "notes" / "tea.md"
+    ).read_text() == "# Tea\nPrefers hojicha.\n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("introspection", [False, True])
+async def test_writable_agents_do_not_retry_after_a_memory_write(
+    tmp_path: Path, introspection: bool
+) -> None:
+    logger = _Logger()
+    workspace = MemoryWorkspace(tmp_path / "memory")
+    assert workspace.ensure_initialized() == Ok(None)
+
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert bool(info.output_tools) == introspection
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            raise TimeoutError("Model timed out after writing memory")
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "write_file",
+                    {"path": "notes/tea.md", "content": "Prefers hojicha.\n"},
+                )
+            ]
+        )
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(tmp_path / "state.db"),
+        workspace=workspace,
+        logger=logger,
+        max_retries=1,
+        retry_base_delay=0,
+    )
+    if introspection:
+        result = await llm.introspect(
+            "Heartbeat", "Reflect", _never_start_tool, None, References[RecordId]()
+        )
+        assert_err(result, kind=AppErrorKind.LLM, message_contains="Model timed out")
+    else:
+        memory_result = await llm.remember(
+            "Remember tea", "Reflect", References[RecordId]()
+        )
+        assert_err(
+            memory_result, kind=AppErrorKind.LLM, message_contains="Model timed out"
+        )
+    assert (workspace.root / "notes" / "tea.md").read_text() == "Prefers hojicha.\n"
+    assert [entry.event for entry in logger.lines] == ["llm_failed"]
+
+
+@pytest.mark.anyio
+async def test_character_does_not_retry_after_scheduling_a_reflection(
     tmp_path: Path,
 ) -> None:
-    attempts = 0
-    delays: list[float] = []
+    due = datetime(2035, 1, 1, tzinfo=UTC)
+    scheduled: list[tuple[datetime, str]] = []
     logger = _Logger()
 
-    async def sleep(delay: float) -> None:
-        delays.append(delay)
+    async def schedule(when: datetime, topic: str) -> str:
+        scheduled.append((when, topic))
+        return "Scheduled."
 
-    def generate(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise ModelHTTPError(503, "function", "temporary sk-secret")
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert "schedule_reflection" in {tool.name for tool in info.function_tools}
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            raise TimeoutError("Model timed out after scheduling")
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "schedule_reflection", {"due_at": due.isoformat(), "topic": "Tea"}
+                )
+            ]
+        )
 
     llm = Llm(
         FunctionModel(generate),
         store=Store(tmp_path / "state.db"),
         workspace=MemoryWorkspace(tmp_path / "memory"),
         logger=logger,
-        retry_base_delay=0.25,
-        sleep=sleep,
-        redactions=[SecretStr("sk-secret")],
+        max_retries=1,
+        retry_base_delay=0,
     )
-    assert await llm.remember("No significant event", "Instructions") == Ok(
-        MemoryDecision()
+    assert_err(
+        await llm.decide(
+            "Revisit tea",
+            "Reflect",
+            _never_start_tool,
+            schedule,
+            References[RecordId](),
+        ),
+        kind=AppErrorKind.LLM,
+        message_contains="Model timed out after scheduling",
     )
-    assert attempts == 2
-    assert delays == [0.25]
-    assert [line.event for line in logger.lines] == [
-        "llm_retry",
-        "memory_decision_completed",
-    ]
-    assert all("sk-secret" not in line.message for line in logger.lines)
+    assert scheduled == [(due, "Tea")]
+    assert [entry.event for entry in logger.lines] == ["llm_failed"]
 
 
 @pytest.mark.anyio
@@ -320,7 +425,9 @@ async def test_permanent_model_error_is_reported_and_redacted(tmp_path: Path) ->
         logger=logger,
         redactions=[SecretStr("credential")],
     )
-    result = await llm.decide("Hello", "Instructions", _never_start_tool)
+    result = await llm.decide(
+        "Hello", "Instructions", _never_start_tool, None, References[RecordId]()
+    )
     error = assert_err(result, kind=AppErrorKind.LLM, message_contains="invalid ***")
     assert "credential" not in error.message
     assert [entry.event for entry in logger.lines] == ["llm_failed"]
@@ -344,39 +451,87 @@ def test_secrets_include_mcp_and_runtime_credentials() -> None:
 
 
 @pytest.mark.anyio
-async def test_lookup_failures_preserve_storage_error_and_no_files_is_normal(
-    tmp_path: Path,
-) -> None:
-    workspace = MemoryWorkspace(tmp_path / "memory")
+async def test_lookup_failures_preserve_storage_error(tmp_path: Path) -> None:
     broken_db = tmp_path / "state.db"
     broken_db.write_text("invalid SQLite data")
-    lookup = LookupTools(Store(broken_db), workspace)
-    assert await lookup.list_memory() == "No Markdown memories found."
+    references = References[RecordId]()
+    number = references.intern(RecordId("sample"))
+    lookup = LookupTools(Store(broken_db), references)
     assert "file is not a database" in await lookup.search_records("sample")
-    assert "file is not a database" in await lookup.read_record("sample")
-    assert workspace.ensure_initialized() == Ok(None)
-    (tmp_path / "memory" / "bad.md").write_bytes(b"\xff")
-    assert "Cannot read memory file bad.md" in await lookup.list_memory()
+    assert "file is not a database" in await lookup.read_record(number)
 
 
 @pytest.mark.anyio
-async def test_memory_model_fails_if_its_read_tool_finds_corrupt_markdown(
+async def test_lookup_returns_validation_feedback_without_recording_storage_error(
     tmp_path: Path,
 ) -> None:
-    workspace = MemoryWorkspace(tmp_path / "memory")
-    assert workspace.ensure_initialized() == Ok(None)
-    (tmp_path / "memory" / "bad.md").write_bytes(b"\xff")
+    class RejectingStore(Store):
+        def get_record(self, record_id: str) -> Result[Record | None, AppError]:
+            return Err(
+                AppError(AppErrorKind.VALIDATION, f"Invalid record ID: {record_id}")
+            )
+
+    references = References[RecordId]()
+    number = references.intern(RecordId("invalid"))
+    lookup = LookupTools(RejectingStore(tmp_path / "state.db"), references)
+
+    assert await lookup.read_record(number) == "Invalid record ID: invalid"
+    assert lookup.error is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("memory_decision", [False, True])
+async def test_decision_reports_lookup_storage_failure(
+    tmp_path: Path, memory_decision: bool
+) -> None:
+    broken_db = tmp_path / "state.db"
+    broken_db.write_text("invalid SQLite data", encoding="utf-8")
 
     def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        returns = [
-            part for part in messages[-1].parts if isinstance(part, ToolReturnPart)
-        ]
-        if not returns:
-            return ModelResponse(
-                parts=[ToolCallPart("read_memory", {"path": "bad.md"})]
-            )
-        assert "Cannot read memory file" in str(returns[0].content)
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {})])
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            if info.output_tools:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            info.output_tools[0].name, {"speech": "Lookup finished."}
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart("Lookup finished.")])
+        return ModelResponse(parts=[ToolCallPart("read_record", {"record_id": 1})])
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(broken_db),
+        workspace=MemoryWorkspace(tmp_path / "memory"),
+        logger=_Logger(),
+    )
+    references = References[RecordId]()
+    references.intern(RecordId("sample"))
+    if memory_decision:
+        result = await llm.remember("Find the record", "Instructions", references)
+    else:
+        result = await llm.decide(
+            "Find the record", "Instructions", _never_start_tool, None, references
+        )
+
+    assert isinstance(result, Err)
+    assert_err(
+        result, kind=AppErrorKind.STORAGE, message_contains="file is not a database"
+    )
+
+
+@pytest.mark.anyio
+async def test_memory_model_cannot_write_outside_memory_root(tmp_path: Path) -> None:
+    workspace = MemoryWorkspace(tmp_path / "memory")
+    assert workspace.ensure_initialized() == Ok(None)
+
+    def generate(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart("write_file", {"path": "../outside.md", "content": "bad"})
+            ]
+        )
 
     llm = Llm(
         FunctionModel(generate),
@@ -385,11 +540,13 @@ async def test_memory_model_fails_if_its_read_tool_finds_corrupt_markdown(
         logger=_Logger(),
     )
     assert_err(
-        await llm.remember("Something happened", "Instructions"),
-        kind=AppErrorKind.STORAGE,
-        message_contains="Cannot read memory file",
+        await llm.remember(
+            "Something happened", "Instructions", References[RecordId]()
+        ),
+        kind=AppErrorKind.LLM,
+        message_contains="Memory decision failed",
     )
-    await llm.aclose()
+    assert not (tmp_path / "outside.md").exists()
 
 
 @pytest.mark.anyio
@@ -411,7 +568,9 @@ async def test_timeout_is_retried_and_reports_model_failure(
         retry_base_delay=0,
     )
     assert_err(
-        await llm.decide("Hello", "Instructions", _never_start_tool),
+        await llm.decide(
+            "Hello", "Instructions", _never_start_tool, None, References[RecordId]()
+        ),
         kind=AppErrorKind.LLM,
         message_contains=detail or "timed out after",
     )
@@ -432,7 +591,9 @@ async def test_unexpected_model_failure_is_not_retried(tmp_path: Path) -> None:
         logger=logger,
     )
     assert_err(
-        await llm.decide("Hello", "Instructions", _never_start_tool),
+        await llm.decide(
+            "Hello", "Instructions", _never_start_tool, None, References[RecordId]()
+        ),
         kind=AppErrorKind.LLM,
         message_contains="Unexpected configuration",
     )
