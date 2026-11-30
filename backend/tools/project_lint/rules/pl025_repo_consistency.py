@@ -241,6 +241,23 @@ def _markdown_files(root: Path) -> list[Path]:
     )
 
 
+def _is_generated(repo_root: Path, candidate: str) -> bool:
+    # Clean checkouts do not contain build outputs; .gitignore is their source of truth.
+    for probe in (candidate, f"{candidate}/"):
+        try:
+            result = subprocess.run(
+                ["git", "check-ignore", "--quiet", probe],
+                cwd=repo_root,
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            return False
+        if result.returncode == 0:
+            return True
+    return False
+
+
 def _path_findings(root: Path) -> list[LintFinding]:
     repo_root, _backend_root = _roots(root)
     findings: list[LintFinding] = []
@@ -253,6 +270,8 @@ def _path_findings(root: Path) -> list[LintFinding]:
             if any(marker in candidate for marker in _PLACEHOLDERS):
                 continue
             if (repo_root / candidate).exists():
+                continue
+            if _is_generated(repo_root, candidate):
                 continue
             line_number = content[: match.start()].count("\n") + 1
             findings.append(

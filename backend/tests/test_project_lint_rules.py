@@ -1531,6 +1531,25 @@ def test_pl025_regression_missing_provenance(tmp_path: Path) -> None:
     assert "lacks provenance" in messages
 
 
+# 2026-11-30 | thread fix/ci-failures | base SHA f539d33
+def test_pl025_regression_ignored_build_output(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    _write(tmp_path / ".gitignore", "web/dist/\n")
+    _write(
+        tmp_path / "README.md",
+        """
+        `web/dist`
+        `backend/src/missing.py`
+        """,
+    )
+
+    findings = check_document_paths(tmp_path)
+
+    assert [finding.message for finding in findings] == [
+        "Documented path 'backend/src/missing.py' does not exist."
+    ]
+
+
 # 2026-11-27 | thread chore/review-agents-alignment | base SHA 0d198cb
 def test_pl025_regression_stale_references(tmp_path: Path) -> None:
     _write(
