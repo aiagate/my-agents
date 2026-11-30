@@ -158,7 +158,6 @@ class WebPushDeliverer:
             public_key=_public_pem(private_key),
             subscriber=subject.removeprefix("mailto:"),
             ttl=_PUSH_TTL_SECONDS,
-            expiration=_VAPID_EXPIRATION_SECONDS,
         )
 
     @classmethod

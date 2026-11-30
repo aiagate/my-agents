@@ -36,6 +36,7 @@ from my_agents.shell.mcp import HttpMcpServer, McpEventSubscription
 from my_agents.shell.store import Store
 
 EVENTS_EXTENSION = "io.modelcontextprotocol/events"
+_NO_EXPIRY_REFRESH_SECONDS = 3600.0
 
 type ObservationSink = Callable[
     [str, str, str, datetime, Mapping[str, JsonValue]],
@@ -158,7 +159,12 @@ class McpEventReceiver:
             self._cursor_revision += 1
         return result
 
-    async def run(self, *, transport: StreamableHttpTransport | None = None) -> None:
+    async def run(
+        self,
+        *,
+        transport: StreamableHttpTransport | None = None,
+        on_subscribed: Callable[[], None] | None = None,
+    ) -> None:
         if self._terminated.is_set():
             return
         async with self._lock:
@@ -200,6 +206,7 @@ class McpEventReceiver:
                     raise RuntimeError(
                         "Configured MCP event does not offer webhook delivery."
                     )
+            expired_delay = 1.0
             while True:
                 cursor_revision = self._cursor_revision
                 result = await client.session.send_request(
@@ -229,13 +236,26 @@ class McpEventReceiver:
                     await self._report(
                         "mcp_event_gap", "the provider cannot replay all events."
                     )
-                delay = 3600.0
-                if result.refresh_before is not None:
+                remaining = (
+                    None
+                    if result.refresh_before is None
+                    else (result.refresh_before - datetime.now(UTC)).total_seconds()
+                )
+                if remaining is not None and remaining <= 0:
+                    delay = expired_delay
+                    expired_delay = min(expired_delay * 2, 60.0)
+                else:
+                    expired_delay = 1.0
+                    if on_subscribed is not None:
+                        on_subscribed()
+                    # Refreshing a no-expiry grant also reactivates suspended delivery.
                     delay = (
-                        result.refresh_before - datetime.now(UTC)
-                    ).total_seconds() * 0.5
+                        _NO_EXPIRY_REFRESH_SECONDS
+                        if remaining is None
+                        else max(0.1, remaining * 0.5)
+                    )
                 try:
-                    async with asyncio.timeout(max(0.1, delay)):
+                    async with asyncio.timeout(delay):
                         await self._terminated.wait()
                 except TimeoutError:
                     continue

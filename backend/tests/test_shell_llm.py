@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -59,6 +60,7 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
     tmp_path: Path, fails_after_tool: bool
 ) -> None:
     release = asyncio.Event()
+    model_timeout = 0.2
     tasks: list[asyncio.Future[object]] = []
     registered: list[str] = []
     toolkit: FunctionToolset[None] = FunctionToolset()
@@ -93,6 +95,7 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
         workspace=MemoryWorkspace(tmp_path / "memory"),
         logger=_Logger(),
         external_toolsets=[toolkit],
+        timeout_seconds=model_timeout,
     )
     assert await llm.start() == Ok(None)
     assert await llm.start() == Ok(None)
@@ -111,6 +114,7 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
                 assert decision == Ok(CharacterDecision(speech="I’ll check."))
             assert registered == ["weather"]
             assert not tasks[0].done()
+            await asyncio.sleep(model_timeout * 2)
             release.set()
             assert await tasks[0] == "Kyoto: sunny"
     finally:
@@ -279,6 +283,111 @@ async def test_lookup_tools_distinguish_absent_records_from_hits(
     assert await LookupTools(store, References[RecordId]()).read_record(2) == (
         "Unknown record reference. Use a reference from this run."
     )
+
+
+@pytest.mark.anyio
+async def test_search_pages_reach_old_matches_without_shifting(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "state.db")
+    lookup = LookupTools(store, References[RecordId]())
+    now = datetime.now(UTC)
+
+    def save(content: str) -> None:
+        assert isinstance(
+            store.append_record(
+                RecordKind.USER,
+                source="user",
+                name="message",
+                content=content,
+                occurred_at=now,
+                received_at=now,
+            ),
+            Ok,
+        )
+
+    for number in range(19):
+        save(f"Boardwalk entry {number:02}")
+    assert await lookup.search_records("Boardwalk", cursor=999) == (
+        "Unknown search cursor. Use next_cursor from this run."
+    )
+    first = await lookup.search_records("Boardwalk")
+    assert first.startswith("More matches available. next_cursor: 8\n")
+    assert first.count("Boardwalk entry") == 8
+    assert "Boardwalk entry 18" in first
+    assert "Boardwalk entry 11" in first
+    save("Boardwalk entry added later")
+    second = await lookup.search_records("Boardwalk", cursor=8)
+    assert second.startswith("More matches available. next_cursor: 16\n")
+    assert second.count("Boardwalk entry") == 8
+    assert "Boardwalk entry 10" in second
+    assert "Boardwalk entry 03" in second
+    assert "Boardwalk entry added later" not in second
+    last = await lookup.search_records("Boardwalk", cursor=16)
+    assert "next_cursor" not in last
+    assert last.count("Boardwalk entry") == 3
+    assert "Boardwalk entry 00" in last
+    assert "Boardwalk entry 00" in await lookup.read_record(19)
+
+
+@pytest.mark.anyio
+async def test_model_can_follow_search_cursors_to_an_old_record(tmp_path: Path) -> None:
+    store = Store(tmp_path / "state.db")
+    now = datetime.now(UTC)
+    for number in range(65):
+        assert isinstance(
+            store.append_record(
+                RecordKind.USER,
+                source="user",
+                name="message",
+                content=f"Boardwalk entry {number:02}",
+                occurred_at=now,
+                received_at=now,
+            ),
+            Ok,
+        )
+
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        for part in messages[-1].parts:
+            if not isinstance(part, ToolReturnPart):
+                continue
+            page = str(part.content)
+            if "Boardwalk entry 00" in page:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            info.output_tools[0].name,
+                            {"speech": "Found the oldest entry."},
+                        )
+                    ]
+                )
+            match = re.match(r"More matches available\. next_cursor: (\d+)\n", page)
+            assert match is not None
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "search_records",
+                        {"query": "Boardwalk", "cursor": int(match[1])},
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[ToolCallPart("search_records", {"query": "Boardwalk"})]
+        )
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=store,
+        workspace=MemoryWorkspace(tmp_path / "memory"),
+        logger=_Logger(),
+    )
+    assert await llm.decide(
+        "Find the oldest Boardwalk entry.",
+        "Look up original evidence.",
+        _never_start_tool,
+        None,
+        References[RecordId](),
+    ) == Ok(CharacterDecision(speech="Found the oldest entry."))
 
 
 @pytest.mark.anyio

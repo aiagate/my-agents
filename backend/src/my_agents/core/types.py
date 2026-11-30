@@ -4,6 +4,7 @@ __all__ = [
     "CharacterDecision",
     "ChatReceipt",
     "DEFAULT_CONVERSATION_ID",
+    "DEFAULT_TIMELINE_LIMIT",
     "EventReceipt",
     "EventStatus",
     "MessageOrigin",
@@ -25,6 +26,7 @@ from enum import StrEnum
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
 
 DEFAULT_CONVERSATION_ID = "default"
+DEFAULT_TIMELINE_LIMIT = 50
 
 
 class AppErrorKind(StrEnum):

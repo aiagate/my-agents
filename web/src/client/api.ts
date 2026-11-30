@@ -41,9 +41,13 @@ function jsonInit(method: string, body: unknown): RequestInit {
     body: JSON.stringify(body),
   };
 }
-export async function getTimeline(signal?: AbortSignal): Promise<TimelineResponse> {
-  const data = await requestJson<TimelineResponse | null>("/timeline", { signal });
-  if (data === null || !Array.isArray(data.items)) {
+export async function getTimeline(signal?: AbortSignal, before?: string): Promise<TimelineResponse> {
+  const path = before === undefined ? "/timeline" : `/timeline?${new URLSearchParams({ before })}`;
+  const data = await requestJson<TimelineResponse | null>(path, { signal });
+  if (
+    data === null || !Array.isArray(data.items) ||
+    (data.next_before !== null && typeof data.next_before !== "string")
+  ) {
     throw new ApiError("invalid_response", "Timeline response was malformed.", 200);
   }
   return data;

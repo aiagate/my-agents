@@ -32,4 +32,5 @@ export type ConnectionStatus = "connecting" | "live" | "reconnecting" | "offline
 
 export interface TimelineResponse {
   items: TimelineItem[];
+  next_before: string | null;
 }

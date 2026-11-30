@@ -2,7 +2,7 @@ import asyncio
 import importlib
 import json
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -20,9 +20,11 @@ from pydantic import HttpUrl
 from starlette.testclient import TestClient
 
 from my_agents.core.types import (
+    DEFAULT_TIMELINE_LIMIT,
     AppError,
     AppErrorKind,
     CharacterDecision,
+    RecordKind,
     SecretStr,
     TimelineItem,
     TimelineKind,
@@ -143,12 +145,18 @@ class _FaultStore(Store):
         self.failures: dict[str, AppError] = dict(failures or {})
 
     def list_timeline(
-        self, *, limit: int = 50, after_id: str | None = None
+        self,
+        *,
+        limit: int = DEFAULT_TIMELINE_LIMIT,
+        after_id: str | None = None,
+        before_id: str | None = None,
     ) -> Result[tuple[TimelineItem, ...], AppError]:
         failure = self.failures.get("list_timeline")
         if failure is not None:
             return Err(failure)
-        return super().list_timeline(limit=limit, after_id=after_id)
+        return super().list_timeline(
+            limit=limit, after_id=after_id, before_id=before_id
+        )
 
     def upsert_push_subscription(
         self, subscription: PushSubscription
@@ -264,6 +272,51 @@ def test_health_index_and_single_chat(tmp_path: Path) -> None:
         )
 
 
+def test_timeline_pages_stay_ordered_when_new_records_arrive(tmp_path: Path) -> None:
+    engine, push, store, _llm, _logger = _build_engine(tmp_path)
+    now = datetime(2026, 5, 1, tzinfo=UTC)
+
+    def append(kind: RecordKind, content: str) -> str:
+        result = store.append_record(
+            kind,
+            source="test",
+            name="test",
+            content=content,
+            occurred_at=now,
+            received_at=now,
+        )
+        assert isinstance(result, Ok)
+        return result.value[0].record_id
+
+    visible = [append(RecordKind.USER, str(index)) for index in range(53)]
+    append(RecordKind.OBSERVATION, "hidden")
+    with TestClient(create_app(engine, push)) as client:
+        latest = client.get("/timeline").json()
+        assert [item["item_id"] for item in latest["items"]] == visible[-50:]
+        assert latest["next_before"] == visible[3]
+        append(RecordKind.REACTION, "👍")
+
+        previous = client.get(
+            "/timeline", params={"before": latest["next_before"], "limit": 2}
+        ).json()
+        assert [item["item_id"] for item in previous["items"]] == visible[1:3]
+        assert previous["next_before"] == visible[1]
+
+        oldest = client.get(
+            "/timeline", params={"before": previous["next_before"]}
+        ).json()
+        assert [item["item_id"] for item in oldest["items"]] == visible[:1]
+        assert oldest["next_before"] is None
+        assert client.get("/timeline", params={"before": visible[0]}).json() == {
+            "items": [],
+            "next_before": None,
+        }
+        assert client.get("/timeline?limit=0").json() == {
+            "items": [],
+            "next_before": None,
+        }
+
+
 def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -> None:
     engine, push, _store, _llm, _logger = _build_engine(tmp_path)
     with TestClient(create_app(engine, push)) as client:
@@ -314,6 +367,16 @@ def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -
             client.get("/timeline?limit=bad"),
             status=HTTPStatus.BAD_REQUEST,
             error="invalid_limit",
+        )
+        _assert_error(
+            client.get("/timeline", params={"limit": 2**63 - 1}),
+            status=HTTPStatus.BAD_REQUEST,
+            error="invalid_limit",
+        )
+        _assert_error(
+            client.get("/timeline?before=invalid"),
+            status=HTTPStatus.BAD_REQUEST,
+            error="invalid_before",
         )
 
 
@@ -416,8 +479,18 @@ def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
     )
     app = create_app(engine, push, mcp_receivers={"location": receiver})
     retried = Event()
+    subscribed = Event()
+    attempts_after_failure = 0
 
-    async def recovered() -> None:
+    async def reconnect(*, on_subscribed: Callable[[], None]) -> None:
+        nonlocal attempts_after_failure
+        attempts_after_failure += 1
+        if attempts_after_failure == 1:
+            raise RuntimeError("provider still unavailable")
+        if attempts_after_failure == 2:
+            on_subscribed()
+            subscribed.set()
+            raise RuntimeError("provider failed after recovery")
         retried.set()
 
     with (
@@ -445,8 +518,9 @@ def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
             error["content"]
             == "MCP Events subscription for location failed: provider unavailable"
         )
-        run.side_effect = recovered
-        assert retried.wait(timeout=3)
+        run.side_effect = reconnect
+        assert subscribed.wait(timeout=5)
+        assert retried.wait(timeout=2.5)
 
 
 def test_lifespan_start_failure_logs_and_serve_delegates_to_uvicorn(
@@ -967,10 +1041,11 @@ class _ScriptedEngine(CharacterEngine):
     def get_timeline(
         self,
         *,
-        limit: int = 50,
+        limit: int = DEFAULT_TIMELINE_LIMIT,
         after_id: str | None = None,
+        before_id: str | None = None,
     ) -> Result[tuple[TimelineItem, ...], AppError]:
-        del limit, after_id
+        del limit, after_id, before_id
         return self._replay
 
 

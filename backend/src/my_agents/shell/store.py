@@ -12,6 +12,7 @@ from flow_res import Err, Ok, Result
 
 from my_agents.core.types import (
     DEFAULT_CONVERSATION_ID,
+    DEFAULT_TIMELINE_LIMIT,
     AppError,
     AppErrorKind,
     MessageOrigin,
@@ -198,7 +199,6 @@ class Store:
         try:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA busy_timeout = 5000")
             if not readonly and not self._initialized:
                 self._initialize(connection)
         except BaseException:
@@ -341,7 +341,7 @@ class Store:
         return self._read(run, empty=())
 
     def search_records(
-        self, query: str, *, limit: int
+        self, query: str, *, limit: int, before_id: str | None = None
     ) -> Result[tuple[Record, ...], AppError]:
         def run(connection: sqlite3.Connection) -> tuple[Record, ...]:
             rows = connection.execute(
@@ -349,8 +349,9 @@ class Store:
                 "AND (instr(lower(content), lower(?)) > 0 "
                 "OR instr(lower(name), lower(?)) > 0 "
                 "OR (kind IN ('observation', 'tool_result') AND instr(lower(data_json), lower(?)) > 0)) "
+                "AND (? IS NULL OR record_id < ?) "
                 "ORDER BY record_id DESC LIMIT ?",
-                (query, query, query, limit),
+                (query, query, query, before_id, before_id, limit),
             )
             return tuple(_record(row) for row in rows)
 
@@ -368,27 +369,33 @@ class Store:
     def list_timeline(
         self,
         *,
-        limit: int = 50,
+        limit: int = DEFAULT_TIMELINE_LIMIT,
         after_id: str | None = None,
+        before_id: str | None = None,
     ) -> Result[tuple[TimelineItem, ...], AppError]:
         if limit <= 0:
             return Ok(())
 
         def run(connection: sqlite3.Connection) -> tuple[TimelineItem, ...]:
-            if after_id is None:
-                rows = reversed(
-                    connection.execute(
-                        "SELECT * FROM records WHERE kind IN ('user', 'assistant', 'reaction', 'error') "
-                        "ORDER BY record_id DESC LIMIT ?",
-                        (limit,),
-                    ).fetchall()
-                )
+            select_timeline = "SELECT * FROM records WHERE kind IN ('user', 'assistant', 'reaction', 'error') "
+            if after_id is not None:
+                rows = connection.execute(
+                    select_timeline + "AND record_id > ? ORDER BY record_id LIMIT ?",
+                    (after_id, limit),
+                ).fetchall()
+            elif before_id is not None:
+                rows = connection.execute(
+                    select_timeline
+                    + "AND record_id < ? ORDER BY record_id DESC LIMIT ?",
+                    (before_id, limit),
+                ).fetchall()
             else:
                 rows = connection.execute(
-                    "SELECT * FROM records WHERE kind IN ('user', 'assistant', 'reaction', 'error') "
-                    "AND record_id > ? ORDER BY record_id LIMIT ?",
-                    (after_id, limit),
-                )
+                    select_timeline + "ORDER BY record_id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            if after_id is None:
+                rows.reverse()
             return tuple(
                 item
                 for row in rows

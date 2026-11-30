@@ -17,7 +17,6 @@ from pydantic_ai import (
     FunctionToolset,
     RunContext,
     Tool,
-    UsageLimits,
 )
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.exceptions import (
@@ -50,7 +49,7 @@ from my_agents.shell.references import RecordId, References, record_evidence
 from my_agents.shell.settings import Settings
 from my_agents.shell.store import Store
 
-_REQUEST_LIMITS = UsageLimits(request_limit=6, tool_calls_limit=8)
+_SEARCH_PAGE_SIZE = 8
 _DEFAULT_TIMEOUT_SECONDS = 60.0
 _DEFAULT_MAX_RETRIES = 2
 _DEFAULT_RETRY_BASE_DELAY = 0.5
@@ -97,7 +96,6 @@ def static_secrets(settings: Settings) -> tuple[SecretStr, ...]:
 @dataclass
 class BackgroundToolset(WrapperToolset[None]):
     start: StartTool
-    timeout: float
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
         tools = dict(await self.wrapped.get_tools(ctx))
@@ -138,16 +136,14 @@ class BackgroundToolset(WrapperToolset[None]):
         ):
             purpose = arguments.pop("my_agents_purpose", None)
 
-        async def run() -> object:
-            async with asyncio.timeout(self.timeout):
-                return await self.wrapped.call_tool(name, arguments, ctx, original)
-
         summary = (
             purpose
             if isinstance(purpose, str)
             else json.dumps(arguments, ensure_ascii=False)
         )
-        return self.start(name, run(), summary)
+        return self.start(
+            name, self.wrapped.call_tool(name, arguments, ctx, original), summary
+        )
 
 
 class LookupTools:
@@ -170,18 +166,39 @@ class LookupTools:
                 min_length=1,
             ),
         ],
+        cursor: Annotated[
+            int | None,
+            Field(
+                gt=0,
+                strict=True,
+                description="The next_cursor from the previous page for this query. Omit for the newest results.",
+            ),
+        ] = None,
     ) -> str:
-        records = await asyncio.to_thread(self._store.search_records, query, limit=6)
+        before_id = None
+        if cursor is not None:
+            before_id = self._references.resolve(cursor)
+            if before_id is None:
+                return "Unknown search cursor. Use next_cursor from this run."
+        records = await asyncio.to_thread(
+            self._store.search_records,
+            query,
+            limit=_SEARCH_PAGE_SIZE + 1,
+            before_id=before_id,
+        )
         if isinstance(records, Err):
             return self._failed(records.error)
         if not records.value:
             return "No original records matched."
-        return fence_untrusted(
-            "\n".join(
-                record_evidence(item, self._references) for item in records.value
-            ),
+        page = records.value[:_SEARCH_PAGE_SIZE]
+        evidence = fence_untrusted(
+            "\n".join(record_evidence(item, self._references) for item in page),
             uuid4().hex,
         )
+        if len(records.value) > _SEARCH_PAGE_SIZE:
+            next_cursor = self._references.intern(RecordId(page[-1].record_id))
+            return f"More matches available. next_cursor: {next_cursor}\n\n{evidence}"
+        return evidence
 
     async def read_record(
         self,
@@ -460,7 +477,7 @@ class Llm:
             return start_tool(name, work, self.redact(purpose))
 
         tools: list[AbstractToolset[None]] = [
-            BackgroundToolset(toolset, start_once, self._timeout_seconds)
+            BackgroundToolset(toolset, start_once)
             for toolset in self._external_toolsets
             if start_tool is not outward_only
         ]
@@ -497,7 +514,6 @@ class Llm:
                     prompt,
                     instructions=instructions,
                     toolsets=[lookup.toolset(), *tools],
-                    usage_limits=_REQUEST_LIMITS,
                 )
             finally:
                 if lookup.error is not None:
@@ -527,7 +543,6 @@ class Llm:
                 prompt,
                 instructions=instructions,
                 toolsets=[lookup.toolset()],
-                usage_limits=_REQUEST_LIMITS,
             ),
             # A tool may have already persisted a file before a model failure.
             can_retry=lambda: False,

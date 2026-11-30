@@ -35,6 +35,7 @@ from starlette.routing import Route
 
 from my_agents.core.types import (
     DEFAULT_CONVERSATION_ID,
+    DEFAULT_TIMELINE_LIMIT,
     AppError,
     AppErrorKind,
     TimelineItem,
@@ -358,17 +359,36 @@ def create_app(
         )
 
     async def timeline(request: Request) -> Response:
+        raw_limit = request.query_params.get("limit")
         try:
-            limit = int(request.query_params.get("limit", "50"))
+            limit = DEFAULT_TIMELINE_LIMIT if raw_limit is None else int(raw_limit)
         except ValueError:
             return JSONResponse({"error": "invalid_limit"}, status_code=400)
+        if limit >= 2**63 - 1:
+            return JSONResponse({"error": "invalid_limit"}, status_code=400)
+        raw_before = request.query_params.get("before")
+        try:
+            before_id = None if raw_before is None else _cursor(raw_before)
+        except ValueError:
+            return JSONResponse({"error": "invalid_before"}, status_code=400)
         result = await asyncio.to_thread(
             engine.get_timeline,
-            limit=limit,
+            limit=limit + 1 if limit > 0 else limit,
+            before_id=before_id,
         )
         if is_err(result):
             return _error(result.error)
-        return JSONResponse({"items": [_timeline_json(item) for item in result.value]})
+        items = result.value
+        next_before = None
+        if limit > 0 and len(items) > limit:
+            items = items[1:]
+            next_before = items[0].item_id
+        return JSONResponse(
+            {
+                "items": [_timeline_json(item) for item in items],
+                "next_before": next_before,
+            }
+        )
 
     async def vapid_public_key(_request: Request) -> JSONResponse:
         return JSONResponse({"public_key": push.public_key})
@@ -433,9 +453,14 @@ def create_app(
 
     async def run_receiver(name: str, receiver: McpEventReceiver) -> None:
         delay = 1.0
+
+        def reset_delay() -> None:
+            nonlocal delay
+            delay = 1.0
+
         while True:
             try:
-                await receiver.run()
+                await receiver.run(on_subscribed=reset_delay)
             except Exception as exc:
                 await engine.report_error(
                     "mcp_subscription_failed",

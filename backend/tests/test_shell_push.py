@@ -341,12 +341,17 @@ async def test_deliver_https_subject_signs_its_own_vapid_token(tmp_path: Path) -
     )
     assert isinstance(store.upsert_push_subscription(_subscription()), Ok)
 
+    sent_after = int(datetime.now(UTC).timestamp())
     await deliverer.deliver(_notice())
+    sent_before = int(datetime.now(UTC).timestamp())
 
     authorization = calls.requests[0][2]["authorization"]
     payload = _token_payload(authorization)
     assert payload["sub"] == "https://example.com/contact"
     assert payload["aud"] == "https://push.example.com"
+    expiration = payload["exp"]
+    assert isinstance(expiration, int)
+    assert sent_after + 12 * 60 * 60 <= expiration <= sent_before + 12 * 60 * 60
     assert authorization.endswith(f", k={deliverer.public_key}")
     await deliverer.aclose()
 

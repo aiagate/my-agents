@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,7 +75,7 @@ class MockLocationEvents(ServerExtension):
         self.available = True
         self.expiring = True
         self.refresh_gate: asyncio.Event | None = None
-        self.expire_refresh = False
+        self.expired_refreshes = 0
         self.gap_after_refresh = False
 
     def methods(self) -> tuple[MethodBinding, ...]:
@@ -126,14 +126,15 @@ class MockLocationEvents(ServerExtension):
         self.subscribed.put_nowait(params)
         if not first and self.refresh_gate is not None:
             await self.refresh_gate.wait()
-        expires = first or self.expire_refresh
-        if not first:
-            self.expire_refresh = False
+        expires = first or self.expired_refreshes > 0
+        if not first and expires:
+            self.expired_refreshes -= 1
         gap = self.gap_after_refresh and not expires
+        refresh_before = datetime.now(UTC) + timedelta(seconds=0.5 if first else -1)
         return {
             "resultType": "complete",
             "id": "sub_location",
-            "refreshBefore": datetime.now(UTC).isoformat() if expires else None,
+            "refreshBefore": refresh_before.isoformat() if expires else None,
             "cursor": "begin" if first else ("after-quiet-gap" if gap else "refreshed"),
             "truncated": first or gap,
         }
@@ -176,8 +177,13 @@ async def test_signed_events_and_unnotified_mcp_history(
 ) -> None:
     observed: list[tuple[str, str, str, datetime, Mapping[str, JsonValue]]] = []
     errors: list[tuple[str, AppError]] = []
+    accepted_grants = 0
     fail_ingest = False
     refresh_applied = asyncio.Event()
+
+    def on_subscribed() -> None:
+        nonlocal accepted_grants
+        accepted_grants += 1
 
     async def report_error(event: str, error: AppError) -> None:
         errors.append((event, error))
@@ -223,7 +229,7 @@ async def test_signed_events_and_unnotified_mcp_history(
         extension = MockLocationEvents(callback)
         refresh_gate = asyncio.Event()
         extension.refresh_gate = refresh_gate
-        extension.expire_refresh = not terminate_during_refresh
+        extension.expired_refreshes = 0 if terminate_during_refresh else 2
         extension.gap_after_refresh = not terminate_during_refresh
         server = FastMCP("mock-location")
         server.add_extension(extension)
@@ -232,7 +238,12 @@ async def test_signed_events_and_unnotified_mcp_history(
 
         async with app.lifespan(app):
             transport = mock_transport(app)
-            task = asyncio.create_task(receiver.run(transport=transport))
+            task = asyncio.create_task(
+                receiver.run(
+                    transport=transport,
+                    on_subscribed=None if terminate_during_refresh else on_subscribed,
+                )
+            )
             try:
                 subscription_request = await asyncio.wait_for(
                     extension.subscribed.get(), timeout=3
@@ -244,6 +255,7 @@ async def test_signed_events_and_unnotified_mcp_history(
                     extension.subscribed.get(), timeout=3
                 )
                 assert refreshed.cursor == "begin"
+                assert accepted_grants == (0 if terminate_during_refresh else 1)
                 payload: dict[str, JsonValue] = {
                     "eventId": "upstream-2",
                     "name": "location.recorded",
@@ -334,7 +346,15 @@ async def test_signed_events_and_unnotified_mcp_history(
                         extension.subscribed.get(), timeout=3
                     )
                     assert next_refresh.cursor == "after-occurrence"
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(extension.subscribed.get(), timeout=1.25)
+                    assert accepted_grants == 1
+                    recovered = await asyncio.wait_for(
+                        extension.subscribed.get(), timeout=3
+                    )
+                    assert recovered.cursor == "refreshed"
                     await asyncio.wait_for(refresh_applied.wait(), timeout=3)
+                    assert accepted_grants == 2
                 termination: dict[str, JsonValue] = {
                     "type": "terminated",
                     "error": {"code": -32024, "message": "Access revoked"},

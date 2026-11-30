@@ -14,7 +14,7 @@ import { ConversationStream } from "../client/stream";
 import type { ConnectionStatus, TimelineItem, TimelineResponse } from "../client/types";
 import { MarkdownMessage } from "./Markdown";
 import { PushSettings } from "./PushSettings";
-import { mergeTimeline } from "./timeline";
+import { mergeTimeline, type TimelineCache } from "./timeline";
 import { useProactivePush } from "./usePush";
 
 const TIMELINE_KEY = ["timeline"] as const;
@@ -64,11 +64,11 @@ export function ChatShell() {
   const queryClient = useQueryClient();
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("connecting");
   const [working, setWorking] = useState(false);
-  const timelineQuery = useQuery({
+  const timelineQuery = useQuery<TimelineCache>({
     queryKey: TIMELINE_KEY,
     queryFn: ({ signal }) => getTimeline(signal),
     structuralSharing: (previous, incoming) =>
-      mergeTimeline(previous as TimelineResponse | undefined, incoming as TimelineResponse),
+      mergeTimeline(previous as TimelineCache | undefined, incoming as TimelineCache),
   });
   // Fetched ahead of the click so Web Push can subscribe inside the tap task.
   const vapidQuery = useQuery({
@@ -89,9 +89,9 @@ export function ChatShell() {
             setWorking(item.content === "working");
             return;
           }
-          const previous = queryClient.getQueryData<TimelineResponse>(TIMELINE_KEY);
+          const previous = queryClient.getQueryData<TimelineCache>(TIMELINE_KEY);
           if (previous?.items.some((existing) => existing.item_id === item.item_id)) return;
-          queryClient.setQueryData<TimelineResponse>(TIMELINE_KEY, { items: [item] });
+          queryClient.setQueryData<TimelineCache>(TIMELINE_KEY, { items: [item] });
           notifications.handleItem(item);
         },
         onStatusChange: setConnectionStatus,
@@ -117,10 +117,20 @@ export function ChatShell() {
       void queryClient.invalidateQueries({ queryKey: TIMELINE_KEY });
     },
   });
-  const entries = useMemo(
-    () => (timelineQuery.data?.items ?? []).filter((item) => item.kind === "turn" || item.kind === "reaction"),
-    [timelineQuery.data],
-  );
+  const [history, setHistory] = useState<TimelineResponse>();
+  const loadHistory = useMutation({
+    mutationFn: (before: string) => getTimeline(undefined, before),
+    onSuccess: (page) => setHistory((previous) => ({
+      items: mergeTimeline(previous, page).items,
+      next_before: page.next_before,
+    })),
+  });
+  const before = history === undefined ? timelineQuery.data?.next_before : history.next_before;
+  const entries = useMemo(() => {
+    const latest = timelineQuery.data;
+    const items = history && latest ? mergeTimeline(history, latest).items : (latest ?? history)?.items;
+    return (items ?? []).filter((item) => item.kind === "turn" || item.kind === "reaction");
+  }, [history, timelineQuery.data]);
   const lastError = timelineQuery.data?.items.filter((item) => item.kind === "error").at(-1);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const runtime = useExternalStoreRuntime<TimelineItem>({
@@ -171,6 +181,19 @@ export function ChatShell() {
           <ThreadPrimitive.Viewport className="flex-1 overflow-y-auto px-4 py-5">
             {timelineQuery.isLoading ? <p className="text-center text-xs text-ink-muted">読み込み中…</p> : null}
             {timelineQuery.isError ? <ErrorNotice>会話履歴を取得できませんでした。</ErrorNotice> : null}
+            {before ? (
+              <div className="mb-4 flex justify-center">
+                <button
+                  type="button"
+                  className="rounded-md border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50"
+                  disabled={loadHistory.isPending}
+                  onClick={() => loadHistory.mutate(before)}
+                >
+                  {loadHistory.isPending ? "読み込み中…" : "以前の会話を読み込む"}
+                </button>
+              </div>
+            ) : null}
+            {loadHistory.isError ? <ErrorNotice>以前の会話を取得できませんでした。</ErrorNotice> : null}
             {entries.length === 0 && !timelineQuery.isLoading && !timelineQuery.isError ? (
               <p className="px-6 py-10 text-center text-sm text-ink-muted">Sora に話しかけてみましょう。</p>
             ) : null}

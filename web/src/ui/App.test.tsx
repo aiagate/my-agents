@@ -5,6 +5,8 @@ import { App } from "./App";
 
 interface ServerState {
   items: TimelineItem[];
+  nextBefore?: string;
+  history?: Record<string, TimelineItem[]>;
   posts: Array<{ message: string }>;
   vapidFailure: boolean;
   vapidPublicKey: string | null;
@@ -50,9 +52,17 @@ class FakeEventSource {
 
 function installFetch(state: ServerState) {
   const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+    if (input.startsWith("/timeline?before=")) {
+      const before = new URL(input, "https://local.test").searchParams.get("before") ?? "";
+      const items = state.history?.[before];
+      if (items !== undefined) {
+        const nextBefore = items[0]?.item_id;
+        return jsonResponse({ items, next_before: nextBefore && state.history?.[nextBefore] ? nextBefore : null });
+      }
+    }
     switch (input) {
       case "/timeline":
-        return jsonResponse({ items: state.items });
+        return jsonResponse({ items: state.items, next_before: state.nextBefore ?? null });
       case "/push/vapid-public-key":
         return state.vapidFailure
           ? jsonResponse({ error: "vapid_error", message: "vapid unavailable" }, 500)
@@ -161,6 +171,43 @@ describe("App", () => {
     expect(document.querySelector(".prose script")).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith("/timeline", { signal: expect.any(AbortSignal) });
     expect(FakeEventSource.instance.url).toBe("/stream");
+  });
+
+  it("retries older pages, preserving their order across live items and refreshes", async () => {
+    state.items = [item("04", "user", "Latest page")];
+    state.nextBefore = "04";
+    const fetchMock = installFetch(state);
+    render(<App />);
+
+    const more = await screen.findByRole("button", { name: "以前の会話を読み込む" });
+    fireEvent.click(more);
+    expect(await screen.findByText("以前の会話を取得できませんでした。")).toBeInTheDocument();
+
+    state.history = {
+      "04": [item("02", "reply", "Previous page"), item("03", "user", "Third message")],
+      "02": [item("01", "user", "Oldest message")],
+    };
+    fireEvent.click(more);
+    const previous = await screen.findByText("Previous page");
+    const latest = screen.getByText("Latest page");
+    expect(previous.compareDocumentPosition(latest)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.queryByText("以前の会話を取得できませんでした。")).toBeNull();
+
+    FakeEventSource.deliver(item("05", "reply", "Live message"));
+    state.items = [item("05", "reply", "Live message")];
+    state.nextBefore = "05";
+    FakeEventSource.open();
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([path]) => path === "/timeline")).toHaveLength(2);
+    });
+    expect(screen.getAllByText("Live message")).toHaveLength(1);
+    expect(screen.getByText("Third message")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "以前の会話を読み込む" }));
+    const oldest = await screen.findByText("Oldest message");
+    expect(oldest.compareDocumentPosition(screen.getByText("Previous page"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(screen.queryByRole("button", { name: "以前の会話を読み込む" })).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith("/timeline?before=02", { signal: undefined });
   });
 
   it("accepts a correction while Sora is working and renders only delivered replies", async () => {

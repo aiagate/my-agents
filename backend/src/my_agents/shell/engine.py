@@ -19,6 +19,7 @@ from pydantic import JsonValue
 from my_agents.core.events import fence_untrusted
 from my_agents.core.types import (
     DEFAULT_CONVERSATION_ID,
+    DEFAULT_TIMELINE_LIMIT,
     AppError,
     AppErrorKind,
     CharacterDecision,
@@ -245,9 +246,15 @@ class CharacterEngine:
             self._subscribers.discard(queue)
 
     def get_timeline(
-        self, *, limit: int = 50, after_id: str | None = None
+        self,
+        *,
+        limit: int = DEFAULT_TIMELINE_LIMIT,
+        after_id: str | None = None,
+        before_id: str | None = None,
     ) -> Result[tuple[TimelineItem, ...], AppError]:
-        return self._store.list_timeline(limit=limit, after_id=after_id)
+        return self._store.list_timeline(
+            limit=limit, after_id=after_id, before_id=before_id
+        )
 
     async def submit_message(self, text: str) -> Result[ChatReceipt, AppError]:
         if not text.strip():
@@ -453,7 +460,7 @@ class CharacterEngine:
     ) -> Result[str | None, AppError]:
         def start_tool(name: str, work: Awaitable[object], purpose: str = "", /) -> str:
             work_id = uuid4().hex
-            summary = redact_secrets(purpose, self._redactions)[:500]
+            summary = redact_secrets(purpose, self._redactions)
             self._ongoing_tools[work_id] = _OngoingTool(
                 name, summary, RecordId(stimulus.record_id)
             )
@@ -467,13 +474,14 @@ class CharacterEngine:
             return "Scheduled in background. A new stimulus will arrive when the tool completes."
 
         reflection_lock = asyncio.Lock()
-        reflection_scheduled = False
+        scheduled_reflections: set[tuple[datetime, str]] = set()
 
         async def schedule_once(due_at: datetime, topic: str) -> str:
-            nonlocal reflection_scheduled
+            due_at = due_at.astimezone(UTC)
+            reservation = (due_at, topic)
             async with reflection_lock:
-                if reflection_scheduled:
-                    return "A reflection is already scheduled for this decision."
+                if reservation in scheduled_reflections:
+                    return "A reflection with this time and topic is already scheduled for this decision."
                 if due_at <= self._clock():
                     return "Reflection time must be in the future. Supply a later due_at with a time zone."
                 scheduled = await asyncio.to_thread(self._store.schedule, due_at, topic)
@@ -482,7 +490,7 @@ class CharacterEngine:
                         "reflection_schedule_failed", scheduled.error
                     )
                     return "The reflection could not be saved."
-                reflection_scheduled = True
+                scheduled_reflections.add(reservation)
                 self._schedule_changed.set()
                 return "Reflection scheduled."
 

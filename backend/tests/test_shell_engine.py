@@ -3,7 +3,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -394,13 +394,14 @@ async def test_future_reflection_wakes_without_waiting_for_heartbeat(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("fails_after_tool", [False, True])
-async def test_character_corrects_reflection_time_inline_and_schedules_once(
+async def test_character_corrects_reflection_time_and_schedules_distinct_reservations(
     tmp_path: Path, fails_after_tool: bool
 ) -> None:
     settings = Settings(data_dir=tmp_path)
     store = Store(settings.db_path)
     now = datetime.now(UTC)
     future = now + timedelta(hours=1)
+    later = future + timedelta(hours=1)
     topic = "Revisit the interview."
     decisions = 0
     heartbeat_seen = asyncio.Event()
@@ -451,13 +452,30 @@ async def test_character_corrects_reflection_time_inline_and_schedules_once(
                     ),
                     ToolCallPart(
                         "schedule_reflection",
-                        {"due_at": future.isoformat(), "topic": topic},
+                        {
+                            "due_at": future.astimezone(
+                                timezone(timedelta(hours=9))
+                            ).isoformat(),
+                            "topic": topic,
+                        },
+                    ),
+                    ToolCallPart(
+                        "schedule_reflection",
+                        {"due_at": future.isoformat(), "topic": "Bring notes."},
+                    ),
+                    ToolCallPart(
+                        "schedule_reflection",
+                        {"due_at": later.isoformat(), "topic": topic},
                     ),
                 ]
             )
-        assert len(results) == 2
-        assert "Reflection scheduled." in results
-        assert "A reflection is already scheduled for this decision." in results
+        assert results.count("Reflection scheduled.") == 3
+        assert (
+            results.count(
+                "A reflection with this time and topic is already scheduled for this decision."
+            )
+            == 1
+        )
         assert await asyncio.to_thread(store.next_reflection) == Ok(future)
         if fails_after_tool:
             raise TimeoutError("Provider timed out after inline scheduling")
@@ -495,10 +513,12 @@ async def test_character_corrects_reflection_time_inline_and_schedules_once(
         wakeup = store.record_wakeup(future, heartbeat=False)
         assert isinstance(wakeup, Ok)
         assert wakeup.value is not None
-        assert [
+        assert {
             entry["topic"]
             for entry in json.loads(wakeup.value.record.data_json)["reflections"]
-        ] == [topic]
+        } == {topic, "Bring notes."}
+        assert len(json.loads(wakeup.value.record.data_json)["reflections"]) == 2
+        assert store.next_reflection() == Ok(later)
 
 
 @pytest.mark.anyio
@@ -934,12 +954,17 @@ async def test_record_search_failure_stops_decision_but_memory_failure_is_also_r
 async def test_unwritable_reflection_is_reported(
     tmp_path: Path,
 ) -> None:
+    due = datetime.now(UTC) + timedelta(hours=1)
+
     async def schedule(current: str, tool: ScheduleReflection) -> None:
         if '"kind": "user"' in current:
+            assert isinstance(store, _FailingStore)
             assert (
-                await tool(datetime.now(UTC) + timedelta(hours=1), "Check back in")
-                == "The reflection could not be saved."
+                await tool(due, "Check back in") == "The reflection could not be saved."
             )
+            assert store.next_reflection() == Ok(None)
+            store.block_schedule = False
+            assert await tool(due, "Check back in") == "Reflection scheduled."
 
     model = _Model(schedule=schedule)
     async with _running(tmp_path, model, store_type=_FailingStore) as (
@@ -953,8 +978,8 @@ async def test_unwritable_reflection_is_reported(
             await engine.submit_message("Schedule a reflection")
             failed = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
         assert failed.content == "Cannot save reflection"
-        assert store.next_reflection() == Ok(None)
         await _wait_for_idle(engine)
+        assert store.next_reflection() == Ok(due)
 
 
 @pytest.mark.anyio
@@ -1432,7 +1457,7 @@ async def test_active_work_includes_all_running_tools(tmp_path: Path) -> None:
 
     def decide(current: str, tool: StartTool) -> CharacterDecision:
         if "Start the searches." in current:
-            tool("first_search", search(), "A" * 500)
+            tool("first_search", search(), "A" * 501 + " full purpose")
             for number in range(25):
                 tool(f"later_search_{number}", search(), "B" * 500)
         return CharacterDecision()
@@ -1447,4 +1472,5 @@ async def test_active_work_includes_all_running_tools(tmp_path: Path) -> None:
         prompt, _ = await _read(model.decisions)
         assert check_in in prompt
         assert "first_search" in prompt
+        assert "A" * 501 + " full purpose" in prompt
         assert all(f'"later_search_{number}"' in prompt for number in range(25))
