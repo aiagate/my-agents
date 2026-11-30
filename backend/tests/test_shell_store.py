@@ -97,9 +97,11 @@ def test_store_persists_future_topic_and_records_due_topics_in_one_wakeup(
     wakeup = reopened.record_wakeup(future, heartbeat=False)
     assert isinstance(wakeup, Ok)
     assert wakeup.value is not None
-    assert wakeup.value.kind is RecordKind.REFLECTION
-    assert json.loads(wakeup.value.data_json)["reflections"][0]["topic"] == "interview"
-    assert reopened.get_record(wakeup.value.record_id) == wakeup
+    record = wakeup.value.record
+    assert wakeup.value.has_reflections
+    assert record.kind is RecordKind.REFLECTION
+    assert json.loads(record.data_json)["reflections"][0]["topic"] == "interview"
+    assert reopened.get_record(record.record_id) == Ok(record)
     assert Store(path).next_reflection() == Ok(None)
 
 

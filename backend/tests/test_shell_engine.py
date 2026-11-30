@@ -40,7 +40,7 @@ from my_agents.shell.logger import NOOP_LOGGER
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.references import RecordId, References
 from my_agents.shell.settings import Settings
-from my_agents.shell.store import Store
+from my_agents.shell.store import RecordedWakeup, Store
 from tests.helpers import assert_err
 
 
@@ -146,13 +146,11 @@ async def _running(
     push: _Push | None = None,
     interval: float = 900,
     store_type: type[Store] = Store,
-    budget: int = 16000,
     clock: Callable[[], datetime] | None = None,
 ) -> AsyncGenerator[tuple[CharacterEngine, Store, Settings]]:
     settings = Settings(
         data_dir=tmp_path,
         heartbeat_interval_seconds=interval,
-        context_input_budget_tokens=budget,
     )
     store = store_type(settings.db_path)
     workspace = MemoryWorkspace(settings.memory_dir)
@@ -499,7 +497,7 @@ async def test_character_corrects_reflection_time_inline_and_schedules_once(
         assert wakeup.value is not None
         assert [
             entry["topic"]
-            for entry in json.loads(wakeup.value.data_json)["reflections"]
+            for entry in json.loads(wakeup.value.record.data_json)["reflections"]
         ] == [topic]
 
 
@@ -641,6 +639,102 @@ async def test_restart_recovers_reflection_interrupted_during_decision(
     async with _running(tmp_path, next_startup):
         prompt, _instructions = await _read(next_startup.decisions)
         assert topic not in prompt.split("Current stimulus:\n")[1]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["decision", "completion"])
+async def test_claimed_reflection_retries_on_heartbeat_without_restart(
+    tmp_path: Path, failure: str
+) -> None:
+    topic = "Find out how the interview went."
+    loop = asyncio.get_running_loop()
+    released = asyncio.Event()
+    completed = asyncio.Event()
+    current_stimuli: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+    reflection_attempts = 0
+
+    class Model(_Model):
+        async def decide(
+            self,
+            prompt: str,
+            instructions: str,
+            start_tool: StartTool,
+            schedule_reflection: ScheduleReflection | None,
+            references: References[RecordId],
+        ) -> Result[CharacterDecision, AppError]:
+            del instructions, start_tool, schedule_reflection
+            nonlocal reflection_attempts
+            current = prompt.split("Current stimulus:\n")[1]
+            wakeup_id = references.resolve(1)
+            assert wakeup_id is not None
+            current_stimuli.put_nowait((current, wakeup_id))
+            if topic not in current:
+                return Ok(CharacterDecision())
+            reflection_attempts += 1
+            if reflection_attempts == 1:
+                await released.wait()
+                if failure == "decision":
+                    return Err(AppError(AppErrorKind.LLM, "Temporary decision failure"))
+            return Ok(CharacterDecision(speech="How did the interview go?"))
+
+    class CompletionStore(Store):
+        failed_completion = False
+
+        def complete_wakeup(self, wakeup_id: str) -> Result[None, AppError]:
+            record = self.get_record(wakeup_id)
+            assert isinstance(record, Ok)
+            assert record.value is not None
+            claimed = topic in record.value.data_json
+            if claimed and not self.failed_completion:
+                self.failed_completion = True
+                if failure == "completion":
+                    return Err(
+                        AppError(AppErrorKind.STORAGE, "Temporary completion failure")
+                    )
+            result = super().complete_wakeup(wakeup_id)
+            if claimed and isinstance(result, Ok):
+                loop.call_soon_threadsafe(completed.set)
+            return result
+
+    assert Store(tmp_path / "state.db").schedule(
+        datetime.now(UTC) - timedelta(minutes=1), topic
+    ) == Ok(None)
+    push = _Push()
+    async with (
+        _running(
+            tmp_path, Model(), push=push, store_type=CompletionStore, interval=0.05
+        ) as (
+            engine,
+            _store,
+            _settings,
+        ),
+        aclosing(engine.subscribe()) as stream,
+    ):
+        initial, original_id = await _read(current_stimuli)
+        assert topic in initial
+        overlapping, _ = await _read(current_stimuli)
+        assert topic not in overlapping
+        released.set()
+        error = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
+        assert (
+            error.content
+            == {
+                "decision": "Temporary decision failure",
+                "completion": "Temporary completion failure",
+            }[failure]
+        )
+        if failure == "decision":
+            async with asyncio.timeout(3):
+                while topic not in (retried := await current_stimuli.get())[0]:
+                    pass
+            assert retried[1] == original_id
+        notice = await _read(push.notices)
+        assert notice.content == "How did the interview go?"
+        async with asyncio.timeout(3):
+            await completed.wait()
+        await _read(current_stimuli)
+        assert reflection_attempts == (2 if failure == "decision" else 1)
+        assert push.notices.empty()
 
 
 @pytest.mark.anyio
@@ -864,25 +958,49 @@ async def test_unwritable_reflection_is_reported(
 
 
 @pytest.mark.anyio
-async def test_context_budget_preserves_latest_input_and_hides_oversized_older_history(
+async def test_large_current_input_and_standing_memory_reach_model_in_full(
     tmp_path: Path,
 ) -> None:
+    message = "Long input " + "A" * 70_000 + " end of input"
     model = _Model()
-    async with _running(tmp_path, model, budget=1800) as (engine, _store, _settings):
+    async with _running(tmp_path, model) as (engine, _store, settings):
         await _read(model.decisions)
-        async with aclosing(engine.subscribe()) as stream:
-            old = "Oldest input " + "A" * 7000
-            await engine.submit_message(old)
-            error = await _until(stream, lambda item: item.kind is TimelineKind.ERROR)
-            assert "exceed the context budget" in error.content
-            await engine.submit_message("Current short message")
-            prompt, _instructions = await _read(model.decisions)
-            assert "Current short message" in prompt
-            assert "Oldest input" not in prompt
+        memory = "Standing memory " + "M" * 70_000 + " end of memory"
+        (settings.memory_dir / "MEMORY.md").write_text(memory, encoding="utf-8")
+        accepted = await engine.submit_message(message)
+        assert isinstance(accepted, Ok)
+        prompt, instructions = await _read(model.decisions)
+        assert message in prompt.split("Current stimulus:\n")[1]
+        assert memory in instructions
+
+        assert isinstance(await engine.submit_message("Current short message"), Ok)
+        prompt, _ = await _read(model.decisions)
+        history = prompt.split("Recent records:\n")[1].split("Current stimulus:\n")[0]
+        assert message in history
 
 
 @pytest.mark.anyio
-async def test_large_observation_keeps_full_source_and_uses_excerpt_for_decision(
+async def test_recent_history_keeps_latest_records_in_chronological_order(
+    tmp_path: Path,
+) -> None:
+    model = _Model()
+    async with _running(tmp_path, model) as (engine, _store, _settings):
+        await _read(model.decisions)
+        for number in range(42):
+            assert isinstance(
+                await engine.submit_message(f"Prior message {number}: "),
+                Ok,
+            )
+            await _read(model.decisions)
+        assert isinstance(await engine.submit_message("Current message"), Ok)
+        prompt, _ = await _read(model.decisions)
+        history = prompt.split("Recent records:\n")[1].split("\n\nCurrent stimulus:")[0]
+        assert "Prior message 2:" not in history
+        assert history.index("Prior message 3:") < history.index("Prior message 41:")
+
+
+@pytest.mark.anyio
+async def test_large_observation_keeps_full_source_and_passes_it_to_decision(
     tmp_path: Path,
 ) -> None:
     model = _Model()
@@ -894,10 +1012,10 @@ async def test_large_observation_keeps_full_source_and_uses_excerpt_for_decision
         )
         assert isinstance(accepted, Ok)
         prompt, _instructions = await _read(model.decisions)
-        assert "Use read_record with the record_id reference" in prompt
-        assert '"record_id": 1' in prompt.split("Current stimulus:\n")[1]
+        stimulus = prompt.split("Current stimulus:\n")[1]
+        assert '"record_id": 1' in stimulus
+        assert original in stimulus
         assert accepted.value.event_id not in prompt
-        assert "last part" not in prompt
         record = store.get_record(accepted.value.event_id)
         assert isinstance(record, Ok)
         assert record.value is not None
@@ -1039,7 +1157,7 @@ async def test_scheduler_reports_storage_faults_and_handles_already_consumed_ref
 
         def record_wakeup(
             self, now: datetime, *, heartbeat: bool, recover: bool = False
-        ) -> Result[Record | None, AppError]:
+        ) -> Result[RecordedWakeup | None, AppError]:
             self.wakeup_attempted = True
             if fault == "write" and not self.fault_reported:
                 self.fault_reported = True
@@ -1054,6 +1172,10 @@ async def test_scheduler_reports_storage_faults_and_handles_already_consumed_ref
                 return Err(AppError(AppErrorKind.STORAGE, "Cannot complete wakeup"))
             return super().complete_wakeup(wakeup_id)
 
+    if fault == "completion":
+        assert Store(tmp_path / "state.db").schedule(
+            datetime.now(UTC) - timedelta(minutes=1), "Due reflection."
+        ) == Ok(None)
     async with (
         _running(tmp_path, model, store_type=SchedulerStore, interval=0.05) as (
             engine,
@@ -1302,26 +1424,27 @@ async def test_stale_speech_can_be_revised_without_restarting_background_work(
 
 
 @pytest.mark.anyio
-async def test_active_work_leaves_room_for_current_message(tmp_path: Path) -> None:
+async def test_active_work_includes_all_running_tools(tmp_path: Path) -> None:
     release = asyncio.Event()
 
     async def search() -> None:
         await release.wait()
 
     def decide(current: str, tool: StartTool) -> CharacterDecision:
-        if "Start both searches." in current:
+        if "Start the searches." in current:
             tool("first_search", search(), "A" * 500)
-            tool("second_search", search(), "B" * 500)
+            for number in range(25):
+                tool(f"later_search_{number}", search(), "B" * 500)
         return CharacterDecision()
 
     model = _Model(decide)
-    async with _running(tmp_path, model, budget=1800) as (engine, _store, _settings):
+    async with _running(tmp_path, model) as (engine, _store, _settings):
         await _read(model.decisions)
-        assert isinstance(await engine.submit_message("Start both searches."), Ok)
+        assert isinstance(await engine.submit_message("Start the searches."), Ok)
         await _read(model.decisions)
         check_in = "Still there? " + "X" * 300
         assert isinstance(await engine.submit_message(check_in), Ok)
         prompt, _ = await _read(model.decisions)
         assert check_in in prompt
-        assert "second_search" in prompt
-        assert "first_search" not in prompt
+        assert "first_search" in prompt
+        assert all(f'"later_search_{number}"' in prompt for number in range(25))

@@ -2,6 +2,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Sequence
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import assert_never
@@ -23,6 +24,13 @@ from my_agents.core.types import (
 from my_agents.shell.push import PushSubscription
 
 CURRENT_SCHEMA_VERSION = 11
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedWakeup:
+    record: Record
+    has_reflections: bool
+
 
 _SCHEMA_STATEMENTS = (
     """
@@ -409,8 +417,8 @@ class Store:
 
     def record_wakeup(
         self, now: datetime, *, heartbeat: bool, recover: bool = False
-    ) -> Result[Record | None, AppError]:
-        def run(connection: sqlite3.Connection) -> Record | None:
+    ) -> Result[RecordedWakeup | None, AppError]:
+        def run(connection: sqlite3.Connection) -> RecordedWakeup | None:
             due = connection.execute(
                 "SELECT reflection_id, due_at, topic FROM reflections "
                 "WHERE due_at <= ? AND (? OR wakeup_id IS NULL) ORDER BY due_at, reflection_id",
@@ -441,7 +449,7 @@ class Store:
                 "WHERE due_at <= ? AND (? OR wakeup_id IS NULL)",
                 (wakeup_id, stamp, recover),
             )
-            return _record(row)
+            return RecordedWakeup(_record(row), bool(due))
 
         return self._write(run)
 

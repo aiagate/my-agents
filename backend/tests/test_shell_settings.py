@@ -32,7 +32,6 @@ def test_settings_defaults_expose_runtime_settings_and_paths(tmp_path: Path) -> 
     assert settings.heartbeat_interval_seconds == 900.0
     assert settings.llm_timeout_seconds == 60.0
     assert settings.llm_max_retries == 2
-    assert settings.context_input_budget_tokens == 16000
     assert settings.db_path == tmp_path / "state.db"
     assert settings.memory_dir == tmp_path / "memory"
     assert settings.tzinfo == ZoneInfo("Asia/Tokyo")
@@ -58,7 +57,6 @@ def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> Non
             "LLM_BASE_URL": "https://llm.example/v1",
             "DATA_DIR": str(tmp_path / "app"),
             "TIMEZONE": "UTC",
-            "CONTEXT_INPUT_BUDGET_TOKENS": "9000",
             "MCP_SERVERS_JSON": '{"s":{"command":"python"}}',
         },
         env_path=env_file,
@@ -73,7 +71,6 @@ def test_settings_loads_dotenv_then_environment_overrides(tmp_path: Path) -> Non
     assert settings.db_path == tmp_path / "app" / "state.db"
     assert settings.timezone == "UTC"
     assert settings.tzinfo.utcoffset(None) is not None
-    assert settings.context_input_budget_tokens == 9000
     assert isinstance(settings.mcp_servers, Ok)
     assert settings.mcp_servers.value[0].name == "s"
 
@@ -198,11 +195,11 @@ def test_load_settings_reports_every_invalid_field_and_settings_scope() -> None:
         load_settings(
             env={
                 "SERVER_PORT": "not-an-int",
-                "CONTEXT_INPUT_BUDGET_TOKENS": "0",
+                "HEARTBEAT_INTERVAL_SECONDS": "0",
             }
         ),
         kind=AppErrorKind.VALIDATION,
         message_contains="Invalid setting 'SERVER_PORT'",
     )
-    assert "Invalid setting 'CONTEXT_INPUT_BUDGET_TOKENS'" in error.message
+    assert "Invalid setting 'HEARTBEAT_INTERVAL_SECONDS'" in error.message
     assert "; " in error.message

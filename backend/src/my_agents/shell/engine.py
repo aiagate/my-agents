@@ -16,7 +16,6 @@ from uuid import uuid4
 from flow_res import Err, Ok, Result, is_err
 from pydantic import JsonValue
 
-from my_agents.core.context import estimate_tokens
 from my_agents.core.events import fence_untrusted
 from my_agents.core.types import (
     DEFAULT_CONVERSATION_ID,
@@ -47,7 +46,6 @@ from my_agents.shell.settings import Settings
 from my_agents.shell.store import Store, timeline_item
 
 _RECENT_RECORDS = 40
-_EXTERNAL_PROMPT_CHARS = 6_000
 _DISPLAY_NAME = "Sora"
 _RUNTIME_INSTRUCTIONS = (
     "You are the character described by the standing Markdown below. "
@@ -149,11 +147,6 @@ def _record_context(record: Record, references: References[RecordId]) -> str:
     evidence = record_evidence(record, references)
     if record.kind is RecordKind.USER:
         return evidence
-    if (
-        record.kind in {RecordKind.OBSERVATION, RecordKind.TOOL_RESULT}
-        and len(evidence) > _EXTERNAL_PROMPT_CHARS
-    ):
-        evidence = f"{evidence[:_EXTERNAL_PROMPT_CHARS]}\n[Excerpt. Use read_record with the record_id reference to read the full result.]"
     return fence_untrusted(evidence, uuid4().hex)
 
 
@@ -197,6 +190,8 @@ class CharacterEngine:
         self._conversation_revision = 0
         self._writes = asyncio.Lock()
         self._schedule_changed = asyncio.Event()
+        self._failed_wakeups: list[Record] = []
+        self._unfinished_wakeup_completions: list[str] = []
         self._active_work = 0
         self._ongoing_tools: dict[str, _OngoingTool] = {}
 
@@ -372,36 +367,42 @@ class CharacterEngine:
                 )
             )
 
-    def _enqueue(self, stimulus: Record) -> None:
+    def _enqueue(self, stimulus: Record, *, has_reflections: bool = False) -> None:
         self._active_work += 1
         self._publish(self._status())
-        self._spawn(self._respond(stimulus))
+        self._spawn(self._respond(stimulus, has_reflections=has_reflections))
 
-    async def _respond(self, stimulus: Record) -> None:
+    async def _respond(self, stimulus: Record, *, has_reflections: bool) -> None:
         speech = None
         try:
             standing = await asyncio.to_thread(self._workspace.read_standing)
-            if is_err(standing):
-                await self.report_error("character_decision_failed", standing.error)
-                return
-            result = await self._decide(stimulus, standing.value)
+            result = (
+                standing
+                if is_err(standing)
+                else await self._decide(stimulus, standing.value)
+            )
             if is_err(result):
                 await self.report_error("character_decision_failed", result.error)
+                if has_reflections:
+                    self._failed_wakeups.append(stimulus)
+                    return
+                if is_err(standing):
+                    return
             else:
                 speech = result.value
-                if stimulus.kind in {RecordKind.HEARTBEAT, RecordKind.REFLECTION}:
-                    completed = await asyncio.to_thread(
-                        self._store.complete_wakeup, stimulus.record_id
-                    )
-                    if is_err(completed):
-                        await self.report_error(
-                            "reflection_completion_failed", completed.error
-                        )
+                if has_reflections:
+                    await self._complete_wakeup(stimulus.record_id)
         finally:
             self._active_work -= 1
             self._publish(self._status())
         if stimulus.kind is not RecordKind.HEARTBEAT:
             self._spawn(self._remember(stimulus, speech))
+
+    async def _complete_wakeup(self, wakeup_id: str) -> None:
+        completed = await asyncio.to_thread(self._store.complete_wakeup, wakeup_id)
+        if is_err(completed):
+            await self.report_error("reflection_completion_failed", completed.error)
+            self._unfinished_wakeup_completions.append(wakeup_id)
 
     async def _decision_context(
         self, stimulus: Record, standing: StandingMemory, candidate: str
@@ -420,47 +421,25 @@ class CharacterEngine:
         references = References[RecordId]()
         current = _record_context(stimulus, references)
         time = self._clock().astimezone(self._settings.tzinfo).isoformat()
-        budget = self._settings.context_input_budget_tokens - estimate_tokens(
-            instructions
-        )
-        remaining = budget - estimate_tokens(current + candidate)
-        if remaining < 0:
-            return Err(
-                AppError(
-                    AppErrorKind.VALIDATION,
-                    "Standing memory and current stimulus exceed the context budget.",
-                )
-            )
         ongoing: list[str] = []
         for work in reversed(self._ongoing_tools.values()):
-            entry_references = references.copy()
             entry = fence_untrusted(
                 _json(
                     {
                         "tool": work.name,
                         "purpose": work.purpose,
-                        "origin": entry_references.intern(work.origin),
+                        "origin": references.intern(work.origin),
                     }
                 ),
                 uuid4().hex,
             )
-            if estimate_tokens(entry) > remaining // 2:
-                break
-            references = entry_references
-            remaining -= estimate_tokens(entry)
             ongoing.append(entry)
         progress = "\n".join(reversed(ongoing))
-        context: list[str] = []
-        for record in reversed(recent.value):
-            if record.record_id == stimulus.record_id:
-                continue
-            entry_references = references.copy()
-            entry = _record_context(record, entry_references)
-            remaining -= estimate_tokens(entry)
-            if remaining < 0:
-                break
-            references = entry_references
-            context.append(entry)
+        context = [
+            _record_context(record, references)
+            for record in reversed(recent.value)
+            if record.record_id != stimulus.record_id
+        ]
         history = "\n\n".join(reversed(context))
         prompt = (
             f"Current time: {time}\n\nActive work:\n{progress}\n\n"
@@ -698,10 +677,21 @@ class CharacterEngine:
                     await asyncio.sleep(retry_delay)
                     continue
                 if saved.value is not None:
-                    self._enqueue(saved.value)
+                    self._enqueue(
+                        saved.value.record, has_reflections=saved.value.has_reflections
+                    )
                 if heartbeat:
                     startup = False
                     next_heartbeat = now + interval
+                    failed_wakeups, self._failed_wakeups = self._failed_wakeups, []
+                    completions, self._unfinished_wakeup_completions = (
+                        self._unfinished_wakeup_completions,
+                        [],
+                    )
+                    for stimulus in failed_wakeups:
+                        self._enqueue(stimulus, has_reflections=True)
+                    for wakeup_id in completions:
+                        await self._complete_wakeup(wakeup_id)
                 continue
             deadline = min(next_heartbeat, due.value or next_heartbeat)
             delay = max(0.0, (deadline - self._clock()).total_seconds())

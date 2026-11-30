@@ -42,7 +42,9 @@ HEARTBEAT は起動時と設定周期に発生し、キャラクターに内省�
 
 モデルは、プロンプトと検索結果に表示される原記録の参照番号を `read_record` に渡します。同じ記録にはモデルの一回の実行中に同じ正の整数が割り当てられます。SQLite と HTTP・SSE の識別子には UUIDv7 を使います。
 
-キャラクターは対話や HEARTBEAT の判断中に `schedule_reflection` で振り返りを予約できます。ツールは SQLite への保存後に成功を返します。指定時刻が過去の場合は、同じ判断の中で修正できます。予約した振り返りは指定時刻に実行します。停止中に時刻が過ぎた予定は起動時の HEARTBEAT に含まれます。
+最新40件の記録から今回のきっかけを除き、時系列順にモデルに渡します。記録と今回のきっかけは、観測やツール結果も含めて全文を渡します。記憶の Markdown も全文をモデルに渡します。
+
+キャラクターは対話や HEARTBEAT の判断中に `schedule_reflection` で振り返りを予約できます。ツールは SQLite への保存後に成功を返します。指定時刻が過去の場合は、同じ判断の中で修正できます。予約した振り返りは指定時刻に実行します。停止中に時刻が過ぎた予定は起動時の HEARTBEAT に含まれます。振り返りを含む判断に失敗した場合は、次の HEARTBEAT で記録済みのきっかけを使って判断を再試行します。
 
 ## 外部 MCP
 
@@ -85,7 +87,6 @@ MCP Events を購読する場合は認証付き HTTPS の接続先に `events` �
 | `SERVER_HOST` / `SERVER_PORT` | `127.0.0.1` / `8080` |
 | `WEB_DIST_DIR` | 既定は `web/dist` |
 | `TIMEZONE` | `Asia/Tokyo` |
-| `CONTEXT_INPUT_BUDGET_TOKENS` | `16000` |
 | `HEARTBEAT_INTERVAL_SECONDS` | `900` |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_RETRIES` | `60` / `2` |
 | `MCP_SERVERS_JSON` | 外部 MCP サーバーの定義 |

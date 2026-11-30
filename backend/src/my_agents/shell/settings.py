@@ -94,7 +94,6 @@ class Settings(BaseModel):
     )
     llm_timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 60.0
     llm_max_retries: Annotated[int, Field(ge=0)] = 2
-    context_input_budget_tokens: Annotated[int, Field(gt=0)] = 16000
     log_path: Annotated[Path | None, BeforeValidator(_optional_path)] = None
     web_dist_dir: Annotated[Path | None, BeforeValidator(_optional_path)] = None
     vapid_private_key: Annotated[SecretStr | None, BeforeValidator(_blank_to_none)] = (
