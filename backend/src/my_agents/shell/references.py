@@ -32,12 +32,6 @@ class References[Id]:
             return None
         return self._ids.get(number)
 
-    def copy(self) -> References[Id]:
-        references: References[Id] = References()
-        references._numbers = self._numbers.copy()
-        references._ids = self._ids.copy()
-        return references
-
 
 def record_evidence(record: Record, references: References[RecordId]) -> str:
     metadata = asdict(record)

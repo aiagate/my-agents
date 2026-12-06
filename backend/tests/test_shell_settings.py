@@ -14,6 +14,7 @@ from my_agents.shell.settings import (
     DEFAULT_TIMEZONE,
     Settings,
     load_settings,
+    static_secrets,
 )
 from tests.helpers import assert_err
 
@@ -203,3 +204,20 @@ def test_load_settings_reports_every_invalid_field_and_settings_scope() -> None:
     )
     assert "Invalid setting 'HEARTBEAT_INTERVAL_SECONDS'" in error.message
     assert "; " in error.message
+
+
+def test_secrets_include_mcp_and_runtime_credentials() -> None:
+    settings = Settings.model_validate(
+        {
+            "LLM_API_KEY": "llm",
+            "VAPID_PRIVATE_KEY": "push",
+            "MCP_SERVERS_JSON": '{"stdio":{"command":"server","env":{"TOKEN":"stdio"}},"remote":{"url":"https://example.test/mcp","headers":{"Authorization":"remote"}}}',
+        }
+    )
+    assert {item.get_secret_value() for item in static_secrets(settings)} == {
+        "llm",
+        "push",
+        "stdio",
+        "remote",
+        "https://example.test/mcp",
+    }

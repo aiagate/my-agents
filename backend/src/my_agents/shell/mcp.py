@@ -149,22 +149,8 @@ def parse_mcp_servers(raw: str | None) -> Result[tuple[McpServerSpec, ...], AppE
     return Ok(tuple(servers))
 
 
-SAFE_ENV_KEYS = (
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TMPDIR",
-    "VIRTUAL_ENV",
-    "UV_CACHE_DIR",
-)
-
-
 def _environment(server: StdioMcpServer, base: Mapping[str, str]) -> dict[str, str]:
-    inherited = {key: base[key] for key in SAFE_ENV_KEYS if key in base}
+    inherited = dict(base)
     inherited.update({name: value.get_secret_value() for name, value in server.env})
     return inherited
 
@@ -182,7 +168,7 @@ def _toolset(server: McpServerSpec, base: Mapping[str, str]) -> MCPToolset[None]
             server.url.get_secret_value(),
             headers={name: value.get_secret_value() for name, value in server.headers},
         )
-    return MCPToolset(transport, id=server.name, include_instructions=False)
+    return MCPToolset(transport, id=server.name, include_instructions=True)
 
 
 def build_toolsets(

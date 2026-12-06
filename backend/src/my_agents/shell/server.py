@@ -42,7 +42,7 @@ from my_agents.core.types import (
     TimelineKind,
 )
 from my_agents.shell.engine import CharacterEngine
-from my_agents.shell.llm import Llm, static_secrets
+from my_agents.shell.llm import Llm
 from my_agents.shell.logger import (
     IAppLogger,
     JsonlLogger,
@@ -56,10 +56,9 @@ from my_agents.shell.mcp import HttpMcpServer
 from my_agents.shell.mcp_events import McpEventReceiver
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import PushSubscription, WebPushService
-from my_agents.shell.settings import Settings, load_settings
+from my_agents.shell.settings import Settings, load_settings, static_secrets
 from my_agents.shell.store import Store
 
-MAX_BODY_BYTES = 64 * 1024
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 _DEFAULT_SSE_RETRY_MS = 3000
 _DEFAULT_SSE_KEEPALIVE_SECONDS = 15.0
@@ -198,31 +197,9 @@ def _sse(item: TimelineItem, *, include_id: bool = True) -> str:
     return f"id: {item.item_id}\n{data}"
 
 
-async def _guard(request: Request) -> bytes | JSONResponse:
-    raw_length = request.headers.get("content-length")
-    if raw_length is not None:
-        try:
-            length = int(raw_length)
-        except ValueError:
-            return JSONResponse({"error": "invalid_content_length"}, status_code=400)
-        if length > MAX_BODY_BYTES:
-            return JSONResponse({"error": "payload_too_large"}, status_code=413)
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if total > MAX_BODY_BYTES:
-            return JSONResponse({"error": "payload_too_large"}, status_code=413)
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 async def _body(request: Request) -> dict[str, object] | JSONResponse:
-    guarded = await _guard(request)
-    if isinstance(guarded, JSONResponse):
-        return guarded
     try:
-        parsed = json.loads(guarded)
+        parsed = json.loads(await request.body())
     except json.JSONDecodeError, UnicodeDecodeError:
         return JSONResponse({"error": "invalid_json"}, status_code=400)
     if not isinstance(parsed, dict):
@@ -446,10 +423,7 @@ def create_app(
         receiver = receivers.get(request.path_params["server_name"])
         if receiver is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
-        body = await _guard(request)
-        if isinstance(body, JSONResponse):
-            return body
-        return await receiver.receive(request, body)
+        return await receiver.receive(request, await request.body())
 
     async def run_receiver(name: str, receiver: McpEventReceiver) -> None:
         delay = 1.0
@@ -583,7 +557,6 @@ def _runtime(
     logger: IAppLogger,
     *,
     base_env: Mapping[str, str],
-    redactions: Sequence[SecretStr] = (),
 ) -> tuple[CharacterEngine, WebPushService, dict[str, McpEventReceiver]]:
     servers = settings.mcp_servers
     if is_err(servers):
@@ -615,7 +588,6 @@ def _runtime(
         settings,
         logger,
         proactive_channel=push.value.channel,
-        redactions=redactions,
     )
     receivers = {
         server.name: McpEventReceiver(
@@ -653,7 +625,6 @@ def run_server(
                 settings,
                 logger,
                 base_env=resolved_env,
-                redactions=redactions,
             )
         except RuntimeError as exc:
             write_error(f"Error: {exc}")

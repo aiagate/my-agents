@@ -62,16 +62,6 @@ class _GatedModel:
             self.window_context.set_result(prompt)
         return Ok(CharacterDecision())
 
-    async def introspect(
-        self,
-        _prompt: str,
-        _instructions: str,
-        _start_tool: StartTool,
-        _schedule_reflection: ScheduleReflection | None,
-        _references: References[RecordId],
-    ) -> Result[CharacterDecision, AppError]:
-        return Ok(CharacterDecision())
-
     async def remember(
         self, _prompt: str, _instructions: str, _references: References[RecordId]
     ) -> Result[str, AppError]:

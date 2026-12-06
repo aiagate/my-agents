@@ -39,6 +39,9 @@ def test_ensure_initialized_creates_and_repairs_markdown_tree(tmp_path: Path) ->
     assert (root / "SOUL.md").read_text(encoding="utf-8") == DEFAULT_SOUL_MD
     assert (root / "USER.md").read_text(encoding="utf-8") == DEFAULT_USER_MD
     assert (root / "MEMORY.md").read_text(encoding="utf-8") == DEFAULT_MEMORY_MD
+    assert "## 対話方針" in DEFAULT_SOUL_MD
+    assert "## 人格の育て方" in DEFAULT_SOUL_MD
+    assert "## 安全境界" not in DEFAULT_SOUL_MD
 
     (root / "SOUL.md").write_text("# Custom\n\nDo not replace me.\n", encoding="utf-8")
     (root / "USER.md").write_text("", encoding="utf-8")
@@ -151,7 +154,7 @@ def test_read_standing_recreates_missing_markdown(tmp_path: Path) -> None:
     assert (root / "MEMORY.md").read_text(encoding="utf-8") == DEFAULT_MEMORY_MD
 
 
-def test_read_standing_rejects_unreadable_and_escaping_files(
+def test_read_standing_allows_external_symlink_and_rejects_unreadable_files(
     tmp_path: Path,
 ) -> None:
     workspace = _initialized(tmp_path)
@@ -169,11 +172,9 @@ def test_read_standing_rejects_unreadable_and_escaping_files(
     outside = tmp_path / "outside-soul.md"
     outside.write_text("# Outside\n", encoding="utf-8")
     (root / "SOUL.md").symlink_to(outside)
-    assert_err(
-        workspace.read_standing(),
-        kind=AppErrorKind.VALIDATION,
-        message_contains="escapes the memory directory",
-    )
+    standing = workspace.read_standing()
+    assert isinstance(standing, Ok)
+    assert standing.value.soul_md == "# Outside\n"
 
     (root / "SOUL.md").unlink()
     (root / "SOUL.md").write_text(DEFAULT_SOUL_MD, encoding="utf-8")

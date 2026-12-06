@@ -357,7 +357,10 @@ async def test_signed_events_and_unnotified_mcp_history(
                     assert accepted_grants == 2
                 termination: dict[str, JsonValue] = {
                     "type": "terminated",
-                    "error": {"code": -32024, "message": "Access revoked"},
+                    "error": {
+                        "code": -32024,
+                        "message": f"Access revoked for {delivery.secret.get_secret_value()}",
+                    },
                 }
                 ended = await deliver(
                     callback, delivery, "msg_terminated_example", termination
@@ -399,9 +402,10 @@ async def test_signed_events_and_unnotified_mcp_history(
                     (
                         "mcp_subscription_terminated",
                         AppErrorKind.LLM,
-                        "MCP Events subscription for location: Access revoked",
+                        "MCP Events subscription for location: Access revoked for ***",
                     ),
                 ]
+                assert delivery.secret.get_secret_value() not in errors[-1][1].message
                 receiver = McpEventReceiver(
                     source, subscription, ingest, report_error, store=Store(db_path)
                 )

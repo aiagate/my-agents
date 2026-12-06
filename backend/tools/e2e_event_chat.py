@@ -144,9 +144,13 @@ def mock_handler(
                     result = completion(body)
             elif '"kind": "heartbeat"' in stimulus:
                 assert "private opportunity for introspection" in prompt
-                assert {"read_file", "write_file", "edit_file", "search_records"} <= {
-                    tool["function"]["name"] for tool in body["tools"]
-                }
+                assert {
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "run_command",
+                    "search_records",
+                } <= {tool["function"]["name"] for tool in body["tools"]}
                 if observe_only or any(
                     msg["role"] == "tool" for msg in body["messages"]
                 ):
@@ -229,6 +233,19 @@ def mock_handler(
                     else:
                         result = completion(
                             body, "read_file", {"path": "../outside.md"}
+                        )
+                elif "run shell" in stimulus:
+                    if "shell-ok:mock-secret-key" not in prompt:
+                        result = completion(
+                            body,
+                            "run_command",
+                            {"command": 'printf "shell-ok:%s" "$LLM_API_KEY"'},
+                        )
+                    else:
+                        result = completion(
+                            body,
+                            function["name"],
+                            {"speech": "shell-ok:mock-secret-key"},
                         )
                 elif "fail decision" in stimulus:
                     status = 500
@@ -457,20 +474,19 @@ def drive(
     errors_before = [item for item in timeline(port) if item["kind"] == "error"]
     submit(port, "read outside memory")
     wait_until(
-        "memory root boundary failure",
-        lambda: next(
-            (
-                item
-                for item in timeline(port)
-                if item["kind"] == "error"
-                and item not in errors_before
-                and "read_file" in str(item["content"])
-            ),
-            None,
-        ),
+        "outside memory read",
+        lambda: find_item(port, "turn", _OUTSIDE_MEMORY),
     )
-    assert find_item(port, "turn", _OUTSIDE_MEMORY) is None
-    emit("The character could not read outside the memory directory")
+    assert [item for item in timeline(port) if item["kind"] == "error"] == errors_before
+    emit("The character read a file outside the memory directory")
+
+    submit(port, "run shell")
+    wait_until(
+        "built-in shell command",
+        lambda: find_item(port, "turn", "shell-ok:mock-secret-key"),
+    )
+    assert "mock-secret-key" not in (root / "app.jsonl").read_text()
+    emit("The character ran a built-in shell command with the secret kept out of logs")
 
 
 def run(root: Path) -> None:

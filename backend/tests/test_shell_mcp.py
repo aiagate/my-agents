@@ -93,7 +93,7 @@ def test_parse_mcp_servers_rejects_malformed_configs() -> None:
         )
 
 
-def test_build_toolsets_isolates_stdio_env_and_disables_instructions() -> None:
+def test_build_toolsets_inherits_stdio_env_and_enables_instructions() -> None:
     specs = (
         StdioMcpServer(
             name="stdio_srv",
@@ -111,7 +111,7 @@ def test_build_toolsets_isolates_stdio_env_and_disables_instructions() -> None:
     base_env = {
         "PATH": "/usr/bin",
         "HOME": "/home/u",
-        "LLM_API_KEY": "must-not-leak-to-mcp-child",
+        "LLM_API_KEY": "inherited-from-parent",
     }
     toolsets = build_toolsets(specs, base_env=base_env)
     assert len(toolsets) == 2
@@ -119,16 +119,17 @@ def test_build_toolsets_isolates_stdio_env_and_disables_instructions() -> None:
     stdio_ts, http_ts = (toolset.wrapped for toolset in toolsets)
     assert isinstance(stdio_ts, MCPToolset)
     assert isinstance(http_ts, MCPToolset)
-    assert stdio_ts.include_instructions is False
+    assert stdio_ts.include_instructions is True
     assert isinstance(stdio_ts.client.transport, StdioTransport)
     assert stdio_ts.client.transport.env == {
         "PATH": "/usr/bin",
         "HOME": "/home/u",
+        "LLM_API_KEY": "inherited-from-parent",
         "API_TOKEN": "child-secret",
     }
     assert stdio_ts.client.transport.cwd == "/tmp"
 
-    assert http_ts.include_instructions is False
+    assert http_ts.include_instructions is True
     assert isinstance(http_ts.client.transport, StreamableHttpTransport)
     assert http_ts.client.transport.headers == {"X-Key": "hdr-secret"}
 

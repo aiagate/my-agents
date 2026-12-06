@@ -35,18 +35,9 @@ class MemoryWorkspace:
 
     def _standing_path(self, rel_path: str) -> Result[Path, AppError]:
         try:
-            root = self._root.resolve()
-            path = (root / rel_path).resolve()
+            return Ok((self._root.resolve() / rel_path).resolve())
         except OSError as exc:
             return Err(_storage(f"Cannot resolve memory file {rel_path}: {exc}"))
-        if not path.is_relative_to(root):
-            return Err(
-                AppError(
-                    AppErrorKind.VALIDATION,
-                    f"Memory path escapes the memory directory: {rel_path}",
-                )
-            )
-        return Ok(path)
 
     def _read(self, rel_path: str, default: str) -> Result[str, AppError]:
         path = self._standing_path(rel_path)

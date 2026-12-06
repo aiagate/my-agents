@@ -18,7 +18,7 @@ from my_agents.core.types import (
     AppErrorKind,
     SecretStr,
 )
-from my_agents.shell.mcp import McpServerSpec, parse_mcp_servers
+from my_agents.shell.mcp import McpServerSpec, StdioMcpServer, parse_mcp_servers
 
 DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_TIMEZONE = "Asia/Tokyo"
@@ -121,6 +121,27 @@ class Settings(BaseModel):
             else self.mcp_servers_json.get_secret_value()
         )
         return parse_mcp_servers(raw)
+
+
+def _spec_secrets(spec: McpServerSpec) -> tuple[SecretStr, ...]:
+    if isinstance(spec, StdioMcpServer):
+        return tuple(value for _name, value in spec.env)
+    return (spec.url, *(value for _name, value in spec.headers))
+
+
+def static_secrets(settings: Settings) -> tuple[SecretStr, ...]:
+    secrets: list[SecretStr] = []
+    for secret in (
+        settings.llm_api_key,
+        settings.vapid_private_key,
+    ):
+        if secret is not None:
+            secrets.append(secret)
+    servers = settings.mcp_servers
+    if not isinstance(servers, Err):
+        for spec in servers.value:
+            secrets.extend(_spec_secrets(spec))
+    return tuple(secrets)
 
 
 def load_settings(

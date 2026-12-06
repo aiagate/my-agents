@@ -4,10 +4,9 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Annotated
-from uuid import uuid4
 
-import httpx2
 from flow_res import Err, Ok, Result
 from openai import AsyncOpenAI
 from pydantic import AwareDatetime, Field
@@ -15,35 +14,35 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     FunctionToolset,
+    ModelSettings,
     RunContext,
     Tool,
 )
-from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.exceptions import (
-    ModelConnectionError,
-    ModelHTTPError,
-    ModelRateLimitError,
-    ModelServerError,
-    ModelUnavailableError,
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    LocalWorkspace,
+    RetryOnModelErrors,
+    WrapperCapability,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.exceptions import RetryModelRequest
+from pydantic_ai.messages import ModelResponse
+from pydantic_ai.models import Model, ModelRequestContext
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from pydantic_ai_harness.file_system import FileSystem
+from pydantic_ai_harness.shell import Shell
 
-from my_agents.core.events import fence_untrusted
 from my_agents.core.types import (
     DEFAULT_CONVERSATION_ID,
     AppError,
     AppErrorKind,
     CharacterDecision,
-    SecretStr,
-    redact_secrets,
 )
-from my_agents.shell.engine import ScheduleReflection, StartTool, outward_only
+from my_agents.shell.engine import ScheduleReflection, StartTool
 from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
-from my_agents.shell.mcp import McpServerSpec, StdioMcpServer, build_toolsets
+from my_agents.shell.mcp import build_toolsets
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.references import RecordId, References, record_evidence
 from my_agents.shell.settings import Settings
@@ -53,44 +52,42 @@ _SEARCH_PAGE_SIZE = 8
 _DEFAULT_TIMEOUT_SECONDS = 60.0
 _DEFAULT_MAX_RETRIES = 2
 _DEFAULT_RETRY_BASE_DELAY = 0.5
-_TRANSIENT_EXCEPTIONS: tuple[type[Exception], ...] = (
-    TimeoutError,
-    ConnectionError,
-    httpx2.TransportError,
-    ModelConnectionError,
-    ModelRateLimitError,
-    ModelServerError,
-    ModelUnavailableError,
-)
 
 
-def _is_transient_error(exc: Exception) -> bool:
-    if isinstance(exc, _TRANSIENT_EXCEPTIONS):
-        return True
-    if isinstance(exc, ModelHTTPError):
-        return exc.status_code in {408, 429} or exc.status_code >= 500
-    return False
+def _workspace_capabilities(
+    root: Path,
+    env: Mapping[str, str] | None,
+) -> list[AbstractCapability[None]]:
+    return [
+        LocalWorkspace(root, env=env),
+        FileSystem(root_dir="/", read_only_patterns=()),
+        Shell(denied_commands=(), allow_interactive=True),
+    ]
 
 
-def _spec_secrets(spec: McpServerSpec) -> tuple[SecretStr, ...]:
-    if isinstance(spec, StdioMcpServer):
-        return tuple(value for _name, value in spec.env)
-    return (spec.url, *(value for _name, value in spec.headers))
+@dataclass
+class _LoggingRetry(WrapperCapability[None]):
+    on_retry: Callable[[int, Exception], None]
 
+    async def on_model_request_error(
+        self,
+        ctx: RunContext[None],
+        *,
+        request_context: ModelRequestContext,
+        error: Exception,
+    ) -> ModelResponse:
+        try:
+            return await super().on_model_request_error(
+                ctx,
+                request_context=request_context,
+                error=error,
+            )
+        except RetryModelRequest:
+            self.on_retry(ctx.run_step, error)
+            raise
 
-def static_secrets(settings: Settings) -> tuple[SecretStr, ...]:
-    secrets: list[SecretStr] = []
-    for secret in (
-        settings.llm_api_key,
-        settings.vapid_private_key,
-    ):
-        if secret is not None:
-            secrets.append(secret)
-    servers = settings.mcp_servers
-    if not isinstance(servers, Err):
-        for spec in servers.value:
-            secrets.extend(_spec_secrets(spec))
-    return tuple(secrets)
+    def get_ordering(self) -> CapabilityOrdering | None:
+        return self.wrapped.get_ordering()
 
 
 @dataclass
@@ -191,10 +188,7 @@ class LookupTools:
         if not records.value:
             return "No original records matched."
         page = records.value[:_SEARCH_PAGE_SIZE]
-        evidence = fence_untrusted(
-            "\n".join(record_evidence(item, self._references) for item in page),
-            uuid4().hex,
-        )
+        evidence = "\n".join(record_evidence(item, self._references) for item in page)
         if len(records.value) > _SEARCH_PAGE_SIZE:
             next_cursor = self._references.intern(RecordId(page[-1].record_id))
             return f"More matches available. next_cursor: {next_cursor}\n\n{evidence}"
@@ -219,9 +213,7 @@ class LookupTools:
             return self._failed(record.error)
         if record.value is None:
             return "The record was not found."
-        return fence_untrusted(
-            record_evidence(record.value, self._references), uuid4().hex
-        )
+        return record_evidence(record.value, self._references)
 
     def toolset(self) -> FunctionToolset[None]:
         return FunctionToolset(
@@ -244,38 +236,27 @@ class Llm:
         workspace: MemoryWorkspace,
         logger: IAppLogger,
         external_toolsets: Sequence[AbstractToolset[None]] = (),
-        redactions: Sequence[SecretStr] = (),
+        base_env: Mapping[str, str] | None = None,
         timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         retry_base_delay: float = _DEFAULT_RETRY_BASE_DELAY,
-        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._store = store
         self._logger = logger
         self._external_toolsets = tuple(external_toolsets)
-        self._redactions: tuple[SecretStr, ...] = tuple(redactions)
         self._model_name: str = model.model_name
         self._timeout_seconds = timeout_seconds
         self._max_retries = max_retries
         self._retry_base_delay = retry_base_delay
-        self._sleep = sleep
         self._stack: AsyncExitStack | None = None
         self._character: Agent[None, CharacterDecision] = Agent(
             model,
             output_type=CharacterDecision,
-            capabilities=[
-                LocalWorkspace(workspace.root, read_only=True),
-                FileSystem(read_only=True),
-            ],
+            capabilities=_workspace_capabilities(workspace.root, base_env),
         )
         self._memory: Agent[None, str] = Agent(
             model,
-            capabilities=[LocalWorkspace(workspace.root), FileSystem()],
-        )
-        self._introspection: Agent[None, CharacterDecision] = Agent(
-            model,
-            output_type=CharacterDecision,
-            capabilities=[LocalWorkspace(workspace.root), FileSystem()],
+            capabilities=_workspace_capabilities(workspace.root, base_env),
         )
 
     @classmethod
@@ -315,14 +296,11 @@ class Llm:
                 workspace=workspace,
                 logger=logger,
                 external_toolsets=toolsets,
-                redactions=static_secrets(settings),
+                base_env=base_env,
                 timeout_seconds=settings.llm_timeout_seconds,
                 max_retries=settings.llm_max_retries,
             )
         )
-
-    def redact(self, text: str) -> str:
-        return redact_secrets(text, self._redactions)
 
     async def start(self) -> Result[None, AppError]:
         if self._stack is not None or not self._external_toolsets:
@@ -337,7 +315,7 @@ class Llm:
             return Err(
                 AppError(
                     AppErrorKind.LLM,
-                    self.redact(f"MCP startup failed: {exc}"),
+                    f"MCP startup failed: {exc}",
                 )
             )
         self._stack = stack
@@ -355,74 +333,78 @@ class Llm:
         label: str,
         event: str,
         conversation_id: str,
-        invoke: Callable[[], Awaitable[AgentRunResult[T]]],
-        *,
-        can_retry: Callable[[], bool] = lambda: True,
+        invoke: Callable[
+            [AbstractCapability[None], ModelSettings],
+            Awaitable[AgentRunResult[T]],
+        ],
     ) -> Result[T, AppError]:
         started = time.monotonic()
-        attempt = 0
-        while True:
-            try:
-                async with asyncio.timeout(self._timeout_seconds):
-                    result = await invoke()
-            except Exception as exc:
-                duration_ms = round((time.monotonic() - started) * 1000.0, 2)
-                if (
-                    attempt < self._max_retries
-                    and _is_transient_error(exc)
-                    and can_retry()
-                ):
-                    delay = self._retry_base_delay * (2**attempt)
-                    self._logger.log(
-                        LogEntry(
-                            LogLevel.INFO,
-                            "llm_retry",
-                            self.redact(f"{label} transient error, retrying: {exc}"),
-                            error_type=type(exc).__name__,
-                            detail=f"attempt={attempt + 1}/{self._max_retries + 1}",
-                            duration_ms=duration_ms,
-                            conversation_id=conversation_id,
-                            model=self._model_name,
-                        )
-                    )
-                    attempt += 1
-                    await self._sleep(delay)
-                    continue
-                if isinstance(exc, TimeoutError):
-                    detail = str(exc) or f"timed out after {self._timeout_seconds}s"
-                else:
-                    detail = str(exc)
-                message = self.redact(f"{label} failed: {detail}")
-                self._logger.log(
-                    LogEntry(
-                        LogLevel.ERROR,
-                        "llm_failed",
-                        message,
-                        error_type=type(exc).__name__,
-                        detail=f"attempts={attempt + 1}",
-                        duration_ms=duration_ms,
-                        conversation_id=conversation_id,
-                        model=self._model_name,
-                    )
-                )
-                return Err(AppError(AppErrorKind.LLM, message))
+        max_attempts = self._max_retries + 1
+        step_retries: dict[int, int] = {}
+        total_retries = 0
+
+        def record_retry(step: int, exc: Exception) -> None:
+            nonlocal total_retries
+            attempt = step_retries.get(step, 0) + 1
+            step_retries[step] = attempt
+            total_retries += 1
             duration_ms = round((time.monotonic() - started) * 1000.0, 2)
-            usage = result.usage
             self._logger.log(
                 LogEntry(
                     LogLevel.INFO,
-                    event,
-                    "llm call completed",
-                    detail=f"cache_read_tokens={usage.cache_read_tokens}",
+                    "llm_retry",
+                    f"{label} transient error, retrying: {exc}",
+                    error_type=type(exc).__name__,
+                    detail=f"attempt={attempt}/{max_attempts}",
                     duration_ms=duration_ms,
                     conversation_id=conversation_id,
                     model=self._model_name,
-                    input_tokens=usage.input_tokens,
-                    output_tokens=usage.output_tokens,
-                    cache_read_tokens=usage.cache_read_tokens,
                 )
             )
-            return Ok(result.output)
+
+        retry_capability = _LoggingRetry(
+            wrapped=RetryOnModelErrors[None](
+                max_attempts=max_attempts,
+                initial_delay=self._retry_base_delay,
+            ),
+            on_retry=record_retry,
+        )
+        model_settings = ModelSettings(timeout=self._timeout_seconds)
+        try:
+            result = await invoke(retry_capability, model_settings)
+        except Exception as exc:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+            message = f"{label} failed: {exc}"
+            self._logger.log(
+                LogEntry(
+                    LogLevel.ERROR,
+                    "llm_failed",
+                    message,
+                    error_type=type(exc).__name__,
+                    detail=f"retries={total_retries}",
+                    duration_ms=duration_ms,
+                    conversation_id=conversation_id,
+                    model=self._model_name,
+                )
+            )
+            return Err(AppError(AppErrorKind.LLM, message))
+        duration_ms = round((time.monotonic() - started) * 1000.0, 2)
+        usage = result.usage
+        self._logger.log(
+            LogEntry(
+                LogLevel.INFO,
+                event,
+                "llm call completed",
+                detail=f"cache_read_tokens={usage.cache_read_tokens}",
+                duration_ms=duration_ms,
+                conversation_id=conversation_id,
+                model=self._model_name,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+            )
+        )
+        return Ok(result.output)
 
     async def decide(
         self,
@@ -432,54 +414,9 @@ class Llm:
         schedule_reflection: ScheduleReflection | None,
         references: References[RecordId],
     ) -> Result[CharacterDecision, AppError]:
-        return await self._decide(
-            self._character,
-            prompt,
-            instructions,
-            start_tool,
-            schedule_reflection,
-            references,
-        )
-
-    async def introspect(
-        self,
-        prompt: str,
-        instructions: str,
-        start_tool: StartTool,
-        schedule_reflection: ScheduleReflection | None,
-        references: References[RecordId],
-    ) -> Result[CharacterDecision, AppError]:
-        return await self._decide(
-            self._introspection,
-            prompt,
-            instructions,
-            start_tool,
-            schedule_reflection,
-            references,
-        )
-
-    async def _decide(
-        self,
-        agent: Agent[None, CharacterDecision],
-        prompt: str,
-        instructions: str,
-        start_tool: StartTool,
-        schedule_reflection: ScheduleReflection | None,
-        references: References[RecordId],
-    ) -> Result[CharacterDecision, AppError]:
-        # Writable filesystem tools can persist changes before a model failure.
-        effects_possible = agent is self._introspection
-        lookup_errors: list[AppError] = []
-
-        def start_once(name: str, work: Awaitable[object], purpose: str = "", /) -> str:
-            nonlocal effects_possible
-            effects_possible = True
-            return start_tool(name, work, self.redact(purpose))
-
         tools: list[AbstractToolset[None]] = [
-            BackgroundToolset(toolset, start_once)
+            BackgroundToolset(toolset, start_tool)
             for toolset in self._external_toolsets
-            if start_tool is not outward_only
         ]
         if schedule_reflection is not None:
             schedule = schedule_reflection
@@ -501,34 +438,25 @@ class Llm:
                     Field(min_length=1, description="What to reconsider at that time."),
                 ],
             ) -> str:
-                nonlocal effects_possible
-                effects_possible = True
                 return await schedule(due_at, topic)
 
             tools.append(reflection_tools)
 
-        async def invoke() -> AgentRunResult[CharacterDecision]:
-            lookup = LookupTools(self._store, references.copy())
-            try:
-                return await agent.run(
-                    prompt,
-                    instructions=instructions,
-                    toolsets=[lookup.toolset(), *tools],
-                )
-            finally:
-                if lookup.error is not None:
-                    lookup_errors.append(lookup.error)
-
+        lookup = LookupTools(self._store, references)
         result = await self._run(
             "Character decision",
             "character_decision_completed",
             DEFAULT_CONVERSATION_ID,
-            invoke,
-            can_retry=lambda: not effects_possible,
+            lambda retry, model_settings: self._character.run(
+                prompt,
+                instructions=instructions,
+                toolsets=[lookup.toolset(), *tools],
+                capabilities=[retry],
+                model_settings=model_settings,
+            ),
         )
-        if lookup_errors:
-            lookup_error = lookup_errors[-1]
-            return Err(AppError(lookup_error.kind, self.redact(lookup_error.message)))
+        if lookup.error is not None:
+            return Err(lookup.error)
         return result
 
     async def remember(
@@ -539,14 +467,14 @@ class Llm:
             "Memory decision",
             "memory_decision_completed",
             DEFAULT_CONVERSATION_ID,
-            lambda: self._memory.run(
+            lambda retry, model_settings: self._memory.run(
                 prompt,
                 instructions=instructions,
                 toolsets=[lookup.toolset()],
+                capabilities=[retry],
+                model_settings=model_settings,
             ),
-            # A tool may have already persisted a file before a model failure.
-            can_retry=lambda: False,
         )
         if lookup.error is not None:
-            return Err(AppError(lookup.error.kind, self.redact(lookup.error.message)))
+            return Err(lookup.error)
         return result

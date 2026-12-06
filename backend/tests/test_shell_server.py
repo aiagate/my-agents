@@ -3,6 +3,7 @@ import importlib
 import json
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Callable, Iterable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -15,8 +16,13 @@ import httpx2
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.server import FastMCP
+from fastmcp.server.extensions import MethodBinding, ServerExtension
 from flow_res import Err, Ok, Result
-from pydantic import HttpUrl
+from mcp.shared.exceptions import MCPError
+from mcp.types import PaginatedRequestParams, RequestParams
+from pydantic import HttpUrl, JsonValue
 from starlette.testclient import TestClient
 
 from my_agents.core.types import (
@@ -30,14 +36,14 @@ from my_agents.core.types import (
     TimelineKind,
 )
 from my_agents.shell.engine import CharacterEngine, ScheduleReflection, StartTool
-from my_agents.shell.logger import IAppLogger, LogEntry, LogLevel
+from my_agents.shell.logger import IAppLogger, JsonlLogger, LogEntry, LogLevel
 from my_agents.shell.mcp import HttpMcpServer, McpEventSubscription
-from my_agents.shell.mcp_events import McpEventReceiver
+from my_agents.shell.mcp_events import EVENTS_EXTENSION, McpEventReceiver
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.push import PushSubscription, WebPushService
 from my_agents.shell.references import RecordId, References
-from my_agents.shell.server import MAX_BODY_BYTES, create_app, main, serve
-from my_agents.shell.settings import load_settings
+from my_agents.shell.server import create_app, main, serve
+from my_agents.shell.settings import Settings, load_settings
 from my_agents.shell.store import Store
 
 _TIMELINE_KEYS = {
@@ -115,16 +121,6 @@ class _FakeLlm:
             assert await asyncio.to_thread(self.release.wait, 5)
         if "server test user message" in current or "first user message" in current:
             return self.decision
-        return Ok(CharacterDecision())
-
-    async def introspect(
-        self,
-        _prompt: str,
-        _instructions: str,
-        _start_tool: StartTool,
-        _schedule_reflection: ScheduleReflection | None,
-        _references: References[RecordId],
-    ) -> Result[CharacterDecision, AppError]:
         return Ok(CharacterDecision())
 
     async def remember(
@@ -317,7 +313,7 @@ def test_timeline_pages_stay_ordered_when_new_records_arrive(tmp_path: Path) -> 
         }
 
 
-def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -> None:
+def test_http_validation_errors_and_large_bodies(tmp_path: Path) -> None:
     engine, push, _store, _llm, _logger = _build_engine(tmp_path)
     with TestClient(create_app(engine, push)) as client:
         _assert_error(
@@ -335,28 +331,9 @@ def test_http_guards_and_validation_errors_include_json_bodies(tmp_path: Path) -
             status=HTTPStatus.BAD_REQUEST,
             error="body_must_be_object",
         )
-        _assert_error(
-            client.post(
-                "/chat",
-                content=b"{}",
-                headers={"content-length": "not-an-int"},
-            ),
-            status=HTTPStatus.BAD_REQUEST,
-            error="invalid_content_length",
-        )
-        _assert_error(
-            client.post("/chat", content=b"x" * (MAX_BODY_BYTES + 1)),
-            status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            error="payload_too_large",
-        )
-
-        def chunked_big():
-            yield b"a" * (MAX_BODY_BYTES + 1)
-
-        _assert_error(
-            client.post("/chat", content=chunked_big()),
-            status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            error="payload_too_large",
+        assert (
+            client.post("/chat", json={"message": "x" * (70 * 1024)}).status_code
+            == HTTPStatus.ACCEPTED
         )
         _assert_error(
             client.post("/chat", json={"message": 123}),
@@ -500,10 +477,11 @@ def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
         TestClient(app) as client,
     ):
         assert client.post("/mcp/webhooks/unknown").status_code == HTTPStatus.NOT_FOUND
-        _assert_error(
-            client.post("/mcp/webhooks/location", content=b"x" * (MAX_BODY_BYTES + 1)),
-            status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            error="payload_too_large",
+        assert (
+            client.post(
+                "/mcp/webhooks/location", content=b"x" * (70 * 1024)
+            ).status_code
+            == HTTPStatus.BAD_REQUEST
         )
         assert (
             client.post("/mcp/webhooks/location").status_code == HTTPStatus.BAD_REQUEST
@@ -521,6 +499,132 @@ def test_mcp_webhook_routes_only_configured_sources_and_reports_failure(
         run.side_effect = reconnect
         assert subscribed.wait(timeout=5)
         assert retried.wait(timeout=2.5)
+
+
+@pytest.mark.anyio
+async def test_mcp_subscription_failure_redacts_webhook_secret_from_logs_and_timeline(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(data_dir=tmp_path)
+    store = Store(settings.db_path)
+    logger = JsonlLogger.open(tmp_path / "app.jsonl")
+    captured: list[str] = []
+    secret = ""
+
+    class Delivery(RequestParams):
+        mode: str
+        url: HttpUrl
+        secret: SecretStr
+
+    class Subscribe(RequestParams):
+        name: str
+        arguments: dict[str, JsonValue]
+        delivery: Delivery
+        cursor: str | None = None
+
+    class SubscriptionFailure(ServerExtension):
+        identifier = EVENTS_EXTENSION
+
+        def methods(self) -> tuple[MethodBinding, ...]:
+            return (
+                MethodBinding("events/list", PaginatedRequestParams, self.list_events),
+                MethodBinding("events/subscribe", Subscribe, self.subscribe),
+            )
+
+        async def list_events(
+            self, _context: object, _params: PaginatedRequestParams
+        ) -> dict[str, JsonValue]:
+            return {
+                "resultType": "complete",
+                "events": [
+                    {
+                        "name": "location.recorded",
+                        "delivery": ["webhook"],
+                        "inputSchema": {"type": "object"},
+                        "payloadSchema": {"type": "object"},
+                    }
+                ],
+            }
+
+        async def subscribe(
+            self, _context: object, params: Subscribe
+        ) -> dict[str, JsonValue]:
+            nonlocal secret
+            secret = params.delivery.secret.get_secret_value()
+            captured.append(secret)
+            raise MCPError(code=-32000, message=f"rejected secret {secret}")
+
+    provider = FastMCP("mock-location")
+    provider.add_extension(SubscriptionFailure())
+    provider_app = provider.http_app(stateless_http=True, json_response=True)
+
+    def client_factory(
+        headers: dict[str, str] | None = None,
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+        **_kwargs: object,
+    ) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=provider_app),
+            headers=headers,
+            timeout=timeout,
+            auth=auth,
+        )
+
+    try:
+        push_result = WebPushService.from_settings(settings, store=store, logger=logger)
+        assert isinstance(push_result, Ok)
+        push = push_result.value
+        engine = CharacterEngine(
+            store,
+            MemoryWorkspace(settings.memory_dir),
+            _FakeLlm(),
+            settings,
+            logger,
+            clock=lambda: datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+            proactive_channel=push.channel,
+        )
+        receiver = McpEventReceiver(
+            HttpMcpServer("location", SecretStr("https://mock.example/mcp")),
+            McpEventSubscription(
+                name="location.recorded",
+                callback_url=HttpUrl("https://agent.example/mcp/webhooks/location"),
+            ),
+            engine.ingest_observation,
+            engine.report_error,
+            store=store,
+        )
+        app = create_app(engine, push, mcp_receivers={"location": receiver})
+        original_run = receiver.run
+        transport = StreamableHttpTransport(
+            "https://mock.example/mcp", httpx_client_factory=client_factory
+        )
+
+        async def run(*, on_subscribed: Callable[[], None]) -> None:
+            await original_run(transport=transport, on_subscribed=on_subscribed)
+
+        error: TimelineItem | None = None
+        async with aclosing(engine.subscribe()) as timeline:
+            await anext(timeline)
+            async with provider_app.lifespan(provider_app):
+                with patch.object(receiver, "run", side_effect=run):
+                    async with app.router.lifespan_context(app):
+                        async with asyncio.timeout(3):
+                            async for item in timeline:
+                                if item.kind is TimelineKind.ERROR:
+                                    error = item
+                                    break
+        assert error is not None
+        assert captured
+        assert captured[0].startswith("whsec_")
+        assert secret == captured[0]
+        assert secret not in error.content
+        assert "rejected secret ***" in error.content
+    finally:
+        logger.close()
+    log_text = (tmp_path / "app.jsonl").read_text(encoding="utf-8")
+    assert secret not in log_text
+    assert "rejected secret ***" in log_text
 
 
 def test_lifespan_start_failure_logs_and_serve_delegates_to_uvicorn(
@@ -718,7 +822,13 @@ def test_web_dist_serving_static_assets_and_guards(tmp_path: Path) -> None:
         assert asset.status_code == HTTPStatus.OK
         assert asset.text == "body{}"
 
-        for path in ("/missing.js", "/nested", "/leak.txt"):
+        for path in (
+            "/missing.js",
+            "/nested",
+            "/leak.txt",
+            "/%2e%2e/secret.txt",
+            "/nested/%2e%2e/%2e%2e/secret.txt",
+        ):
             missing = client.get(path)
             assert missing.status_code == HTTPStatus.NOT_FOUND
             assert missing.json() == {"error": "not_found"}
@@ -869,22 +979,6 @@ def test_push_endpoints_validate_register_and_delete(tmp_path: Path) -> None:
         )
         assert query_only.status_code == HTTPStatus.BAD_REQUEST
         assert query_only.json() == {"error": "invalid_json"}
-
-        bad_length = client.request(
-            "DELETE",
-            "/push/subscriptions",
-            content=b"",
-            headers={"content-length": "nope"},
-        )
-        assert bad_length.status_code == HTTPStatus.BAD_REQUEST
-        assert bad_length.json() == {"error": "invalid_content_length"}
-
-        oversized = client.request(
-            "DELETE",
-            "/push/subscriptions",
-            content=b"x" * (MAX_BODY_BYTES + 1),
-        )
-        assert oversized.status_code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
 
         store.failures["upsert_push_subscription"] = AppError(
             AppErrorKind.STORAGE, "save failed"

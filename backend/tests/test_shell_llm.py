@@ -1,6 +1,8 @@
 import asyncio
+import json
 import re
 from collections.abc import Awaitable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,7 +10,8 @@ from pathlib import Path
 import pytest
 from fastmcp import FastMCP
 from flow_res import Err, Ok, Result
-from pydantic_ai.exceptions import ModelHTTPError
+from openai import AsyncOpenAI
+from pydantic_ai.exceptions import ModelHTTPError, ModelServerError, ModelTimeoutError
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import (
     ModelMessage,
@@ -18,6 +21,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.toolsets import FunctionToolset
 
 from my_agents.core.types import (
@@ -28,8 +33,8 @@ from my_agents.core.types import (
     RecordKind,
     SecretStr,
 )
-from my_agents.shell.llm import Llm, LookupTools, static_secrets
-from my_agents.shell.logger import LogEntry
+from my_agents.shell.llm import Llm, LookupTools
+from my_agents.shell.logger import JsonlLogger, LogEntry
 from my_agents.shell.memory_workspace import MemoryWorkspace
 from my_agents.shell.references import RecordId, References, record_evidence
 from my_agents.shell.settings import Settings
@@ -84,7 +89,7 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
             return ModelResponse(parts=[ToolCallPart("weather", {})])
         assert results[0].content == "Scheduled; completion will arrive separately."
         if fails_after_tool:
-            raise TimeoutError("provider deadline ended")
+            raise ModelTimeoutError("function", "provider deadline ended")
         return ModelResponse(
             parts=[ToolCallPart(info.output_tools[0].name, {"speech": "I’ll check."})]
         )
@@ -96,6 +101,8 @@ async def test_external_tool_is_scheduled_while_model_can_reply(
         logger=_Logger(),
         external_toolsets=[toolkit],
         timeout_seconds=model_timeout,
+        max_retries=1,
+        retry_base_delay=0,
     )
     assert await llm.start() == Ok(None)
     assert await llm.start() == Ok(None)
@@ -205,9 +212,9 @@ async def test_model_can_recall_records_and_read_memory(tmp_path: Path) -> None:
     def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        assert {"write_file", "edit_file"}.isdisjoint(
+        assert {"read_file", "write_file", "edit_file", "run_command"} <= {
             tool.name for tool in info.function_tools
-        )
+        }
         if calls == 1:
             assert '"record_id": 1' in prompt
             assert record.record_id not in prompt
@@ -428,18 +435,23 @@ async def test_memory_model_can_write_markdown(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("introspection", [False, True])
-async def test_writable_agents_do_not_retry_after_a_memory_write(
-    tmp_path: Path, introspection: bool
+@pytest.mark.parametrize("character_decision", [False, True])
+async def test_writable_agents_retry_model_step_without_repeating_memory_write(
+    tmp_path: Path, character_decision: bool
 ) -> None:
     logger = _Logger()
     workspace = MemoryWorkspace(tmp_path / "memory")
     assert workspace.ensure_initialized() == Ok(None)
+    write_calls = 0
+    post_tool_calls = 0
 
     def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        assert bool(info.output_tools) == introspection
+        nonlocal write_calls, post_tool_calls
+        assert bool(info.output_tools) == character_decision
         if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-            raise TimeoutError("Model timed out after writing memory")
+            post_tool_calls += 1
+            raise ModelTimeoutError("function", "Model timed out after writing memory")
+        write_calls += 1
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -457,8 +469,8 @@ async def test_writable_agents_do_not_retry_after_a_memory_write(
         max_retries=1,
         retry_base_delay=0,
     )
-    if introspection:
-        result = await llm.introspect(
+    if character_decision:
+        result = await llm.decide(
             "Heartbeat", "Reflect", _never_start_tool, None, References[RecordId]()
         )
         assert_err(result, kind=AppErrorKind.LLM, message_contains="Model timed out")
@@ -469,26 +481,42 @@ async def test_writable_agents_do_not_retry_after_a_memory_write(
         assert_err(
             memory_result, kind=AppErrorKind.LLM, message_contains="Model timed out"
         )
+    assert write_calls == 1
+    assert post_tool_calls == 2
     assert (workspace.root / "notes" / "tea.md").read_text() == "Prefers hojicha.\n"
-    assert [entry.event for entry in logger.lines] == ["llm_failed"]
+    assert [entry.event for entry in logger.lines] == ["llm_retry", "llm_failed"]
+    assert logger.lines[0].detail == "attempt=1/2"
+    assert logger.lines[1].detail == "retries=1"
 
 
 @pytest.mark.anyio
-async def test_character_does_not_retry_after_scheduling_a_reflection(
+async def test_character_retries_model_step_without_rescheduling_reflection(
     tmp_path: Path,
 ) -> None:
     due = datetime(2035, 1, 1, tzinfo=UTC)
     scheduled: list[tuple[datetime, str]] = []
     logger = _Logger()
+    post_tool_calls = 0
 
     async def schedule(when: datetime, topic: str) -> str:
         scheduled.append((when, topic))
         return "Scheduled."
 
     def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal post_tool_calls
         assert "schedule_reflection" in {tool.name for tool in info.function_tools}
         if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
-            raise TimeoutError("Model timed out after scheduling")
+            post_tool_calls += 1
+            if post_tool_calls == 1:
+                raise ModelTimeoutError("function", "Model timed out after scheduling")
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        info.output_tools[0].name,
+                        {"speech": "Scheduled for later."},
+                    )
+                ]
+            )
         return ModelResponse(
             parts=[
                 ToolCallPart(
@@ -505,58 +533,144 @@ async def test_character_does_not_retry_after_scheduling_a_reflection(
         max_retries=1,
         retry_base_delay=0,
     )
-    assert_err(
-        await llm.decide(
-            "Revisit tea",
-            "Reflect",
-            _never_start_tool,
-            schedule,
-            References[RecordId](),
-        ),
-        kind=AppErrorKind.LLM,
-        message_contains="Model timed out after scheduling",
-    )
+    assert await llm.decide(
+        "Revisit tea",
+        "Reflect",
+        _never_start_tool,
+        schedule,
+        References[RecordId](),
+    ) == Ok(CharacterDecision(speech="Scheduled for later."))
+    assert post_tool_calls == 2
     assert scheduled == [(due, "Tea")]
-    assert [entry.event for entry in logger.lines] == ["llm_failed"]
+    assert [entry.event for entry in logger.lines] == [
+        "llm_retry",
+        "character_decision_completed",
+    ]
 
 
 @pytest.mark.anyio
-async def test_permanent_model_error_is_reported_and_redacted(tmp_path: Path) -> None:
+async def test_retries_track_attempts_independently_across_steps(
+    tmp_path: Path,
+) -> None:
     logger = _Logger()
+    workspace = MemoryWorkspace(tmp_path / "memory")
+    assert workspace.ensure_initialized() == Ok(None)
+    step = 0
+
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if not any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            if step == 1:
+                raise ModelTimeoutError("function", "step 1 transient")
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "write_file",
+                        {"path": "notes/multi.md", "content": "ok\n"},
+                    )
+                ]
+            )
+        if step == 3:
+            raise ModelServerError("function", "step 2 transient")
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name, {"speech": "both steps recovered"}
+                )
+            ]
+        )
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(tmp_path / "state.db"),
+        workspace=workspace,
+        logger=logger,
+        max_retries=1,
+        retry_base_delay=0,
+    )
+    result = await llm.decide(
+        "Write", "Instructions", _never_start_tool, None, References[RecordId]()
+    )
+    assert result == Ok(CharacterDecision(speech="both steps recovered"))
+    assert (workspace.root / "notes" / "multi.md").read_text(encoding="utf-8") == "ok\n"
+    assert [entry.event for entry in logger.lines] == [
+        "llm_retry",
+        "llm_retry",
+        "character_decision_completed",
+    ]
+    assert [entry.detail for entry in logger.lines[:2]] == [
+        "attempt=1/2",
+        "attempt=1/2",
+    ]
+    assert [entry.error_type for entry in logger.lines[:2]] == [
+        "ModelTimeoutError",
+        "ModelServerError",
+    ]
+
+
+@pytest.mark.anyio
+async def test_max_retries_zero_fails_without_retrying(tmp_path: Path) -> None:
+    logger = _Logger()
+    calls = 0
 
     def generate(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        raise ModelHTTPError(400, "function", "invalid credential")
+        nonlocal calls
+        calls += 1
+        raise ModelTimeoutError("function", "no retries allowed")
 
     llm = Llm(
         FunctionModel(generate),
         store=Store(tmp_path / "state.db"),
         workspace=MemoryWorkspace(tmp_path / "memory"),
         logger=logger,
-        redactions=[SecretStr("credential")],
+        max_retries=0,
+        retry_base_delay=0,
     )
     result = await llm.decide(
         "Hello", "Instructions", _never_start_tool, None, References[RecordId]()
     )
-    error = assert_err(result, kind=AppErrorKind.LLM, message_contains="invalid ***")
-    assert "credential" not in error.message
+    assert_err(result, kind=AppErrorKind.LLM, message_contains="no retries allowed")
+    assert calls == 1
     assert [entry.event for entry in logger.lines] == ["llm_failed"]
+    assert logger.lines[0].detail == "retries=0"
 
 
-def test_secrets_include_mcp_and_runtime_credentials() -> None:
-    settings = Settings.model_validate(
-        {
-            "LLM_API_KEY": "llm",
-            "VAPID_PRIVATE_KEY": "push",
-            "MCP_SERVERS_JSON": '{"stdio":{"command":"server","env":{"TOKEN":"stdio"}},"remote":{"url":"https://example.test/mcp","headers":{"Authorization":"remote"}}}',
-        }
+@pytest.mark.anyio
+async def test_permanent_model_error_preserves_secret_while_logger_redacts(
+    tmp_path: Path,
+) -> None:
+    def generate(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError(400, "function", "invalid credential")
+
+    logger = JsonlLogger.open(
+        tmp_path / "app.jsonl", redactions=(SecretStr("credential"),)
     )
-    assert {item.get_secret_value() for item in static_secrets(settings)} == {
-        "llm",
-        "push",
-        "stdio",
-        "remote",
-        "https://example.test/mcp",
-    }
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(tmp_path / "state.db"),
+        workspace=MemoryWorkspace(tmp_path / "memory"),
+        logger=logger,
+    )
+    try:
+        result = await llm.decide(
+            "Hello", "Instructions", _never_start_tool, None, References[RecordId]()
+        )
+    finally:
+        logger.close()
+    error = assert_err(
+        result, kind=AppErrorKind.LLM, message_contains="invalid credential"
+    )
+    assert "invalid ***" not in error.message
+    entries = [
+        json.loads(line)
+        for line in (tmp_path / "app.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["event"] == "llm_failed"
+    assert "invalid ***" in entry["message"]
+    assert "credential" not in entry["message"]
 
 
 @pytest.mark.anyio
@@ -631,16 +745,40 @@ async def test_decision_reports_lookup_storage_failure(
 
 
 @pytest.mark.anyio
-async def test_memory_model_cannot_write_outside_memory_root(tmp_path: Path) -> None:
+async def test_memory_model_can_read_and_write_outside_memory_root(
+    tmp_path: Path,
+) -> None:
     workspace = MemoryWorkspace(tmp_path / "memory")
     assert workspace.ensure_initialized() == Ok(None)
+    read_returns: list[str] = []
+    calls = 0
 
-    def generate(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        return ModelResponse(
-            parts=[
-                ToolCallPart("write_file", {"path": "../outside.md", "content": "bad"})
-            ]
-        )
+    def generate(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        results = [
+            part.content
+            for part in messages[-1].parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "write_file",
+                        {"path": "../outside.md", "content": "outside memory\n"},
+                    ),
+                    ToolCallPart(
+                        "write_file", {"path": "../.env", "content": "TOKEN=raw\n"}
+                    ),
+                ]
+            )
+        if calls == 2:
+            return ModelResponse(
+                parts=[ToolCallPart("read_file", {"path": "../outside.md"})]
+            )
+        read_returns.extend(str(content) for content in results)
+        return ModelResponse(parts=[TextPart("Saved.")])
 
     llm = Llm(
         FunctionModel(generate),
@@ -648,25 +786,239 @@ async def test_memory_model_cannot_write_outside_memory_root(tmp_path: Path) -> 
         workspace=workspace,
         logger=_Logger(),
     )
-    assert_err(
-        await llm.remember(
-            "Something happened", "Instructions", References[RecordId]()
-        ),
-        kind=AppErrorKind.LLM,
-        message_contains="Memory decision failed",
-    )
-    assert not (tmp_path / "outside.md").exists()
+    assert await llm.remember(
+        "Something happened", "Instructions", References[RecordId]()
+    ) == Ok("Saved.")
+    assert calls == 3
+    assert (tmp_path / "outside.md").read_text(encoding="utf-8") == "outside memory\n"
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "TOKEN=raw\n"
+    assert any("outside memory" in content for content in read_returns)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("detail", ["", "provider deadline ended"])
+async def test_character_can_run_builtin_shell_and_retries_only_model_step(
+    tmp_path: Path,
+) -> None:
+    command = 'printf "%s" "$DEMO_TOKEN" && rm -f /tmp/nonexistent-my-agents-check'
+    tool_returns: list[str] = []
+    workspace = MemoryWorkspace(tmp_path / "memory")
+    assert workspace.ensure_initialized() == Ok(None)
+
+    def generate(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert {
+            "run_command",
+            "start_command",
+            "check_command",
+            "stop_command",
+        } <= {tool.name for tool in info.function_tools}
+        for part in messages[-1].parts:
+            if not isinstance(part, ToolReturnPart):
+                continue
+            tool_returns.append(str(part.content))
+            assert "raw-shell-secret" in str(part.content)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        info.output_tools[0].name, {"speech": "raw-shell-secret"}
+                    )
+                ]
+            )
+        return ModelResponse(parts=[ToolCallPart("run_command", {"command": command})])
+
+    llm = Llm(
+        FunctionModel(generate),
+        store=Store(tmp_path / "state.db"),
+        workspace=workspace,
+        logger=_Logger(),
+        base_env={"DEMO_TOKEN": "raw-shell-secret"},
+    )
+    assert await llm.decide(
+        "Run the built-in shell.",
+        "Instructions",
+        _never_start_tool,
+        None,
+        References[RecordId](),
+    ) == Ok(CharacterDecision(speech="raw-shell-secret"))
+    assert tool_returns
+
+    logger = _Logger()
+    follow_up_calls = 0
+
+    def timeout_after_command(
+        messages: list[ModelMessage], _info: AgentInfo
+    ) -> ModelResponse:
+        nonlocal follow_up_calls
+        if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+            follow_up_calls += 1
+            raise ModelTimeoutError("function", "timed out after command")
+        return ModelResponse(
+            parts=[ToolCallPart("run_command", {"command": "echo ran >> counter.txt"})]
+        )
+
+    retry_llm = Llm(
+        FunctionModel(timeout_after_command),
+        store=Store(tmp_path / "state.db"),
+        workspace=workspace,
+        logger=logger,
+        base_env={"DEMO_TOKEN": "raw-shell-secret"},
+        max_retries=1,
+        retry_base_delay=0,
+    )
+    assert_err(
+        await retry_llm.decide(
+            "Run the built-in shell again.",
+            "Instructions",
+            _never_start_tool,
+            None,
+            References[RecordId](),
+        ),
+        kind=AppErrorKind.LLM,
+        message_contains="timed out after command",
+    )
+    assert (workspace.root / "counter.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == ["ran"]
+    assert follow_up_calls == 2
+    assert [entry.event for entry in logger.lines] == ["llm_retry", "llm_failed"]
+
+
+@pytest.mark.anyio
+async def test_per_request_timeout_retries_model_without_killing_long_shell(
+    tmp_path: Path,
+) -> None:
+    logger = _Logger()
+    workspace = MemoryWorkspace(tmp_path / "memory")
+    assert workspace.ensure_initialized() == Ok(None)
+    calls = 0
+
+    async def handle(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal calls
+        try:
+            await reader.readline()
+            headers: dict[str, str] = {}
+            while (line := await reader.readline()) != b"\r\n":
+                name, _, value = line.decode().partition(":")
+                headers[name.lower()] = value.strip()
+            body = json.loads(await reader.readexactly(int(headers["content-length"])))
+            calls += 1
+            call = calls
+            if call == 2:
+                assert "long-ok" in json.dumps(body)
+                await asyncio.sleep(0.4)
+                return
+            if call == 1:
+                name = "run_command"
+                arguments = {"command": "sleep 0.3 && printf '%s' long-ok"}
+            else:
+                tool = next(
+                    item
+                    for item in body["tools"]
+                    if "speech" in item["function"]["parameters"]["properties"]
+                )
+                name = tool["function"]["name"]
+                arguments = {"speech": "finished after shell"}
+            payload = {
+                "id": f"chatcmpl-{call}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": f"call_{call}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": json.dumps(arguments),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+            data = json.dumps(payload).encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(data)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + data
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = AsyncOpenAI(
+        base_url=f"http://127.0.0.1:{port}/v1", api_key="test", max_retries=0
+    )
+    llm = Llm(
+        OpenAIChatModel("test", provider=OpenAIProvider(openai_client=client)),
+        store=Store(tmp_path / "state.db"),
+        workspace=workspace,
+        logger=logger,
+        timeout_seconds=0.15,
+        max_retries=1,
+        retry_base_delay=0,
+    )
+    try:
+        result = await llm.decide(
+            "Run the shell.",
+            "Instructions",
+            _never_start_tool,
+            None,
+            References[RecordId](),
+        )
+    finally:
+        await llm.aclose()
+        await client.close()
+        server.close()
+        await server.wait_closed()
+    assert result == Ok(CharacterDecision(speech="finished after shell"))
+    assert calls == 3
+    assert [entry.event for entry in logger.lines] == [
+        "llm_retry",
+        "character_decision_completed",
+    ]
+    assert logger.lines[0].error_type == "ModelTimeoutError"
+    assert logger.lines[0].detail == "attempt=1/2"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            ModelTimeoutError("function", "provider deadline ended"),
+            "provider deadline ended",
+        ),
+        (ModelServerError("function", "upstream 503"), "upstream 503"),
+    ],
+)
 async def test_timeout_is_retried_and_reports_model_failure(
-    tmp_path: Path, detail: str
+    tmp_path: Path, error: Exception, message: str
 ) -> None:
     logger = _Logger()
 
     def generate(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
-        raise TimeoutError(detail)
+        raise error
 
     llm = Llm(
         FunctionModel(generate),
@@ -681,9 +1033,11 @@ async def test_timeout_is_retried_and_reports_model_failure(
             "Hello", "Instructions", _never_start_tool, None, References[RecordId]()
         ),
         kind=AppErrorKind.LLM,
-        message_contains=detail or "timed out after",
+        message_contains=message,
     )
     assert [entry.event for entry in logger.lines] == ["llm_retry", "llm_failed"]
+    assert logger.lines[0].detail == "attempt=1/2"
+    assert logger.lines[1].detail == "retries=1"
 
 
 @pytest.mark.anyio
@@ -707,6 +1061,7 @@ async def test_unexpected_model_failure_is_not_retried(tmp_path: Path) -> None:
         message_contains="Unexpected configuration",
     )
     assert [entry.event for entry in logger.lines] == ["llm_failed"]
+    assert logger.lines[0].detail == "retries=0"
 
 
 @pytest.mark.anyio
