@@ -5,16 +5,13 @@
 ゲート、レビューラウンドを追加しない。以下のルールはキックオフに明示がなくても
 すべてのタスクで有効である。
 
-- 何かを書く前にリポジトリルートの AGENTS.md を読むこと。規約と強制手段
-  （backend/tools/project_lint / Ruff / ty / pre-commit）の対応表があり、廃止番号を除く
-  登録ルール一覧もそこに載っている。
-- コミット前に実行（`backend/` で）: uv run --locked ruff check . &&
-  uv run --locked ruff format --check . && uv run --locked ty check &&
-  uv run --locked python -m tools.project_lint
-  （サンドボックス等で uv run が ~/.cache/uv へのはじかれで失敗するときは、
-  PATH="$PWD/.venv/bin:$PATH" を前置して .venv/bin/ 側の同一ツールで検証する）
-- コミットメッセージは Conventional Commits・英語・命令形
-  （.githooks/commit-msg が type・形式・ASCII を検査する）。
+- 何かを書く前にリポジトリルートの AGENTS.md と docs/ARCHITECTURE.md を読むこと。
+- 検証はリポジトリルートから次を実行する:
+  `UV_CACHE_DIR=.uv-cache uv run ruff check .` &&
+  `UV_CACHE_DIR=.uv-cache uv run ruff format --check .` &&
+  `UV_CACHE_DIR=.uv-cache uv run pyright` &&
+  `UV_CACHE_DIR=.uv-cache uv run pytest -v`
+- `.env` の値を読み取り・出力しないこと。明示的な指示がない限り `git commit` や `git push` を実行しないこと。
 - 説明 Docstring は書かない。契約は型・命名・テストで表す。`#` コメントは
   コードから読み取れない Why（外部制約・罠）のみ。
 - 元に戻せる判断は自分で下し、選択と理由を報告する。止まるのはデータ削除・

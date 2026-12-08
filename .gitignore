@@ -16,16 +16,9 @@ htmlcov/
 .uv-cache/
 uv-cache/
 
-# Node / web build
-node_modules/
-web/dist/
-web/dev-dist/
-
-# Local state and evidence
+# Local state
 .env
 data/
-memory/
-artifacts/
 
 # Ignore AI slop
 docs/
