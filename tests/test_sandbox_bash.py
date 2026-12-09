@@ -28,17 +28,17 @@ _DISPATCH_SCRIPT = (
 _DISPATCH_MOUNT = f"{_DISPATCH_SCRIPT}:/opt/my-agents/dispatch.py:ro"
 
 
-@pytest.mark.parametrize("timeout_sec", [0, -5, True, False, "10", 601])
+@pytest.mark.parametrize("timeout_sec", [0, -5, True, False, "10", 1.5])
 def test_validate_timeout_sec_rejects_invalid(timeout_sec: Any) -> None:
-    result = validate_timeout_sec(timeout_sec, 600)
+    result = validate_timeout_sec(timeout_sec)
 
     assert isinstance(result, Err)
     assert result.error.code == "invalid_timeout"
 
 
-@pytest.mark.parametrize("timeout_sec", [1, 30, 600])
+@pytest.mark.parametrize("timeout_sec", [1, 30, 600, 3600])
 def test_validate_timeout_sec_accepts_int(timeout_sec: int) -> None:
-    result = validate_timeout_sec(timeout_sec, 600)
+    result = validate_timeout_sec(timeout_sec)
 
     assert isinstance(result, Ok)
     assert result.value == timeout_sec
@@ -225,7 +225,7 @@ async def test_docker_missing_returns_unavailable(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
     sandbox = DockerGVisorSandbox(SandboxMounts(workspace=tmp_workspace))
 
-    result = await sandbox.execute("echo hi", 5)
+    result = await sandbox.execute("echo hi", 3600)
 
     assert isinstance(result, Err)
     assert result.error.code == "sandbox_unavailable"
@@ -384,7 +384,7 @@ async def test_apple_container_missing_returns_unavailable(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
     sandbox = AppleContainerSandbox(SandboxMounts(workspace=tmp_workspace))
 
-    result = await sandbox.execute("echo hi", 5)
+    result = await sandbox.execute("echo hi", 3600)
 
     assert isinstance(result, Err)
     assert result.error.code == "sandbox_unavailable"
@@ -745,7 +745,7 @@ async def test_apple_container_handoffs_staging_failure_cleans_inbox(
 async def test_local_dev_runs_in_workspace(tmp_workspace: Path) -> None:
     sandbox = LocalDevSandbox(SandboxMounts(workspace=tmp_workspace))
 
-    result = await sandbox.execute("echo hello && pwd && touch made.txt", 10)
+    result = await sandbox.execute("echo hello && pwd && touch made.txt", 3600)
 
     assert isinstance(result, Ok)
     output = result.value
@@ -996,7 +996,6 @@ async def test_docker_inbox_fifo_replacement_does_not_block(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
     sandbox = DockerGVisorSandbox(
         SandboxMounts(workspace=tmp_workspace, vault_path=tmp_vault),
-        max_output_bytes=128,
     )
 
     result = await asyncio.wait_for(sandbox.execute("true", 5), timeout=2)
@@ -1004,24 +1003,22 @@ async def test_docker_inbox_fifo_replacement_does_not_block(
     assert isinstance(result, Ok)
     assert (inbox / "existing.md").read_text(encoding="utf-8") == "original\n"
     assert (inbox / "new.md").read_text(encoding="utf-8") == "new\n"
-    assert len(result.value.stderr.encode()) == 128
+    assert result.value.stderr == "z" * 120 + "\ninbox: imported 1, skipped 1"
 
 
 @pytest.mark.anyio
-async def test_max_output_bytes_truncates_without_hanging(
-    tmp_workspace: Path,
-) -> None:
-    sandbox = LocalDevSandbox(
-        SandboxMounts(workspace=tmp_workspace), max_output_bytes=10
-    )
-
+async def test_local_dev_returns_full_output(tmp_workspace: Path) -> None:
+    sandbox = LocalDevSandbox(SandboxMounts(workspace=tmp_workspace))
     result = await sandbox.execute(
-        "printf 'abcdefghijklmnopqrstuvwxyz'; printf '0123456789ABCDEF' >&2", 5
+        "head -c 150000 /dev/zero | tr '\\000' x; "
+        "head -c 150000 /dev/zero | tr '\\000' y >&2; echo cause >&2; exit 1",
+        5,
     )
 
     assert isinstance(result, Ok)
-    assert result.value.stdout == "abcdefghij\n...[truncated 16 bytes]"
-    assert result.value.stderr == "0123456789\n...[truncated 6 bytes]"
+    assert result.value.exit_code == 1
+    assert result.value.stdout == "x" * 150000
+    assert result.value.stderr == "y" * 150000 + "cause\n"
 
 
 @pytest.mark.anyio

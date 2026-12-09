@@ -45,11 +45,13 @@ class BashSandbox(Protocol):
 
 
 def validate_timeout_sec(
-    timeout_sec: Any, max_timeout_sec: int
+    timeout_sec: Any, max_timeout_sec: int | None = None
 ) -> Result[int, AppError]:
     if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int):
         return Err(AppError("invalid_timeout", "timeout_sec must be an integer"))
-    if timeout_sec <= 0 or timeout_sec > max_timeout_sec:
+    if timeout_sec <= 0:
+        return Err(AppError("invalid_timeout", "timeout_sec must be positive"))
+    if max_timeout_sec is not None and timeout_sec > max_timeout_sec:
         return Err(
             AppError(
                 "invalid_timeout",
@@ -394,13 +396,6 @@ def _commit_handoffs_summary(
     return _commit_handoffs(staging, handoffs, originals)
 
 
-def _stderr_with_summary(stderr: bytes, summary: str, max_bytes: int) -> str:
-    data = f"{_decode(stderr)}{summary}".encode()
-    if len(data) <= max_bytes:
-        return data.decode()
-    return data[:max_bytes].decode("utf-8", errors="ignore")
-
-
 class _BaseContainerSandbox:
     _binary = ""
     _unavailable_message = ""
@@ -411,14 +406,10 @@ class _BaseContainerSandbox:
         mounts: SandboxMounts,
         *,
         docker_image: str = "python:3.13-slim",
-        max_timeout_sec: int = 600,
-        max_output_bytes: int = 65536,
         network_mode: str = "none",
     ) -> None:
         self._mounts = mounts
         self._docker_image = docker_image
-        self._max_timeout_sec = max_timeout_sec
-        self._max_output_bytes = max_output_bytes
         self._network_mode = network_mode
 
     @property
@@ -480,7 +471,7 @@ class _BaseContainerSandbox:
         checked_command = _validate_command(command)
         if isinstance(checked_command, Err):
             return checked_command
-        checked_timeout = validate_timeout_sec(timeout_sec, self._max_timeout_sec)
+        checked_timeout = validate_timeout_sec(timeout_sec)
         if isinstance(checked_timeout, Err):
             return checked_timeout
         if shutil.which(self._binary) is None:
@@ -542,12 +533,8 @@ class _BaseContainerSandbox:
                     )
                 )
             assert proc.stdout is not None and proc.stderr is not None
-            stdout_task = asyncio.create_task(
-                _read_stream_bounded(proc.stdout, self._max_output_bytes)
-            )
-            stderr_task = asyncio.create_task(
-                _read_stream_bounded(proc.stderr, self._max_output_bytes)
-            )
+            stdout_task = asyncio.create_task(proc.stdout.read())
+            stderr_task = asyncio.create_task(proc.stderr.read())
 
             try:
                 await asyncio.wait_for(proc.wait(), timeout=checked_timeout.value)
@@ -566,9 +553,7 @@ class _BaseContainerSandbox:
                 return Ok(
                     BashOutput(
                         stdout=_decode(stdout),
-                        stderr=_stderr_with_summary(
-                            stderr, summary, self._max_output_bytes
-                        ),
+                        stderr=_decode(stderr) + summary,
                         exit_code=-1,
                         timed_out=True,
                         elapsed_sec=time.monotonic() - started,
@@ -611,9 +596,7 @@ class _BaseContainerSandbox:
             return Ok(
                 BashOutput(
                     stdout=_decode(stdout),
-                    stderr=_stderr_with_summary(
-                        stderr, summary, self._max_output_bytes
-                    ),
+                    stderr=_decode(stderr) + summary,
                     exit_code=proc.returncode if proc.returncode is not None else -1,
                     timed_out=False,
                     elapsed_sec=time.monotonic() - started,
@@ -736,16 +719,8 @@ class AppleContainerSandbox(_BaseContainerSandbox):
 
 class LocalDevSandbox:
     # shortcut: local subprocess fallback without Docker/gVisor isolation, upgrade by running with SANDBOX_MODE=gvisor  # noqa: E501
-    def __init__(
-        self,
-        mounts: SandboxMounts,
-        *,
-        max_timeout_sec: int = 600,
-        max_output_bytes: int = 65536,
-    ) -> None:
+    def __init__(self, mounts: SandboxMounts) -> None:
         self._mounts = mounts
-        self._max_timeout_sec = max_timeout_sec
-        self._max_output_bytes = max_output_bytes
 
     @property
     def agent_workspace_path(self) -> Path:
@@ -769,7 +744,7 @@ class LocalDevSandbox:
         checked_command = _validate_command(command)
         if isinstance(checked_command, Err):
             return checked_command
-        checked_timeout = validate_timeout_sec(timeout_sec, self._max_timeout_sec)
+        checked_timeout = validate_timeout_sec(timeout_sec)
         if isinstance(checked_timeout, Err):
             return checked_timeout
 
@@ -790,12 +765,8 @@ class LocalDevSandbox:
             )
 
         assert proc.stdout is not None and proc.stderr is not None
-        stdout_task = asyncio.create_task(
-            _read_stream_bounded(proc.stdout, self._max_output_bytes)
-        )
-        stderr_task = asyncio.create_task(
-            _read_stream_bounded(proc.stderr, self._max_output_bytes)
-        )
+        stdout_task = asyncio.create_task(proc.stdout.read())
+        stderr_task = asyncio.create_task(proc.stderr.read())
         try:
             await asyncio.wait_for(proc.wait(), timeout=checked_timeout.value)
         except TimeoutError:
@@ -846,15 +817,13 @@ def create_bash_sandbox(settings: Settings) -> BashSandbox:
         vault_path=settings.obsidian_vault_path,
     )
     if settings.sandbox_mode == "local_dev":
-        return LocalDevSandbox(mounts, max_timeout_sec=settings.max_bash_timeout_sec)
+        return LocalDevSandbox(mounts)
     if settings.sandbox_mode == "apple_container":
         return AppleContainerSandbox(
             mounts,
             docker_image=settings.docker_image,
-            max_timeout_sec=settings.max_bash_timeout_sec,
         )
     return DockerGVisorSandbox(
         mounts,
         docker_image=settings.docker_image,
-        max_timeout_sec=settings.max_bash_timeout_sec,
     )

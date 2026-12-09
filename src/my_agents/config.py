@@ -35,6 +35,7 @@ class Settings:
     max_context_tokens: int = 128000
     input_cost_per_1m: float = 0.0
     output_cost_per_1m: float = 0.0
+    # Legacy setting retained for CUA operations.
     max_bash_timeout_sec: int = 600
     heartbeat_interval_sec: int = 300
     consolidation_hour: int = 3

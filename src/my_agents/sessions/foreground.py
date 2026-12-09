@@ -80,7 +80,6 @@ class ForegroundSession:
         llm_client: LLMClient,
         sandbox: BashSandbox,
         sender: OutboundSender,
-        max_tool_rounds: int = 20,
         *,
         vault: VaultAdapter | None = None,
         workers: BackgroundWorkerManager | None = None,
@@ -90,7 +89,6 @@ class ForegroundSession:
         self._llm = llm_client
         self._sandbox = sandbox
         self._sender = sender
-        self._max_tool_rounds = max_tool_rounds
         self._workers = workers
         self._approvals = approvals
 
@@ -345,7 +343,7 @@ class ForegroundSession:
             return Err(appended.error)
 
         try:
-            for _ in range(self._max_tool_rounds):
+            while True:
                 history = await self._history_messages(report_errors=report_errors)
                 if history is None:
                     return Err(
@@ -424,14 +422,6 @@ class ForegroundSession:
             ):
                 self._history.restore_backup()
             raise
-
-        error = AppError(
-            "max_tool_rounds",
-            f"turn exceeded {self._max_tool_rounds} tool rounds",
-        )
-        if report_errors:
-            await self._send(_error_payload(error))
-        return Err(error)
 
     async def _run_tool(self, call: ToolCall) -> bool:
         result = await dispatch_tool_call(call, self._sandbox)

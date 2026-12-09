@@ -5,7 +5,7 @@ import errno
 import hashlib
 import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -71,7 +71,7 @@ class RecordingSandbox:
 
 
 class ScriptedLLM:
-    def __init__(self, responses: list[Result[LLMResponse, AppError]]) -> None:
+    def __init__(self, responses: Sequence[Result[LLMResponse, AppError]]) -> None:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
 
@@ -89,7 +89,8 @@ class ScriptedLLM:
 
 
 class BlockingLLM:
-    def __init__(self) -> None:
+    def __init__(self, expected_calls: int = 1) -> None:
+        self.expected_calls = expected_calls
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.calls = 0
@@ -102,7 +103,8 @@ class BlockingLLM:
         model: str | None = None,
     ) -> Result[LLMResponse, AppError]:
         self.calls += 1
-        self.entered.set()
+        if self.calls == self.expected_calls:
+            self.entered.set()
         await self.release.wait()
         return _final("finished")
 
@@ -147,8 +149,6 @@ def _manager(
     llm: LLMClient,
     *,
     cua_runner: CuaRunner | None = None,
-    max_worker_rounds: int = 10,
-    max_concurrent: int = 8,
 ) -> tuple[BackgroundWorkerManager, RecordingSandbox, VaultAdapter, Settings]:
     initialized = init_vault(tmp_path / "vault")
     assert isinstance(initialized, Ok)
@@ -167,8 +167,6 @@ def _manager(
         sandbox,
         vault,
         cua_runner=cua_runner,
-        max_worker_rounds=max_worker_rounds,
-        max_concurrent=max_concurrent,
     )
     return manager, sandbox, vault, settings
 
@@ -407,23 +405,22 @@ async def test_worker_failure_publishes_failed_event(
 
 
 @pytest.mark.anyio
-async def test_worker_exceeding_max_rounds_fails(tmp_path: Path, bus: EventBus) -> None:
-    llm = ScriptedLLM([_bash("step one")])
-    manager, sandbox, _, _ = _manager(tmp_path, bus, llm, max_worker_rounds=1)
+async def test_worker_completes_after_eleven_bash_calls(
+    tmp_path: Path, bus: EventBus
+) -> None:
+    llm = ScriptedLLM([_bash("step")] * 11 + [_final("done")])
+    manager, sandbox, _, _ = _manager(tmp_path, bus, llm)
     try:
         assert isinstance(await manager.spawn(_spec()), Ok)
         await manager.wait_all()
     finally:
         await manager.stop()
 
-    assert sandbox.commands == ["step one"]
+    assert sandbox.commands == ["step"] * 11
     job = await bus.get_job("task-1")
     assert isinstance(job, Ok)
-    assert job.value.status == "failed"
-    assert "max_worker_rounds" in job.value.result_summary
-    event = await asyncio.wait_for(bus.next_event(), timeout=1)
-    assert isinstance(event, WorkerCompletedEvent)
-    assert event.status == "failed"
+    assert job.value.status == "completed"
+    assert job.value.result_summary == "done"
 
 
 @pytest.mark.anyio
@@ -495,33 +492,20 @@ async def test_cua_worker_without_runner_fails(tmp_path: Path, bus: EventBus) ->
 
 
 @pytest.mark.anyio
-async def test_spawn_queues_at_capacity_and_runs_after_completion(
-    tmp_path: Path, bus: EventBus
-) -> None:
-    llm = BlockingLLM()
-    manager, _, _, _ = _manager(tmp_path, bus, llm, max_concurrent=1)
+async def test_nine_workers_can_run_together(tmp_path: Path, bus: EventBus) -> None:
+    llm = BlockingLLM(expected_calls=9)
+    manager, _, _, _ = _manager(tmp_path, bus, llm)
     try:
-        first = await manager.spawn(_spec("task-1"))
-        assert isinstance(first, Ok)
+        for index in range(9):
+            assert isinstance(await manager.spawn(_spec(f"task-{index}")), Ok)
+        await asyncio.wait_for(llm.entered.wait(), timeout=2)
         duplicate = await manager.spawn(_spec("task-1"))
         assert isinstance(duplicate, Err)
         assert duplicate.error.code == "duplicate_task"
-
-        queued = await manager.spawn(_spec("task-2"))
-        assert isinstance(queued, Ok)
-        await asyncio.wait_for(llm.entered.wait(), timeout=1)
-
-        # The second request is accepted, persisted and parked, not rejected.
-        parked = await bus.get_job("task-2")
-        assert isinstance(parked, Ok)
-        assert parked.value.status == "queued"
-        assert llm.calls == 1
-
         llm.release.set()
-        await asyncio.wait_for(manager.wait_all(), timeout=2)
-        assert llm.calls == 2
-        for task_id in ("task-1", "task-2"):
-            job = await bus.get_job(task_id)
+        await manager.wait_all()
+        for index in range(9):
+            job = await bus.get_job(f"task-{index}")
             assert isinstance(job, Ok)
             assert job.value.status == "completed"
     finally:
@@ -542,7 +526,9 @@ async def test_spawn_rejects_invalid_specs(tmp_path: Path, bus: EventBus) -> Non
         bad_timeout = await manager.spawn(BackgroundTaskSpec("task-3", "bash", "x", 0))
         assert isinstance(bad_timeout, Err)
         assert bad_timeout.error.code == "invalid_timeout"
-        too_long = await manager.spawn(BackgroundTaskSpec("task-4", "bash", "x", 61))
+        accepted = await manager.spawn(BackgroundTaskSpec("task-4", "bash", "x", 3600))
+        assert isinstance(accepted, Ok)
+        too_long = await manager.spawn(BackgroundTaskSpec("task-5", "cua", "x", 61))
         assert isinstance(too_long, Err)
         assert too_long.error.code == "invalid_timeout"
     finally:
@@ -601,11 +587,11 @@ async def test_stop_before_task_starts_marks_job_cancelled(
 
 
 @pytest.mark.anyio
-async def test_stop_accepting_rejects_spawn_and_cancels_pending(
+async def test_stop_accepting_rejects_spawn_and_cancels_workers(
     tmp_path: Path, bus: EventBus
 ) -> None:
     llm = BlockingLLM()
-    manager, _, _, _ = _manager(tmp_path, bus, llm, max_concurrent=1)
+    manager, _, _, _ = _manager(tmp_path, bus, llm)
     assert isinstance(await manager.spawn(_spec("task-1")), Ok)
     assert isinstance(await manager.spawn(_spec("task-2")), Ok)
     await asyncio.wait_for(llm.entered.wait(), timeout=1)
