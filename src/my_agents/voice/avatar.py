@@ -5,7 +5,7 @@ import wave
 from array import array
 from dataclasses import dataclass
 from math import sin, sqrt
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from my_agents.config import AvatarFormat
 from my_agents.result import AppError, Err, Ok, Result
@@ -107,7 +107,7 @@ class AvatarController:
                     f"avatar format must be live2d or vrm, got {avatar_format!r}",
                 )
             )
-        self._avatar_format = cast(AvatarFormat, avatar_format)
+        self._avatar_format = avatar_format
         return Ok(self._avatar_format)
 
     def infer_expression(self, text: str) -> AvatarExpression:

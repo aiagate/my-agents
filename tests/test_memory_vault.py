@@ -9,6 +9,8 @@ import pytest
 from my_agents.memory import (
     NoteDocument,
     NoteFrontMatter,
+    NoteStatus,
+    NoteType,
     VaultAdapter,
     VaultRole,
     init_vault,
@@ -30,14 +32,14 @@ _VAULT_DIRS = (
 
 def _frontmatter(
     note_id: str = "2025-01-01-example",
-    note_type: str = "rule",
-    status: str = "active",
+    note_type: NoteType = "rule",
+    status: NoteStatus = "active",
 ) -> NoteFrontMatter:
     return NoteFrontMatter(
         id=note_id,
-        type=note_type,  # type: ignore[arg-type]
+        type=note_type,
         area="testing",
-        status=status,  # type: ignore[arg-type]
+        status=status,
         created="2025-01-01",
     )
 
@@ -47,8 +49,8 @@ def _note(
     body: str = "## Why\nBecause.\n\n## How to apply\nAlways.",
     *,
     note_id: str = "2025-01-01-example",
-    note_type: str = "rule",
-    status: str = "active",
+    note_type: NoteType = "rule",
+    status: NoteStatus = "active",
 ) -> NoteDocument:
     full_body = f"# {title}\n\n{body}" if body else f"# {title}"
     return NoteDocument(
@@ -239,7 +241,7 @@ def test_append_inbox_requires_unmerged_and_creates_only_new(
     assert isinstance(created, Ok)
     assert created.value == vault / "00_inbox" / "first.md"
     original = created.value.read_text(encoding="utf-8")
-    assert parse_note(original).is_ok()  # type: ignore[union-attr]
+    assert parse_note(original).is_ok()
 
     duplicate = session.append_inbox("first", _note(status="unmerged"))
     assert isinstance(duplicate, Err)

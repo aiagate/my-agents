@@ -25,7 +25,7 @@ dev = [
     "anyio",
     "pytest-mock",
     "ruff",
-    "pyright",
+    "ty",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -38,9 +38,7 @@ target-version = "py313"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
-[tool.pyright]
-pythonVersion = "3.13"
-typeCheckingMode = "standard"
+[tool.ty.src]
 include = ["src", "tests"]
 
 [tool.pytest.ini_options]

@@ -10,7 +10,7 @@
 ## 技術スタックと規約
 - **言語・ランタイム:** Python 3.13+
 - **パッケージ管理:** `uv` のみを使用（`pip` は使用禁止）
-- **静的解析・フォーマット:** `ruff`（行長88文字）、`pyright`
+- **静的解析・フォーマット:** `ruff`（行長88文字）、`ty`
 - **テスト:** `pytest`（`anyio`, `pytest-mock`）
 - **Web / 非同期:** `FastAPI`, `uvicorn`, `asyncio`
 - **ディレクトリ構成:** Package-by-Component（機能単位のモジュール分割）

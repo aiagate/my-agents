@@ -4,7 +4,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -160,7 +160,7 @@ def load_settings(dotenv_path: Path | str | None = None) -> Result[Settings, App
                 env, "WORKSPACE_PATH", Path.cwd() / "data" / "workspace"
             ),
             db_path=_path(env, "DB_PATH", Path.cwd() / "data" / "my_agents.db"),
-            sandbox_mode=cast(SandboxMode, raw_mode),
+            sandbox_mode=raw_mode,
             docker_image=_text(env, "DOCKER_IMAGE", "python:3.13-slim"),
             cua_docker_image=_text(env, "CUA_DOCKER_IMAGE", "my-agents-cua:latest"),
             mcp_webhook_secret=_text(env, "MCP_WEBHOOK_SECRET"),
@@ -173,6 +173,6 @@ def load_settings(dotenv_path: Path | str | None = None) -> Result[Settings, App
             voice_stt_model=_text(env, "VOICE_STT_MODEL", "whisper-1"),
             voice_tts_model=_text(env, "VOICE_TTS_MODEL", "tts-1"),
             voice_tts_voice=_text(env, "VOICE_TTS_VOICE", "alloy"),
-            voice_avatar_format=cast(AvatarFormat, raw_avatar),
+            voice_avatar_format=raw_avatar,
         )
     )

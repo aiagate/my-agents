@@ -6,7 +6,7 @@ import wave
 import pytest
 
 from my_agents.result import Err, Ok
-from my_agents.voice.avatar import AvatarController
+from my_agents.voice import AudioFormat, AvatarController
 
 LIVE2D_KEYS = {
     "ParamMouthOpenY",
@@ -154,12 +154,12 @@ def test_loud_sine_opens_mouth() -> None:
         (b"\xff\xfb\x90\x00" * 100, "mp3"),
     ],
 )
-def test_tail_frame_closes_avatar(audio: bytes, audio_format: str) -> None:
+def test_tail_frame_closes_avatar(audio: bytes, audio_format: AudioFormat) -> None:
     controller = AvatarController()
 
     frames = controller.build_lipsync_frames(
         audio,
-        audio_format=audio_format,  # type: ignore[arg-type]
+        audio_format=audio_format,
         reply_text="hello there",
     )
 

@@ -30,7 +30,7 @@ macOS ホスト上の Apple Container ランタイム（`container` CLI）を用
    ```sh
    UV_CACHE_DIR=.uv-cache uv run ruff check .
    UV_CACHE_DIR=.uv-cache uv run ruff format --check .
-   UV_CACHE_DIR=.uv-cache uv run pyright
+   UV_CACHE_DIR=.uv-cache uv run ty check
    ```
 2. 実マイクロVMライブ検証（0 skipped を確認）:
    ```sh

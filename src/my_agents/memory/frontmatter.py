@@ -112,9 +112,9 @@ def _frontmatter(data: dict[str, object]) -> Result[NoteFrontMatter, AppError]:
     return Ok(
         NoteFrontMatter(
             id=note_id.value,
-            type=cast(NoteType, note_type.value),
+            type=note_type.value,
             area=area.value,
-            status=cast(NoteStatus, status.value),
+            status=status.value,
             created=created.value,
             replaced_by=replaced_by.value,
             source=source.value,

@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from my_agents.llm import LLMClient
 from my_agents.memory.frontmatter import (
@@ -195,7 +195,7 @@ def _promotion(raw: object, index: int) -> Result[_Promotion, AppError]:
     return Ok(
         _Promotion(
             slug=slug,
-            type=cast(NoteType, values["type"]),
+            type=values["type"],
             area=values["area"],
             title=values["title"],
             why=values["why"],

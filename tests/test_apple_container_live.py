@@ -504,7 +504,7 @@ def test_live_phase2_memory_promotion_and_new_vm_read(tmp_path: Path) -> None:
         "PY"
     )
     llm = ScriptedLLM([_bash(write_command), _final("noted")])
-    promotion = {
+    promotion: dict[str, object] = {
         "slug": "test-rule",
         "type": "rule",
         "area": "testing",

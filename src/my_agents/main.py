@@ -8,7 +8,7 @@ import asyncio
 import base64
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -1364,7 +1364,7 @@ def create_app(
         await ws_manager.broadcast(_approval_payload(event))
 
     @asynccontextmanager
-    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         initialized = init_vault(app_settings.obsidian_vault_path)
         if isinstance(initialized, Err):
             raise RuntimeError(f"vault failed to initialize: {initialized.error}")

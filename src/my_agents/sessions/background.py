@@ -187,7 +187,7 @@ def _spec_from_job(job: JobRecord) -> Result[BackgroundTaskSpec, AppError]:
     return Ok(
         BackgroundTaskSpec(
             task_id=job.job_id,
-            kind=cast(WorkerKind, job.kind),
+            kind=job.kind,
             prompt=prompt,
             timeout_sec=timeout_sec,
             metadata=cast(dict[str, Any], metadata),

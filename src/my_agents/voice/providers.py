@@ -7,7 +7,7 @@ import math
 import sys
 import wave
 from array import array
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -94,7 +94,7 @@ class EnergyVAD:
 @asynccontextmanager
 async def _open_client(
     http_client: httpx.AsyncClient | None, timeout_sec: float
-) -> AsyncIterator[httpx.AsyncClient]:
+) -> AsyncGenerator[httpx.AsyncClient]:
     if http_client is not None:
         yield http_client
         return

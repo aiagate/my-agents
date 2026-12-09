@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.anyio
 
 
 @asynccontextmanager
-async def _open_bus(tmp_path: Path) -> AsyncIterator[EventBus]:
+async def _open_bus(tmp_path: Path) -> AsyncGenerator[EventBus]:
     bus = EventBus(tmp_path / "bus.db")
     try:
         yield bus

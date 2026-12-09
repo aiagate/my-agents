@@ -9,7 +9,7 @@
 - 検証はリポジトリルートから次を実行する:
   `UV_CACHE_DIR=.uv-cache uv run ruff check .` &&
   `UV_CACHE_DIR=.uv-cache uv run ruff format --check .` &&
-  `UV_CACHE_DIR=.uv-cache uv run pyright` &&
+  `UV_CACHE_DIR=.uv-cache uv run ty check` &&
   `UV_CACHE_DIR=.uv-cache uv run pytest -v`
 - `.env` の値を読み取り・出力しないこと。明示的な指示がない限り `git commit` や `git push` を実行しないこと。
 - 説明 Docstring は書かない。契約は型・命名・テストで表す。`#` コメントは
