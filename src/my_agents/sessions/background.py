@@ -8,7 +8,6 @@ import logging
 import os
 import re
 import stat
-from collections import deque
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -231,33 +230,16 @@ class BackgroundWorkerManager:
         vault: VaultAdapter,
         *,
         cua_runner: CuaRunner | None = None,
-        max_worker_rounds: int = 10,
-        max_concurrent: int = 8,
     ) -> None:
         if vault.role != VaultRole.SESSION:
             raise ValueError("background workers require a session-role vault")
-        if (
-            isinstance(max_worker_rounds, bool)
-            or not isinstance(max_worker_rounds, int)
-            or max_worker_rounds < 1
-        ):
-            raise ValueError("max_worker_rounds must be a positive integer")
-        if (
-            isinstance(max_concurrent, bool)
-            or not isinstance(max_concurrent, int)
-            or max_concurrent < 1
-        ):
-            raise ValueError("max_concurrent must be a positive integer")
         self._settings = settings
         self._bus = bus
         self._llm = llm_client
         self._sandbox = sandbox
         self._vault = vault
         self._cua_runner = cua_runner
-        self._max_worker_rounds = max_worker_rounds
-        self._max_concurrent = max_concurrent
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._pending: deque[BackgroundTaskSpec] = deque()
         self._accepting: bool = True
         self._env_prompt = build_env_prompt(
             sandbox.agent_workspace_path,
@@ -281,15 +263,13 @@ class BackgroundWorkerManager:
         if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
             return Err(AppError("invalid_task", "task_id must match [A-Za-z0-9_-]+"))
         checked_timeout = validate_timeout_sec(
-            spec.timeout_sec, self._settings.max_bash_timeout_sec
+            spec.timeout_sec,
+            self._settings.max_bash_timeout_sec if kind == "cua" else None,
         )
         if isinstance(checked_timeout, Err):
             return checked_timeout
 
-        self._prune_tasks()
-        if task_id in self._tasks or any(
-            queued.task_id == task_id for queued in self._pending
-        ):
+        if task_id in self._tasks:
             return Err(
                 AppError("duplicate_task", f"task is already accepted: {task_id}")
             )
@@ -310,39 +290,20 @@ class BackgroundWorkerManager:
         )
         if isinstance(created, Err):
             return created
-        self._enqueue_or_start(spec)
+        self._start(spec)
         return Ok(task_id)
 
     def stop_accepting(self) -> None:
         self._accepting = False
 
-    def _enqueue_or_start(self, spec: BackgroundTaskSpec) -> None:
-        if (
-            not self._accepting
-            or len(self._tasks) >= self._max_concurrent
-            or self._pending
-        ):
-            self._pending.append(spec)
-            return
-        self._start(spec)
-
     def _start(self, spec: BackgroundTaskSpec) -> None:
+        if not self._accepting:
+            return  # The persisted queued job will resume on startup.
         task = asyncio.create_task(self._run_worker(spec))
         self._tasks[spec.task_id] = task
         task.add_done_callback(
-            lambda _finished, task_id=spec.task_id: self._task_finished(task_id)
+            lambda _finished, task_id=spec.task_id: self._tasks.pop(task_id, None)
         )
-
-    def _task_finished(self, task_id: str) -> None:
-        self._tasks.pop(task_id, None)
-        self._start_pending()
-
-    def _start_pending(self) -> None:
-        if not self._accepting:
-            return
-        self._prune_tasks()
-        while self._pending and len(self._tasks) < self._max_concurrent:
-            self._start(self._pending.popleft())
 
     async def recover_on_startup(self, dispatch_dir: Path) -> Result[None, AppError]:
         jobs = await self._bus.list_jobs()
@@ -365,16 +326,13 @@ class BackgroundWorkerManager:
                     job.job_id, job.kind, "failed", _INTERRUPTED_SUMMARY
                 )
             elif job.status == "queued":
-                self._prune_tasks()
-                if job.job_id in self._tasks or any(
-                    queued.task_id == job.job_id for queued in self._pending
-                ):
+                if job.job_id in self._tasks:
                     continue
                 restored = _spec_from_job(job)
                 if isinstance(restored, Err):
                     await self._fail_queued_job(job, restored.error)
                     continue
-                self._enqueue_or_start(restored.value)
+                self._start(restored.value)
         drained = await self.drain_dispatch_dir(dispatch_dir)
         if isinstance(drained, Err):
             return drained
@@ -463,28 +421,16 @@ class BackgroundWorkerManager:
             os.close(dir_fd)
 
     async def wait_all(self) -> None:
-        while True:
-            self._prune_tasks()
-            self._start_pending()
-            if not self._tasks:
-                return
+        while self._tasks:
             await asyncio.gather(*list(self._tasks.values()), return_exceptions=True)
 
     async def stop(self) -> None:
         self.stop_accepting()
-        for spec in self._pending:
-            cancelled = await self._bus.update_job(spec.task_id, status="cancelled")
-            if isinstance(cancelled, Err):
-                _LOG.warning(
-                    "failed to mark %s cancelled: %s", spec.task_id, cancelled.error
-                )
-        self._pending.clear()
         while self._tasks:
             tasks = list(self._tasks.items())
             for _, task in tasks:
                 task.cancel()
             await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
-            self._prune_tasks()
             # A task cancelled before its first step never reaches _run_worker.
             for task_id, _ in tasks:
                 job = await self._bus.get_job(task_id)
@@ -497,11 +443,6 @@ class BackgroundWorkerManager:
                             cancelled.error,
                         )
         self._tasks.clear()
-
-    def _prune_tasks(self) -> None:
-        self._tasks = {
-            task_id: task for task_id, task in self._tasks.items() if not task.done()
-        }
 
     async def _run_worker(self, spec: BackgroundTaskSpec) -> None:
         try:
@@ -607,7 +548,7 @@ class BackgroundWorkerManager:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": spec.prompt},
         ]
-        for _ in range(self._max_worker_rounds):
+        while True:
             result = await self._llm.chat(messages=messages, tools=get_tool_specs())
             if isinstance(result, Err):
                 return result
@@ -651,9 +592,3 @@ class BackgroundWorkerManager:
                 messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": content}
                 )
-        return Err(
-            AppError(
-                "max_worker_rounds",
-                f"worker exceeded {self._max_worker_rounds} tool rounds",
-            )
-        )

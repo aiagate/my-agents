@@ -8,6 +8,7 @@ import re
 import shlex
 import sqlite3
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -31,7 +32,7 @@ from my_agents.sessions import ForegroundSession
 
 
 class ScriptedLLM:
-    def __init__(self, responses: list[Result[LLMResponse, AppError]]) -> None:
+    def __init__(self, responses: Sequence[Result[LLMResponse, AppError]]) -> None:
         self._responses = list(responses)
         self.calls: list[list[dict[str, Any]]] = []
         self.tools: list[list[dict[str, Any]] | None] = []
@@ -153,6 +154,15 @@ def test_health_and_chat_page(tmp_path: Path) -> None:
         assert page.status_code == 200
         assert 'new WebSocket(scheme + "//" + location.host + "/ws")' in page.text
         assert 'JSON.stringify({ type: "user_message", text: text })' in page.text
+
+
+def test_foreground_completes_after_twenty_one_bash_calls(tmp_path: Path) -> None:
+    llm = ScriptedLLM([_bash("true", str(i)) for i in range(21)] + [_final("done")])
+    with _client(tmp_path, llm) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "user_message", "text": "run all steps"})
+        for _ in range(21):
+            assert ws.receive_json()["type"] == "tool_event"
+        assert ws.receive_json()["text"] == "done"
 
 
 def test_chat_round_trip_runs_bash_and_reports_meter(tmp_path: Path) -> None:

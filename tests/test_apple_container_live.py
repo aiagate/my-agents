@@ -363,13 +363,12 @@ async def test_live_cancel_reclaims_the_container(tmp_path: Path) -> None:
             task.cancel()
 
 
-def test_live_output_is_bounded(tmp_path: Path) -> None:
+def test_live_returns_full_output(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     sandbox = AppleContainerSandbox(
         SandboxMounts(workspace=workspace),
         docker_image=_IMAGE,
-        max_output_bytes=4096,
     )
     command = (
         "python3 -c \"print('x' * 200000)\"; "
@@ -381,9 +380,8 @@ def test_live_output_is_bounded(tmp_path: Path) -> None:
     assert isinstance(result, Ok)
     output = result.value
     assert output.exit_code == 0
-    assert len(output.stdout) < 4200
-    assert len(output.stderr) < 4200
-    assert "...[truncated " in output.stdout
+    assert output.stdout == "x" * 200000 + "\n"
+    assert output.stderr == "y" * 100000
 
 
 def _prune_command() -> str:
