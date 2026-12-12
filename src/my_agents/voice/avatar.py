@@ -8,7 +8,6 @@ from math import sin, sqrt
 from typing import Any, Literal
 
 from my_agents.config import AvatarFormat
-from my_agents.result import AppError, Err, Ok, Result
 
 type AvatarExpression = Literal["idle", "thinking", "neutral", "happy", "surprised"]
 type Viseme = Literal["sil", "aa", "ih", "ou"]
@@ -90,29 +89,37 @@ class AvatarFrame:
 
 class AvatarController:
     def __init__(
-        self, avatar_format: AvatarFormat = "live2d", *, frame_duration_ms: int = 50
+        self,
+        avatar_format: AvatarFormat = "live2d",
+        *,
+        frame_duration_ms: int = 50,
+        silent_rms: float = _SILENT_RMS,
+        mouth_gain: float = _MOUTH_GAIN,
+        positive_words: tuple[str, ...] = _POSITIVE_WORDS,
     ) -> None:
         self._avatar_format: AvatarFormat = avatar_format
         self._frame_duration_ms = max(1, frame_duration_ms)
+        self._silent_rms = silent_rms
+        self._mouth_gain = mouth_gain
+        self._positive_words = positive_words
 
     @property
     def avatar_format(self) -> AvatarFormat:
         return self._avatar_format
 
-    def set_format(self, avatar_format: str) -> Result[AvatarFormat, AppError]:
-        if avatar_format not in ("live2d", "vrm"):
-            return Err(
-                AppError(
-                    "invalid_avatar_format",
-                    f"avatar format must be live2d or vrm, got {avatar_format!r}",
-                )
-            )
-        self._avatar_format = avatar_format
-        return Ok(self._avatar_format)
+    @property
+    def frame_duration_ms(self) -> int:
+        return self._frame_duration_ms
+
+    def set_format(self, avatar_format: str) -> str:
+        """Accept any format string; '' keeps the current one."""
+        if avatar_format:
+            self._avatar_format = avatar_format
+        return self._avatar_format
 
     def infer_expression(self, text: str) -> AvatarExpression:
         lowered = text.lower()
-        if any(word in lowered for word in _POSITIVE_WORDS):
+        if any(word in lowered for word in self._positive_words):
             return "happy"
         if "!" in text or "！" in text:
             return "surprised"
@@ -131,9 +138,9 @@ class AvatarController:
     ) -> AvatarFrame:
         level = _clamp(mouth_open)
         parameters = (
-            self._live2d_parameters(expression, level)
-            if self._avatar_format == "live2d"
-            else self._vrm_parameters(expression, level, viseme)
+            self._vrm_parameters(expression, level, viseme)
+            if self._avatar_format == "vrm"
+            else self._live2d_parameters(expression, level)
         )
         return AvatarFrame(
             avatar_format=self._avatar_format,
@@ -150,7 +157,7 @@ class AvatarController:
         audio_bytes: bytes,
         *,
         sample_rate: int = 24000,
-        audio_format: Literal["pcm16", "wav", "mp3"] = "pcm16",
+        audio_format: str = "pcm16",
         reply_text: str = "",
         expression: AvatarExpression | None = None,
     ) -> list[AvatarFrame]:
@@ -213,7 +220,11 @@ class AvatarController:
             rms = (
                 sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768
             )
-            level = 0.0 if rms < _SILENT_RMS else _clamp(sqrt(rms) * _MOUTH_GAIN)
+            level = (
+                0.0
+                if rms < self._silent_rms
+                else _clamp(sqrt(rms) * self._mouth_gain)
+            )
             viseme: Viseme = "sil"
             if level >= 0.6:
                 viseme = "aa"

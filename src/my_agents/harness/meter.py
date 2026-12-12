@@ -2,6 +2,8 @@
 
 import time
 
+from my_agents.llm import TokenUsage
+
 
 class ResourceMeter:
     def __init__(
@@ -17,6 +19,11 @@ class ResourceMeter:
         self.total_cost = 0.0
         self._started_at = time.monotonic()
 
+    def record(self, usage: TokenUsage) -> None:
+        self.record_usage(
+            usage.prompt_tokens, usage.completion_tokens, usage.total_tokens
+        )
+
     def record_usage(
         self, prompt_tokens: int, completion_tokens: int, total_tokens: int = 0
     ) -> None:
@@ -27,12 +34,11 @@ class ResourceMeter:
             completion_tokens / 1_000_000
         ) * self.output_cost_per_1m
 
+    def elapsed_sec(self) -> float:
+        return time.monotonic() - self._started_at
+
     def format(self, elapsed_sec: float | None = None) -> str:
-        sec = (
-            elapsed_sec
-            if elapsed_sec is not None
-            else time.monotonic() - self._started_at
-        )
+        sec = elapsed_sec if elapsed_sec is not None else self.elapsed_sec()
         return (
             f"Context: {self.used_tokens}/{self.max_tokens} tokens | "
             f"Cost: ${self.total_cost:.4f} | Elapsed: {sec:.1f}s"

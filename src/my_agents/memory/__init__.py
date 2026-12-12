@@ -1,41 +1,5 @@
-"""Obsidian vault memory layer."""
+"""Obsidian-style memory layer: plain Markdown notes in a vault directory."""
 
-from my_agents.memory.consolidation import (
-    CONSOLIDATION_RESPONSE_FORMAT,
-    ConsolidationReport,
-    DailyConsolidationBatch,
-)
-from my_agents.memory.frontmatter import (
-    NOTE_STATUSES,
-    NOTE_TYPES,
-    NoteDocument,
-    NoteFrontMatter,
-    NoteStatus,
-    NoteType,
-    parse_note,
-    render_note,
-)
-from my_agents.memory.vault import (
-    MAX_HANDOFF_LINES,
-    VaultAdapter,
-    VaultRole,
-    init_vault,
-)
+from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault
 
-__all__ = [
-    "CONSOLIDATION_RESPONSE_FORMAT",
-    "MAX_HANDOFF_LINES",
-    "NOTE_STATUSES",
-    "NOTE_TYPES",
-    "ConsolidationReport",
-    "DailyConsolidationBatch",
-    "NoteDocument",
-    "NoteFrontMatter",
-    "NoteStatus",
-    "NoteType",
-    "VaultAdapter",
-    "VaultRole",
-    "init_vault",
-    "parse_note",
-    "render_note",
-]
+__all__ = ["MEMORY_INDEX_NAME", "Vault"]

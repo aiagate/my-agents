@@ -1,382 +1,192 @@
-"""Scheduler persistence/firing and two-stage heartbeat filtering."""
+"""Scheduler registration/firing and heartbeat change detection."""
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
 
-from my_agents.bus import Event, EventBus, HeartbeatEvent, ScheduledTaskEvent
+from my_agents.bus import EventBus, HeartbeatEvent, ScheduledTaskEvent
 from my_agents.llm import LLMResponse
-from my_agents.result import AppError, Err, Ok, Result
-from my_agents.sessions.scheduler import (
-    HEARTBEAT_RESPONSE_FORMAT,
-    HeartbeatCheckResult,
-    HeartbeatMonitor,
-    SchedulerService,
-)
+from my_agents.sessions import AgentScheduler, HeartbeatMonitor
 
 
 @pytest.fixture
 async def bus(tmp_path: Path) -> AsyncIterator[EventBus]:
     instance = EventBus(tmp_path / "bus.db")
-    result = await instance.start()
-    assert isinstance(result, Ok)
+    await instance.start()
     yield instance
     await instance.close()
 
 
-def _started_service(db_path: Path, bus: EventBus) -> SchedulerService:
-    service = SchedulerService(db_path, bus)
-    assert isinstance(service.start(), Ok)
-    return service
+@pytest.fixture
+async def scheduler(bus: EventBus) -> AsyncIterator[AgentScheduler]:
+    instance = AgentScheduler(bus)
+    instance.start()
+    yield instance
+    instance.stop()
 
 
 @pytest.mark.anyio
-async def test_jobs_are_restored_from_sqlite(tmp_path: Path, bus: EventBus) -> None:
-    db_path = tmp_path / "scheduler.db"
-    first = _started_service(db_path, bus)
-    try:
-        run_at = datetime.now(UTC) + timedelta(hours=1)
-        assert isinstance(first.schedule_once("once", run_at, "ping"), Ok)
-        assert isinstance(first.schedule_cron("cron", hour=3, prompt="daily"), Ok)
-    finally:
-        first.stop()
-        await asyncio.sleep(0)
+async def test_cron_interval_once_registration_and_removal(scheduler: AgentScheduler) -> None:
+    assert scheduler.add_cron_job("cron", hour=3, prompt="daily") == "cron"
+    assert scheduler.add_interval_job("interval", seconds=60, prompt="tick") == "interval"
+    run_at = datetime.now(UTC) + timedelta(hours=1)
+    assert scheduler.add_once_job("once", run_at, "ping") == "once"
 
-    second = _started_service(db_path, bus)
-    try:
-        jobs = second.list_jobs()
-        assert isinstance(jobs, Ok)
-        assert {job.job_id for job in jobs.value} == {"once", "cron"}
-        assert all(job.next_run_time is not None for job in jobs.value)
-    finally:
-        second.stop()
-        await asyncio.sleep(0)
+    assert {job.id for job in scheduler.list_jobs()} == {"cron", "interval", "once"}
+
+    scheduler.remove_job("cron")
+    assert {job.id for job in scheduler.list_jobs()} == {"interval", "once"}
+
+    with pytest.raises(ValueError):
+        scheduler.add_interval_job("bad", seconds=0)
 
 
 @pytest.mark.anyio
-async def test_schedule_once_fires_and_publishes_event(
-    tmp_path: Path, bus: EventBus
-) -> None:
-    service = _started_service(tmp_path / "scheduler.db", bus)
+async def test_default_replace_existing_allows_same_id(scheduler: AgentScheduler) -> None:
+    scheduler.add_interval_job("daily_consolidation", seconds=60, prompt="v1")
+    scheduler.add_interval_job("daily_consolidation", seconds=60, prompt="v2")
+    scheduler.add_interval_job("heartbeat", seconds=30, prompt="beat")
+    scheduler.add_cron_job("heartbeat", hour=4, prompt="beat again")
+
+    jobs = {job.id: job for job in scheduler.list_jobs()}
+    assert set(jobs) == {"daily_consolidation", "heartbeat"}
+    assert jobs["daily_consolidation"].trigger.interval.total_seconds() == 60
+
+
+@pytest.mark.anyio
+async def test_once_job_fires_and_publishes_event(bus: EventBus) -> None:
+    scheduler = AgentScheduler(bus)
+    scheduler.start()
     try:
-        run_at = datetime.now(UTC) + timedelta(milliseconds=150)
-        scheduled = service.schedule_once("once", run_at, "ping", {"n": 1})
-        assert isinstance(scheduled, Ok)
+        run_at = datetime.now(UTC) + timedelta(milliseconds=100)
+        scheduler.add_once_job("once", run_at, "ping", {"n": 1})
+
         event = await asyncio.wait_for(bus.next_event(), timeout=5)
+        assert isinstance(event, ScheduledTaskEvent)
+        assert (event.job_id, event.prompt, event.payload) == ("once", "ping", {"n": 1})
     finally:
-        service.stop()
-        await asyncio.sleep(0)
-
-    assert isinstance(event, ScheduledTaskEvent)
-    assert event.job_id == "once"
-    assert event.prompt == "ping"
-    assert event.payload == {"n": 1}
+        scheduler.stop()
 
 
 @pytest.mark.anyio
-async def test_remove_job_and_invalid_interval(tmp_path: Path, bus: EventBus) -> None:
-    service = _started_service(tmp_path / "scheduler.db", bus)
+async def test_interval_job_fires(bus: EventBus) -> None:
+    scheduler = AgentScheduler(bus)
+    scheduler.start()
     try:
-        assert isinstance(service.schedule_cron("cron", hour=3, prompt="daily"), Ok)
-        assert isinstance(service.remove_job("cron"), Ok)
-        missing = service.remove_job("cron")
-        assert isinstance(missing, Err)
-        assert missing.error.code == "job_not_found"
+        scheduler.add_interval_job("tick", seconds=1, prompt="tick")
 
-        invalid = service.schedule_interval("bad", seconds=0, callback_key="noop")
-        assert isinstance(invalid, Err)
-        assert invalid.error.code == "invalid_schedule"
-
-        jobs = service.list_jobs()
-        assert isinstance(jobs, Ok)
-        assert jobs.value == []
+        event = await asyncio.wait_for(bus.next_event(), timeout=5)
+        assert isinstance(event, ScheduledTaskEvent)
+        assert (event.job_id, event.prompt) == ("tick", "tick")
     finally:
-        service.stop()
-        await asyncio.sleep(0)
+        scheduler.stop()
 
 
 @pytest.mark.anyio
-async def test_schedule_cron_callback_fires_and_restores(
-    tmp_path: Path, bus: EventBus
-) -> None:
-    db_path = tmp_path / "scheduler.db"
+async def test_callback_job_invokes_callback(bus: EventBus) -> None:
+    scheduler = AgentScheduler(bus)
+    scheduler.start()
     fired = asyncio.Event()
+    calls: list[str] = []
 
-    async def tick() -> None:
+    def callback():
+        calls.append("hit")
         fired.set()
 
-    first = _started_service(db_path, bus)
     try:
-        first.register_callback("tick", tick)
-        scheduled = first.schedule_cron_callback(
-            "cron-callback", hour=4, minute=30, callback_key="tick"
-        )
-        assert isinstance(scheduled, Ok)
-        scheduler = first._scheduler
-        assert scheduler is not None
-        # Cron granularity is a minute, so fire the stored job now.
-        scheduler.modify_job("cron-callback", next_run_time=datetime.now(UTC))
+        scheduler.add_interval_job("cb", seconds=1, callback=callback)
         await asyncio.wait_for(fired.wait(), timeout=5)
+        assert calls == ["hit"]
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.anyio
+async def test_multiple_instances_do_not_collide(tmp_path: Path, bus: EventBus) -> None:
+    first = AgentScheduler(bus, db_path=tmp_path / "first.db")
+    second = AgentScheduler(bus, db_path=tmp_path / "second.db")
+    first.start()
+    second.start()
+    try:
+        first.add_cron_job("daily_consolidation", hour=2)
+        second.add_cron_job("daily_consolidation", hour=3)
+
+        assert [job.id for job in first.list_jobs()] == ["daily_consolidation"]
+        assert [job.id for job in second.list_jobs()] == ["daily_consolidation"]
     finally:
         first.stop()
-        await asyncio.sleep(0)
-
-    second = _started_service(db_path, bus)
-    try:
-        second.register_callback("tick", tick)
-        jobs = second.list_jobs()
-        assert isinstance(jobs, Ok)
-        assert [job.job_id for job in jobs.value] == ["cron-callback"]
-        scheduler = second._scheduler
-        assert scheduler is not None
-        fired.clear()
-        scheduler.modify_job("cron-callback", next_run_time=datetime.now(UTC))
-        await asyncio.wait_for(fired.wait(), timeout=5)
-    finally:
         second.stop()
-        await asyncio.sleep(0)
 
-
-@pytest.mark.anyio
-async def test_schedule_cron_callback_rejects_invalid_arguments(
-    tmp_path: Path, bus: EventBus
-) -> None:
-    service = _started_service(tmp_path / "scheduler.db", bus)
+    memory_a, memory_b = AgentScheduler(bus), AgentScheduler(bus)
+    memory_a.start()
+    memory_b.start()
     try:
-        blank_job = service.schedule_cron_callback(" ", hour=3, callback_key="tick")
-        blank_callback = service.schedule_cron_callback(
-            "cron", hour=3, callback_key="  "
-        )
-        bad_hour = service.schedule_cron_callback("cron", hour=24, callback_key="tick")
-        bad_minute = service.schedule_cron_callback(
-            "cron", hour=3, minute=60, callback_key="tick"
-        )
-        for rejected in (blank_job, blank_callback, bad_hour, bad_minute):
-            assert isinstance(rejected, Err)
-            assert rejected.error.code == "invalid_schedule"
-
-        jobs = service.list_jobs()
-        assert isinstance(jobs, Ok)
-        assert jobs.value == []
+        memory_a.add_interval_job("heartbeat", seconds=30)
+        memory_b.add_interval_job("heartbeat", seconds=60)
+        assert memory_a.list_jobs()[0].trigger.interval.total_seconds() == 30
+        assert memory_b.list_jobs()[0].trigger.interval.total_seconds() == 60
     finally:
-        service.stop()
-        await asyncio.sleep(0)
+        memory_a.stop()
+        memory_b.stop()
+
+
+class FakeLLM:
+    def __init__(self, summary: str = "summarized") -> None:
+        self.summary = summary
+        self.calls: list[list[dict]] = []
+
+    async def chat(self, messages, tools=None, response_format=None, model=None) -> LLMResponse:
+        self.calls.append(messages)
+        return LLMResponse(content=self.summary, tool_calls=())
 
 
 @pytest.mark.anyio
-async def test_replace_existing_false_rejects_existing_job(
-    tmp_path: Path, bus: EventBus
-) -> None:
-    service = _started_service(tmp_path / "scheduler.db", bus)
-    try:
-        run_at = datetime.now(UTC) + timedelta(hours=1)
-        assert isinstance(service.schedule_once("once", run_at, "ping"), Ok)
-        duplicate_once = service.schedule_once(
-            "once", run_at, "pong", replace_existing=False
-        )
-        assert isinstance(duplicate_once, Err)
-        assert duplicate_once.error.code == "job_already_exists"
+async def test_heartbeat_notifies_only_on_change(bus: EventBus) -> None:
+    values = iter(["alpha\nbeta", "alpha\nbeta", "alpha\ngamma"])
+    monitor = HeartbeatMonitor(bus, lambda: next(values))
 
-        assert isinstance(service.schedule_cron("cron", hour=3, prompt="daily"), Ok)
-        duplicate_cron = service.schedule_cron(
-            "cron", hour=4, prompt="weekly", replace_existing=False
-        )
-        assert isinstance(duplicate_cron, Err)
-        assert duplicate_cron.error.code == "job_already_exists"
-    finally:
-        service.stop()
-        await asyncio.sleep(0)
+    assert await monitor.check_once() is None
+    assert await monitor.check_once() is None
 
+    event = await monitor.check_once()
+    assert isinstance(event, HeartbeatEvent)
+    assert event.summary == "alpha\ngamma"
+    assert "-beta" in event.diff
+    assert "+gamma" in event.diff
 
-class ScriptedProbe:
-    def __init__(self, snapshots: list[str]) -> None:
-        self._snapshots = snapshots
-        self.calls = 0
-
-    async def __call__(self) -> Result[str, AppError]:
-        index = min(self.calls, len(self._snapshots) - 1)
-        self.calls += 1
-        return Ok(self._snapshots[index])
-
-
-class ScriptedLLM:
-    def __init__(self, responses: list[Result[LLMResponse, AppError]]) -> None:
-        self._responses = list(responses)
-        self.calls: list[dict[str, Any]] = []
-
-    async def chat(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        response_format: dict[str, Any] | None = None,
-        model: str | None = None,
-    ) -> Result[LLMResponse, AppError]:
-        self.calls.append(
-            {
-                "messages": messages,
-                "tools": tools,
-                "response_format": response_format,
-                "model": model,
-            }
-        )
-        return self._responses.pop(0)
-
-
-def _classification(payload: object) -> Ok[LLMResponse]:
-    return Ok(LLMResponse(content=json.dumps(payload), tool_calls=()))
-
-
-async def _has_event(bus: EventBus) -> bool:
-    try:
-        await asyncio.wait_for(bus.next_event(), timeout=0.05)
-    except TimeoutError:
-        return False
-    return True
+    published = await asyncio.wait_for(bus.next_event(), timeout=2)
+    assert published == event
 
 
 @pytest.mark.anyio
-async def test_heartbeat_is_silent_when_snapshot_is_unchanged(
-    bus: EventBus,
-) -> None:
-    llm = ScriptedLLM([])
-    monitor = HeartbeatMonitor(
-        bus, ScriptedProbe(["state-a", "state-a"]), llm_client=llm
-    )
+async def test_heartbeat_optional_llm_classification(bus: EventBus) -> None:
+    values = iter(["one", "two"])
+    llm = FakeLLM("meaningful change")
+    monitor = HeartbeatMonitor(bus, lambda: next(values), llm=llm, model="light")
 
-    baseline = await monitor.check()
-    unchanged = await monitor.check()
+    assert await monitor.check_once() is None
+    event = await monitor.check_once()
 
-    assert isinstance(baseline, Ok)
-    assert isinstance(unchanged, Ok)
-    assert baseline.value == HeartbeatCheckResult(False, False, "", "")
-    assert unchanged.value == HeartbeatCheckResult(False, False, "", "")
-    assert llm.calls == []
-    assert not await _has_event(bus)
-
-
-@pytest.mark.anyio
-async def test_heartbeat_classifier_noise_does_not_notify(bus: EventBus) -> None:
-    llm = ScriptedLLM([_classification({"should_notify": False, "summary": "trivial"})])
-    monitor = HeartbeatMonitor(
-        bus, ScriptedProbe(["a", "b"]), llm_client=llm, light_model="light"
-    )
-
-    baseline = await monitor.check()
-    changed = await monitor.check()
-
-    assert isinstance(baseline, Ok)
-    assert isinstance(changed, Ok)
-    assert changed.value.changed is True
-    assert changed.value.escalated is False
-    assert changed.value.summary == "trivial"
+    assert event is not None
+    assert event.summary == "meaningful change"
     assert len(llm.calls) == 1
-    assert llm.calls[0]["model"] == "light"
-    assert llm.calls[0]["response_format"] is HEARTBEAT_RESPONSE_FORMAT
-    assert not await _has_event(bus)
+    assert "-one" in llm.calls[0][-1]["content"]
+    assert "+two" in llm.calls[0][-1]["content"]
 
 
 @pytest.mark.anyio
-async def test_heartbeat_classifier_escalates_important_change(
-    bus: EventBus,
-) -> None:
-    llm = ScriptedLLM(
-        [_classification({"should_notify": True, "summary": "important"})]
-    )
-    monitor = HeartbeatMonitor(bus, ScriptedProbe(["a", "b"]), llm_client=llm)
+async def test_heartbeat_supports_async_check(bus: EventBus) -> None:
+    values = iter(["before", "after"])
 
-    await monitor.check()
-    changed = await monitor.check()
+    async def check():
+        return next(values)
 
-    assert isinstance(changed, Ok)
-    assert changed.value.escalated is True
-    event = await asyncio.wait_for(bus.next_event(), timeout=1)
-    assert isinstance(event, HeartbeatEvent)
-    assert event.summary == "important"
-    assert "+b" in event.diff
+    monitor = HeartbeatMonitor(bus, check)
 
-
-@pytest.mark.anyio
-async def test_heartbeat_invalid_classifier_json_returns_err(bus: EventBus) -> None:
-    llm = ScriptedLLM([Ok(LLMResponse(content="not json", tool_calls=()))])
-    monitor = HeartbeatMonitor(bus, ScriptedProbe(["a", "b"]), llm_client=llm)
-
-    await monitor.check()
-    changed = await monitor.check()
-
-    assert isinstance(changed, Err)
-    assert changed.error.code == "heartbeat_classifier_failed"
-    assert not await _has_event(bus)
-
-
-@pytest.mark.anyio
-async def test_heartbeat_without_classifier_notifies_on_change(bus: EventBus) -> None:
-    monitor = HeartbeatMonitor(bus, ScriptedProbe(["initial"]), baseline_silent=False)
-
-    changed = await monitor.check()
-
-    assert isinstance(changed, Ok)
-    assert changed.value.escalated is True
-    event = await asyncio.wait_for(bus.next_event(), timeout=1)
-    assert isinstance(event, HeartbeatEvent)
-    assert event.diff
-
-
-@pytest.mark.anyio
-async def test_heartbeat_retries_change_after_classifier_failure(
-    bus: EventBus,
-) -> None:
-    llm = ScriptedLLM(
-        [
-            Err(AppError("llm_unavailable", "temporary")),
-            _classification({"should_notify": True, "summary": "important"}),
-        ]
-    )
-    monitor = HeartbeatMonitor(bus, ScriptedProbe(["a", "b"]), llm_client=llm)
-
-    await monitor.check()
-    failed = await monitor.check()
-    retried = await monitor.check()
-
-    assert isinstance(failed, Err)
-    assert failed.error.code == "heartbeat_classifier_failed"
-    assert isinstance(retried, Ok)
-    assert retried.value.escalated is True
-    assert len(llm.calls) == 2
-    event = await asyncio.wait_for(bus.next_event(), timeout=1)
-    assert isinstance(event, HeartbeatEvent)
-    assert "+b" in event.diff
-
-
-@pytest.mark.anyio
-async def test_heartbeat_retries_change_after_publish_failure(
-    bus: EventBus, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real_publish = bus.publish
-    calls = 0
-
-    async def flaky_publish(event: Event) -> Result[None, AppError]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return Err(AppError("bus_unavailable", "temporary"))
-        return await real_publish(event)
-
-    monkeypatch.setattr(bus, "publish", flaky_publish)
-    monitor = HeartbeatMonitor(bus, ScriptedProbe(["a", "b"]))
-
-    await monitor.check()
-    failed = await monitor.check()
-    retried = await monitor.check()
-
-    assert isinstance(failed, Err)
-    assert failed.error.code == "bus_unavailable"
-    assert isinstance(retried, Ok)
-    assert retried.value.escalated is True
-    event = await asyncio.wait_for(bus.next_event(), timeout=1)
-    assert isinstance(event, HeartbeatEvent)
-    assert "+b" in event.diff
+    assert await monitor.check_once() is None
+    event = await monitor.check_once()
+    assert event is not None
+    assert event.summary == "after"

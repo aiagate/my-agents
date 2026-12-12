@@ -1,19 +1,23 @@
-"""Value types for Bash sandbox execution."""
-
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Any
 
 
-@dataclass(frozen=True, slots=True)
-class BashOutput:
+@dataclass(frozen=True)
+class BashResult:
     stdout: str
     stderr: str
     exit_code: int
     timed_out: bool
-    elapsed_sec: float
+    duration_ms: int
 
 
-@dataclass(frozen=True, slots=True)
-class SandboxMounts:
-    workspace: Path
-    vault_path: Path | None = None
+@dataclass(frozen=True)
+class CuaAction:
+    task_id: str
+    prompt: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CuaResult:
+    output: str

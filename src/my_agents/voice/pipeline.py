@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
-from my_agents.result import AppError, Err, Ok, Result
 from my_agents.voice.providers import (
     STTProvider,
     TTSAudio,
@@ -31,16 +30,14 @@ class CascadeVoicePipeline:
         stt: STTProvider,
         llm: VoiceLLMProvider,
         tts: TTSProvider,
-        max_utterance_bytes: int = 4 * 1024 * 1024,
     ) -> None:
         self._vad = vad
         self._stt = stt
         self._llm = llm
         self._tts = tts
-        self._max_utterance_bytes = max_utterance_bytes
         self._buffer = bytearray()
         self._in_utterance = False
-        self._task: asyncio.Task[Result[VoiceTurnResult, AppError]] | None = None
+        self._task: asyncio.Task[VoiceTurnResult] | None = None
 
     def set_llm(self, llm: VoiceLLMProvider) -> None:
         self._llm = llm
@@ -54,28 +51,18 @@ class CascadeVoicePipeline:
     def set_vad(self, vad: VADProvider) -> None:
         self._vad = vad
 
-    def feed_chunk(
-        self, pcm_bytes: bytes, sample_rate: int = 16000
-    ) -> Result[bytes | None, AppError]:
+    def feed_chunk(self, pcm_bytes: bytes, sample_rate: int = 16000) -> bytes | None:
+        """Accumulate speech; return the completed utterance when speech ends."""
         if self._vad.is_speech(pcm_bytes, sample_rate):
             self._buffer.extend(pcm_bytes)
             self._in_utterance = True
-            if len(self._buffer) > self._max_utterance_bytes:
-                self._buffer.clear()
-                self._in_utterance = False
-                return Err(
-                    AppError(
-                        "utterance_too_large",
-                        f"Utterance exceeded {self._max_utterance_bytes} bytes",
-                    )
-                )
-            return Ok(None)
+            return None
         if not self._in_utterance:
-            return Ok(None)
+            return None
         self._in_utterance = False
         utterance = bytes(self._buffer)
         self._buffer.clear()
-        return Ok(utterance or None)
+        return utterance or None
 
     def reset_buffer(self) -> None:
         """Drop buffered audio so a barge-in cannot leak into the next turn."""
@@ -91,7 +78,7 @@ class CascadeVoicePipeline:
         stt: STTProvider | None = None,
         llm: VoiceLLMProvider | None = None,
         tts: TTSProvider | None = None,
-    ) -> Result[VoiceTurnResult, AppError]:
+    ) -> VoiceTurnResult:
         self.cancel_current()
         # Resolve before create_task so the whole turn uses the accepted providers.
         task = asyncio.create_task(
@@ -127,22 +114,11 @@ class CascadeVoicePipeline:
         stt: STTProvider,
         llm: VoiceLLMProvider,
         tts: TTSProvider,
-    ) -> Result[VoiceTurnResult, AppError]:
-        transcript = await stt.transcribe(pcm_bytes, sample_rate)
-        if isinstance(transcript, Err):
-            return transcript
-        text = transcript.value.strip()
+    ) -> VoiceTurnResult:
+        text = (await stt.transcribe(pcm_bytes, sample_rate)).strip()
         if not text:
-            return Err(AppError("empty_transcript", "STT returned an empty transcript"))
+            raise ValueError("STT returned an empty transcript")
 
         reply = await llm.generate(text, history)
-        if isinstance(reply, Err):
-            return reply
-
-        audio = await tts.synthesize(reply.value)
-        if isinstance(audio, Err):
-            return audio
-
-        return Ok(
-            VoiceTurnResult(transcript=text, reply_text=reply.value, audio=audio.value)
-        )
+        audio = await tts.synthesize(reply)
+        return VoiceTurnResult(transcript=text, reply_text=reply, audio=audio)

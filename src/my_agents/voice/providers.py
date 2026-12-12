@@ -10,17 +10,16 @@ from array import array
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 
 import httpx
 
 from my_agents.config import Settings
 from my_agents.llm import LLMClient
-from my_agents.result import AppError, Err, Ok, Result
 
-type AudioFormat = Literal["pcm16", "wav", "mp3"]
+type AudioFormat = str
 
-_FORMAT_BY_CONTENT_TYPE: dict[str, AudioFormat] = {
+_FORMAT_BY_CONTENT_TYPE: dict[str, str] = {
     "audio/wav": "wav",
     "audio/x-wav": "wav",
     "audio/wave": "wav",
@@ -34,7 +33,7 @@ _FORMAT_BY_CONTENT_TYPE: dict[str, AudioFormat] = {
 class TTSAudio:
     audio_bytes: bytes
     sample_rate: int = 24000
-    audio_format: AudioFormat = "pcm16"
+    audio_format: str = "pcm16"
 
 
 class VADProvider(Protocol):
@@ -42,19 +41,17 @@ class VADProvider(Protocol):
 
 
 class STTProvider(Protocol):
-    async def transcribe(
-        self, audio_bytes: bytes, sample_rate: int = 16000
-    ) -> Result[str, AppError]: ...
+    async def transcribe(self, audio_bytes: bytes, sample_rate: int = 16000) -> str: ...
 
 
 class VoiceLLMProvider(Protocol):
     async def generate(
         self, user_text: str, history: list[dict[str, Any]] | None = None
-    ) -> Result[str, AppError]: ...
+    ) -> str: ...
 
 
 class TTSProvider(Protocol):
-    async def synthesize(self, text: str) -> Result[TTSAudio, AppError]: ...
+    async def synthesize(self, text: str) -> TTSAudio: ...
 
 
 def _rms_level(pcm_bytes: bytes) -> float:
@@ -76,6 +73,21 @@ class EnergyVAD:
         self._hangover_chunks = max(hangover_chunks, 0)
         self._silent_chunks = 0
         self._in_speech = False
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "EnergyVAD":
+        return cls(
+            threshold_rms=settings.voice_vad_threshold_rms,
+            hangover_chunks=settings.voice_vad_hangover_chunks,
+        )
+
+    @property
+    def threshold_rms(self) -> float:
+        return self._threshold_rms
+
+    @property
+    def hangover_chunks(self) -> int:
+        return self._hangover_chunks
 
     def is_speech(self, pcm_bytes: bytes, sample_rate: int = 16000) -> bool:
         if _rms_level(pcm_bytes) >= self._threshold_rms:
@@ -100,36 +112,6 @@ async def _open_client(
         return
     async with httpx.AsyncClient(timeout=timeout_sec) as client:
         yield client
-
-
-async def _read_error_snippet(response: httpx.Response, limit: int = 500) -> str:
-    """Read at most ``limit`` bytes of a non-2xx body, then stop the stream."""
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in response.aiter_bytes():
-        chunks.append(chunk[: limit - total])
-        total += len(chunk)
-        if total >= limit:
-            break
-    return b"".join(chunks).decode("utf-8", "replace")
-
-
-async def _read_limited(
-    response: httpx.Response, max_bytes: int
-) -> Result[bytes, AppError]:
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in response.aiter_bytes():
-        total += len(chunk)
-        if total > max_bytes:
-            return Err(
-                AppError(
-                    "tts_too_large",
-                    f"TTS audio exceeded {max_bytes} bytes",
-                )
-            )
-        chunks.append(chunk)
-    return Ok(b"".join(chunks))
 
 
 def _wrap_pcm_as_wav(pcm_bytes: bytes, sample_rate: int) -> bytes:
@@ -161,57 +143,50 @@ class OpenAICompatibleSTT:
         self._http_client = http_client
         self._timeout_sec = timeout_sec
 
-    async def transcribe(
-        self, audio_bytes: bytes, sample_rate: int = 16000
-    ) -> Result[str, AppError]:
+    async def transcribe(self, audio_bytes: bytes, sample_rate: int = 16000) -> str:
         if not self._base_url.strip():
-            return Err(AppError("stt_not_configured", "STT base URL is not set"))
+            raise ValueError("STT base URL is not set")
         if not self._model.strip():
-            return Err(AppError("stt_not_configured", "STT model is not set"))
+            raise ValueError("STT model is not set")
         if not audio_bytes:
-            return Err(AppError("stt_empty_audio", "No audio to transcribe"))
+            raise ValueError("No audio to transcribe")
 
         url = f"{self._base_url.rstrip('/')}/audio/transcriptions"
         files = {"file": ("audio.wav", _wrap_pcm_as_wav(audio_bytes, sample_rate))}
         data = {"model": self._model}
         try:
             async with _open_client(self._http_client, self._timeout_sec) as client:
-                async with client.stream(
-                    "POST", url, data=data, files=files, headers=self._headers()
-                ) as response:
-                    if response.status_code >= 400:
-                        return Err(
-                            AppError(
-                                "stt_http_error",
-                                f"STT returned HTTP {response.status_code}",
-                                await _read_error_snippet(response, 500),
-                            )
-                        )
-                    body = await response.aread()
-        except httpx.TimeoutException:
-            return Err(AppError("stt_timeout", "STT request timed out"))
+                response = await client.post(
+                    url, data=data, files=files, headers=self._headers()
+                )
+        except httpx.TimeoutException as exc:
+            raise TimeoutError("STT request timed out") from exc
+        except httpx.InvalidURL as exc:
+            raise ValueError(f"STT URL is not valid: {url}") from exc
         except httpx.HTTPError as exc:
-            return Err(AppError("stt_transport_error", "STT request failed", str(exc)))
-        except ValueError as exc:
-            return Err(AppError("stt_invalid_url", "STT URL is not valid", str(exc)))
+            raise RuntimeError(f"STT request failed: {exc}") from exc
 
-        try:
-            payload = json.loads(body)
-        except ValueError as exc:
-            return Err(
-                AppError("stt_invalid_json", "STT response was not JSON", str(exc))
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"STT returned HTTP {response.status_code}: {response.text}"
             )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ValueError(
+                f"STT response was not JSON: {response.text}"
+            ) from exc
         text = payload.get("text") if isinstance(payload, dict) else None
         if not isinstance(text, str):
-            return Err(AppError("stt_invalid_response", "STT response has no text"))
-        return Ok(text.strip())
+            raise ValueError("STT response has no text")
+        return text.strip()
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
 
 
 class OpenAICompatibleTTS:
-    """OpenAI-compatible /audio/speech client that rejects oversized audio."""
+    """OpenAI-compatible /audio/speech client."""
 
     def __init__(
         self,
@@ -223,7 +198,7 @@ class OpenAICompatibleTTS:
         voice: str = "",
         http_client: httpx.AsyncClient | None = None,
         timeout_sec: float = 60.0,
-        max_audio_bytes: int = 16 * 1024 * 1024,
+        response_format: str = "pcm",
     ) -> None:
         self._base_url = base_url or (settings.llm_base_url if settings else "")
         self._api_key = api_key or (settings.llm_api_key if settings else "")
@@ -231,47 +206,40 @@ class OpenAICompatibleTTS:
         self._voice = voice or (settings.voice_tts_voice if settings else "")
         self._http_client = http_client
         self._timeout_sec = timeout_sec
-        self._max_audio_bytes = max_audio_bytes
+        self._response_format = response_format
 
-    async def synthesize(self, text: str) -> Result[TTSAudio, AppError]:
+    async def synthesize(self, text: str) -> TTSAudio:
         if not self._base_url.strip():
-            return Err(AppError("tts_not_configured", "TTS base URL is not set"))
+            raise ValueError("TTS base URL is not set")
         if not self._model.strip():
-            return Err(AppError("tts_not_configured", "TTS model is not set"))
+            raise ValueError("TTS model is not set")
         if not text.strip():
-            return Err(AppError("tts_empty_text", "No text to synthesize"))
+            raise ValueError("No text to synthesize")
 
         url = f"{self._base_url.rstrip('/')}/audio/speech"
         payload = {
             "model": self._model,
             "voice": self._voice,
             "input": text,
-            "response_format": "pcm",
+            "response_format": self._response_format,
         }
         try:
             async with _open_client(self._http_client, self._timeout_sec) as client:
-                async with client.stream(
-                    "POST", url, json=payload, headers=self._headers()
-                ) as response:
-                    if response.status_code >= 400:
-                        return Err(
-                            AppError(
-                                "tts_http_error",
-                                f"TTS returned HTTP {response.status_code}",
-                                await _read_error_snippet(response, 500),
-                            )
-                        )
-                    audio = await _read_limited(response, self._max_audio_bytes)
-        except httpx.TimeoutException:
-            return Err(AppError("tts_timeout", "TTS request timed out"))
+                response = await client.post(
+                    url, json=payload, headers=self._headers()
+                )
+        except httpx.TimeoutException as exc:
+            raise TimeoutError("TTS request timed out") from exc
+        except httpx.InvalidURL as exc:
+            raise ValueError(f"TTS URL is not valid: {url}") from exc
         except httpx.HTTPError as exc:
-            return Err(AppError("tts_transport_error", "TTS request failed", str(exc)))
-        except ValueError as exc:
-            return Err(AppError("tts_invalid_url", "TTS URL is not valid", str(exc)))
+            raise RuntimeError(f"TTS request failed: {exc}") from exc
 
-        if isinstance(audio, Err):
-            return Err(audio.error)
-        return Ok(TTSAudio(audio.value))
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"TTS returned HTTP {response.status_code}: {response.text}"
+            )
+        return TTSAudio(response.content, audio_format=self._response_format)
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
@@ -290,7 +258,6 @@ class HttpJsonTTS:
         headers: dict[str, str] | None = None,
         http_client: httpx.AsyncClient | None = None,
         timeout_sec: float = 60.0,
-        max_audio_bytes: int = 16 * 1024 * 1024,
     ) -> None:
         self._url = url
         self._text_field = text_field
@@ -299,70 +266,52 @@ class HttpJsonTTS:
         self._headers = headers or {}
         self._http_client = http_client
         self._timeout_sec = timeout_sec
-        self._max_audio_bytes = max_audio_bytes
 
-    async def synthesize(self, text: str) -> Result[TTSAudio, AppError]:
+    async def synthesize(self, text: str) -> TTSAudio:
         if not self._url.strip():
-            return Err(AppError("tts_not_configured", "TTS URL is not set"))
+            raise ValueError("TTS URL is not set")
         payload = {**self._template, self._text_field: text}
         try:
             async with _open_client(self._http_client, self._timeout_sec) as client:
-                async with client.stream(
-                    "POST", self._url, json=payload, headers=self._headers
-                ) as response:
-                    if response.status_code >= 400:
-                        return Err(
-                            AppError(
-                                "tts_http_error",
-                                f"TTS returned HTTP {response.status_code}",
-                                await _read_error_snippet(response, 500),
-                            )
-                        )
-                    content_type = (
-                        response.headers.get("content-type", "")
-                        .split(";")[0]
-                        .strip()
-                        .lower()
-                    )
-                    body = await _read_limited(response, self._max_audio_bytes)
-        except httpx.TimeoutException:
-            return Err(AppError("tts_timeout", "TTS request timed out"))
+                response = await client.post(
+                    self._url, json=payload, headers=self._headers
+                )
+        except httpx.TimeoutException as exc:
+            raise TimeoutError("TTS request timed out") from exc
+        except httpx.InvalidURL as exc:
+            raise ValueError(f"TTS URL is not valid: {self._url}") from exc
         except httpx.HTTPError as exc:
-            return Err(AppError("tts_transport_error", "TTS request failed", str(exc)))
-        except ValueError as exc:
-            return Err(AppError("tts_invalid_url", "TTS URL is not valid", str(exc)))
+            raise RuntimeError(f"TTS request failed: {exc}") from exc
 
-        if isinstance(body, Err):
-            return Err(body.error)
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"TTS returned HTTP {response.status_code}: {response.text}"
+            )
+        content_type = (
+            response.headers.get("content-type", "").split(";")[0].strip().lower()
+        )
+        body = response.content
         if content_type == "application/json":
-            return _decode_json_audio(body.value, self._audio_key)
+            return _decode_json_audio(body, self._audio_key)
         audio_format = _FORMAT_BY_CONTENT_TYPE.get(content_type, "pcm16")
-        return Ok(TTSAudio(body.value, audio_format=audio_format))
+        return TTSAudio(body, audio_format=audio_format)
 
 
-def _decode_json_audio(raw: bytes, audio_key: str) -> Result[TTSAudio, AppError]:
+def _decode_json_audio(raw: bytes, audio_key: str) -> TTSAudio:
     try:
         payload = json.loads(raw)
     except ValueError as exc:
-        return Err(AppError("tts_invalid_json", "TTS response was not JSON", str(exc)))
+        raise ValueError(f"TTS response was not JSON: {raw!r}") from exc
     encoded = payload.get(audio_key) if isinstance(payload, dict) else None
     if not isinstance(encoded, str) or not encoded:
-        return Err(
-            AppError(
-                "tts_invalid_response", f"TTS JSON response has no {audio_key!r} field"
-            )
-        )
+        raise ValueError(f"TTS JSON response has no {audio_key!r} field")
     try:
         audio_bytes = base64.b64decode(encoded, validate=True)
     except ValueError as exc:
-        return Err(
-            AppError("tts_invalid_response", "TTS audio is not valid base64", str(exc))
-        )
+        raise ValueError(f"TTS audio is not valid base64: {exc}") from exc
     raw_format = payload.get("format") if isinstance(payload, dict) else None
-    audio_format: AudioFormat = (
-        raw_format if raw_format in ("pcm16", "wav", "mp3") else "wav"
-    )
-    return Ok(TTSAudio(audio_bytes, audio_format=audio_format))
+    audio_format = raw_format if isinstance(raw_format, str) and raw_format else "wav"
+    return TTSAudio(audio_bytes, audio_format=audio_format)
 
 
 class ChatClientVoiceLLM:
@@ -377,25 +326,14 @@ class ChatClientVoiceLLM:
 
     async def generate(
         self, user_text: str, history: list[dict[str, Any]] | None = None
-    ) -> Result[str, AppError]:
+    ) -> str:
         messages: list[dict[str, Any]] = []
         if self._system_prompt:
             messages.append({"role": "system", "content": self._system_prompt})
         messages.extend(history or [])
         messages.append({"role": "user", "content": user_text})
-        result = await self._llm_client.chat(messages, model=self._model or None)
-        if isinstance(result, Err):
-            return Err(result.error)
-        return Ok(result.value.content)
-
-
-def _lookup[T](providers: dict[str, T], name: str) -> Result[T, AppError]:
-    provider = providers.get(name)
-    if provider is None:
-        return Err(
-            AppError("provider_not_found", f"Provider {name!r} is not registered")
-        )
-    return Ok(provider)
+        response = await self._llm_client.chat(messages, model=self._model or None)
+        return response.content
 
 
 class VoiceProviderRegistry:
@@ -410,8 +348,8 @@ class VoiceProviderRegistry:
     def register_llm(self, name: str, provider: VoiceLLMProvider) -> None:
         self._llms[name] = provider
 
-    def get_llm(self, name: str) -> Result[VoiceLLMProvider, AppError]:
-        return _lookup(self._llms, name)
+    def get_llm(self, name: str) -> VoiceLLMProvider:
+        return _lookup(self._llms, name, "llm")
 
     def list_llms(self) -> list[str]:
         return sorted(self._llms)
@@ -419,8 +357,8 @@ class VoiceProviderRegistry:
     def register_tts(self, name: str, provider: TTSProvider) -> None:
         self._tts[name] = provider
 
-    def get_tts(self, name: str) -> Result[TTSProvider, AppError]:
-        return _lookup(self._tts, name)
+    def get_tts(self, name: str) -> TTSProvider:
+        return _lookup(self._tts, name, "tts")
 
     def list_tts(self) -> list[str]:
         return sorted(self._tts)
@@ -428,8 +366,8 @@ class VoiceProviderRegistry:
     def register_stt(self, name: str, provider: STTProvider) -> None:
         self._stt[name] = provider
 
-    def get_stt(self, name: str) -> Result[STTProvider, AppError]:
-        return _lookup(self._stt, name)
+    def get_stt(self, name: str) -> STTProvider:
+        return _lookup(self._stt, name, "stt")
 
     def list_stt(self) -> list[str]:
         return sorted(self._stt)
@@ -437,8 +375,15 @@ class VoiceProviderRegistry:
     def register_vad(self, name: str, provider: VADProvider) -> None:
         self._vad[name] = provider
 
-    def get_vad(self, name: str) -> Result[VADProvider, AppError]:
-        return _lookup(self._vad, name)
+    def get_vad(self, name: str) -> VADProvider:
+        return _lookup(self._vad, name, "vad")
 
     def list_vad(self) -> list[str]:
         return sorted(self._vad)
+
+
+def _lookup[T](providers: dict[str, T], name: str, kind: str) -> T:
+    try:
+        return providers[name]
+    except KeyError:
+        raise KeyError(f"{kind} provider {name!r} is not registered") from None
