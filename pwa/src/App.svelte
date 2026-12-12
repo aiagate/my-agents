@@ -1,0 +1,410 @@
+<script lang="ts">
+  import AssistantMarkdown from "./AssistantMarkdown.svelte";
+  import { onMount } from "svelte";
+  import {
+    randomUUID,
+    type AgentSubscriber,
+    type Message,
+    type RunAgentParameters,
+    type ToolMessage,
+  } from "@ag-ui/client";
+  import {
+    THREAD_ID,
+    type SessionState,
+    subscribeSession,
+    resumeApproval,
+    readAttachments,
+    ACCEPTED_MEDIA,
+    ServerHistoryHttpAgent,
+    extractToolResults,
+  } from "./agui";
+
+  const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
+
+  interface BeforeInstallPromptEvent extends Event {
+    prompt(): Promise<void>;
+    userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+  }
+
+  function renderMessageText(content: Message["content"]): string {
+    if (typeof content === "string") {
+      return content;
+    }
+    if (!Array.isArray(content)) {
+      return "";
+    }
+    return content
+      .map((part) => (part.type === "text" ? part.text : `[${part.type}]`))
+      .join("\n");
+  }
+
+  function formatToolArgs(name: string, rawArgs: string): string {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) {
+      return "";
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (name === "execute_bash" && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (typeof record.command === "string") {
+          const timeout = typeof record.timeout_sec === "number" ? ` (timeout: ${record.timeout_sec}s)` : "";
+          return `$ ${record.command}${timeout}`;
+        }
+      }
+      return JSON.stringify(parsed, null, 2);
+    } catch {
+      return trimmed;
+    }
+  }
+
+  function formatToolOutput(name: string, result: ToolMessage): string {
+    const text = renderMessageText(result.content);
+    if (name !== "execute_bash") {
+      return text;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        const parts: string[] = [];
+        if (typeof rec.stdout === "string" && rec.stdout) {
+          parts.push(rec.stdout.trimEnd());
+        }
+        if (typeof rec.stderr === "string" && rec.stderr) {
+          parts.push(`[stderr]\n${rec.stderr.trimEnd()}`);
+        }
+        if (typeof rec.exit_code === "number") {
+          const timedOut = rec.timed_out === true ? " (timed out)" : "";
+          parts.push(`exit ${rec.exit_code}${timedOut}`);
+        }
+        if (parts.length > 0) {
+          return parts.join("\n");
+        }
+      }
+    } catch {
+      // Fallback to raw output.
+    }
+    return text;
+  }
+
+  let session = $state.raw<SessionState>({ busy: false, interrupts: [], subagents: [] });
+  const approvals = $derived(session.interrupts.filter((item) => item.reason === "approval"));
+  let progress = $state("");
+  let connected = $state(false);
+  let attachments = $state.raw<Awaited<ReturnType<typeof readAttachments>>>([]);
+  let reading = $state(false);
+  let fileRef: HTMLInputElement;
+  let subscription: ReturnType<typeof subscribeSession>;
+  let responding = $state(false);
+  let messages = $state.raw<Message[]>([]);
+  let input = $state("");
+  let streamingId = $state<string | null>(null);
+  let isRunning = $state(false);
+  let isHydrating = $state(true);
+  let errorText = $state<string | null>(null);
+  let installPrompt = $state<BeforeInstallPromptEvent | null>(null);
+
+  const agent = new ServerHistoryHttpAgent({ url: AG_UI_URL, threadId: THREAD_ID });
+  const blocked = $derived(isRunning || isHydrating || !connected || session.busy || approvals.length > 0 || reading);
+  let bottomRef: HTMLDivElement;
+
+  onMount(() => {
+    const onBeforeInstallPrompt = (event: Event) => {
+      event.preventDefault();
+      installPrompt = event as BeforeInstallPromptEvent;
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstallPrompt);
+    };
+  });
+
+  onMount(() => {
+    const subscriber: AgentSubscriber = {
+      onMessagesChanged: ({ messages: nextMessages }) => {
+        messages = [...nextMessages];
+      },
+      onRunErrorEvent: ({ event }) => {
+        errorText = event.message || "エージェント実行エラーが発生しました";
+      },
+      onRunFailed: ({ error }) => {
+        if (error.name !== "AbortError") {
+          errorText = error.message || "通信エラーが発生しました";
+        }
+      },
+      onStepStartedEvent: ({ event }) => {
+        progress = event.stepName === "foreground" ? "応答を準備中" : event.stepName;
+      },
+      onStepFinishedEvent: () => { progress = ""; },
+      onActivitySnapshotEvent: ({ event }) => {
+        if (event.activityType !== "progress") return;
+        const { status, tool } = event.content;
+        progress = status === "tool" ? `${tool} を実行中` : status === "thinking" ? "考えています…" : "";
+      },
+      onTextMessageStartEvent: ({ event }) => {
+        streamingId = event.messageId;
+        progress = "応答を受信中";
+      },
+      onTextMessageEndEvent: () => { streamingId = null; },
+      onRunFinishedEvent: (result) => {
+        if (result.outcome === "interrupt") {
+          session = { ...session, interrupts: result.interrupts };
+        }
+      },
+    };
+    const { unsubscribe } = agent.subscribe(subscriber);
+    const live = subscribeSession(AG_UI_URL, agent, {
+      state: (state) => { session = state; },
+      connected: (ready) => {
+        connected = ready;
+        if (ready) isHydrating = false;
+      },
+      error: (message) => { errorText = message; },
+    });
+    subscription = live;
+
+    return () => {
+      live.close();
+      unsubscribe();
+      agent.abortRun();
+    };
+  });
+
+  $effect(() => {
+    messages;
+    isRunning;
+    approvals.length;
+    bottomRef.scrollIntoView({ behavior: "smooth" });
+  });
+
+  const toolResults = $derived(extractToolResults(messages));
+
+  const executeRun = async (parameters?: RunAgentParameters) => {
+    const live = subscription;
+    if (!live || isRunning) return;
+    live.begin();
+    errorText = null;
+    isRunning = true;
+    try {
+      await agent.runAgent(parameters);
+    } catch (err: unknown) {
+      if (!(err instanceof DOMException && err.name === "AbortError")) {
+        errorText = err instanceof Error ? err.message : "リクエストに失敗しました";
+      }
+    } finally {
+      progress = "";
+      isRunning = false;
+      streamingId = null;
+      live.finish();
+    }
+  };
+
+  const handleSubmit = async (event: SubmitEvent) => {
+    event.preventDefault();
+    const trimmed = input.trim();
+    if ((!trimmed && !attachments.length) || blocked) return;
+    agent.addMessage({
+      id: randomUUID(),
+      role: "user",
+      content: attachments.length
+        ? [...(trimmed ? [{ type: "text" as const, text: trimmed }] : []), ...attachments]
+        : trimmed,
+    });
+    input = "";
+    attachments = [];
+    messages = [...agent.messages];
+    await executeRun();
+  };
+
+  const handleDecision = async (id: string, approved: boolean) => {
+    responding = true;
+    try {
+      const decision = resumeApproval(id, approved);
+      if (isRunning || agent.pendingInterrupts.some((item) => item.id !== id)) {
+        // An independent approval must not consume this client's pending interrupt.
+        const responder = new ServerHistoryHttpAgent({ url: AG_UI_URL, threadId: THREAD_ID });
+        await responder.runAgent(decision);
+      } else {
+        await executeRun(decision);
+      }
+    } catch (error) {
+      if (error instanceof Error) errorText = error.message;
+    } finally {
+      responding = false;
+    }
+  };
+
+  const selectAttachments = async (files: File[]) => {
+    if (!files.length) return;
+    reading = true;
+    try {
+      attachments = await readAttachments(files);
+      errorText = null;
+    } catch (error) {
+      if (error instanceof Error) errorText = error.message;
+    } finally {
+      reading = false;
+    }
+  };
+
+  const handleInstall = async () => {
+    if (!installPrompt) {
+      return;
+    }
+    await installPrompt.prompt();
+    await installPrompt.userChoice;
+    installPrompt = null;
+  };
+</script>
+
+<div class="app">
+  <header class="header">
+    <div class="header-title">
+      <h1>my-agents</h1>
+      {#if isRunning || session.busy}
+        <span class="status-dot" role="img" aria-label="実行中"></span>
+      {/if}
+      {#if !connected}
+        <span class="session-status" role="status">接続中…</span>
+      {/if}
+    </div>
+    <div class="header-actions">
+      {#if installPrompt}
+        <button type="button" class="btn btn-primary" onclick={handleInstall}>インストール</button>
+      {/if}
+    </div>
+  </header>
+
+  {#if errorText}
+    <div class="error-banner" role="alert">
+      <span>{errorText}</span>
+      <button type="button" class="error-close" aria-label="エラーを閉じる" onclick={() => errorText = null}>×</button>
+    </div>
+  {/if}
+
+  <main class="messages">
+    {#if isHydrating}
+      <div class="empty-state">履歴を読み込んでいます…</div>
+    {:else if messages.length === 0}
+      <div class="empty-state">メッセージを送って会話を開始してください。</div>
+    {:else}
+      {#each messages as message (message.id)}
+        {#if message.role === "user"}
+          <div class="msg-row">
+            <div class="bubble bubble-user">
+              {#if typeof message.content === "string"}
+                {message.content}
+              {:else}
+                {#each message.content as part}
+                  {#if part.type === "text"}
+                    {part.text}
+                  {:else if (part.type === "image" || part.type === "audio") && part.source.type === "data"}
+                    {@const src = `data:${part.source.mimeType};base64,${part.source.value}`}
+                    {#if part.type === "image"}
+                      <img {src} alt="添付画像" loading="lazy" />
+                    {:else}
+                      <audio {src} controls preload="none"></audio>
+                    {/if}
+                  {:else}
+                    [{part.type}]
+                  {/if}
+                {/each}
+              {/if}
+            </div>
+          </div>
+        {:else if message.role === "assistant"}
+          {@const text = renderMessageText(message.content)}
+          {@const calls = message.toolCalls ?? []}
+          {#if text.trim() || calls.length}
+            <div class="msg-row">
+              {#if text.trim()}
+                <AssistantMarkdown {text} streaming={message.id === streamingId} />
+              {/if}
+              {#each calls as call (call.id)}
+                {@const result = toolResults.get(call.id)}
+                {@const args = formatToolArgs(call.function.name, call.function.arguments)}
+                <div class="tool-card">
+                  <div class="tool-header">
+                    <span class="tool-name">{call.function.name}</span>
+                    <span class="tool-status" class:tool-status-done={!!result}>{result ? "完了" : "実行中"}</span>
+                  </div>
+                  {#if args}<pre class="tool-pre">{args}</pre>{/if}
+                  {#if result}
+                    <details class="tool-details">
+                      <summary>結果を表示</summary>
+                      <pre class="tool-pre">{formatToolOutput(call.function.name, result) || "(empty)"}</pre>
+                    </details>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {:else if message.role === "reasoning"}
+          {@const text = renderMessageText(message.content)}
+          {#if text.trim()}
+            <div class="tool-card">
+              <details class="tool-details" style="margin-top: 0">
+                <summary>思考プロセス</summary>
+                <pre class="tool-pre">{text}</pre>
+              </details>
+            </div>
+          {/if}
+        {/if}
+      {/each}
+    {/if}
+    {#each approvals as request (request.id)}
+      <div class="approval-card">
+        <div class="approval-label">承認リクエスト {request.metadata?.taskId}</div>
+        <div class="approval-action">{request.message}</div>
+        {#if request.metadata?.detail}<pre class="tool-pre">{request.metadata.detail}</pre>{/if}
+        <button type="button" class="btn btn-primary" disabled={responding || !connected}
+          onclick={() => handleDecision(request.id, true)}>承認</button>
+        <button type="button" class="btn btn-danger" disabled={responding || !connected}
+          onclick={() => handleDecision(request.id, false)}>拒否</button>
+      </div>
+    {/each}
+    <div bind:this={bottomRef}></div>
+  </main>
+
+  <div class="session-status" role="status">
+    {progress || (session.busy && !approvals.length ? "処理中…" : "")}
+    {#if session.subagents.length}
+      <div>サブエージェント実行中 · {session.subagents.map((item) => item.name).join("、")}</div>
+    {/if}
+  </div>
+  {#if attachments.length}
+    <div class="attachments">
+      {#each attachments as part, index}
+        <button class="btn" type="button" onclick={() => attachments = attachments.filter((_, i) => i !== index)}>
+          {part.type === "image" ? "画像" : "音声"} {index + 1} ×
+        </button>
+      {/each}
+    </div>
+  {/if}
+  <form class="composer" onsubmit={handleSubmit}>
+    <input type="file" multiple hidden bind:this={fileRef} accept={ACCEPTED_MEDIA.join(",")}
+      onchange={(event) => {
+        void selectAttachments(Array.from(event.currentTarget.files ?? []));
+        event.currentTarget.value = "";
+      }} />
+    <button class="btn" type="button" onclick={() => fileRef.click()} disabled={blocked}
+      aria-label="画像・音声ファイルを添付" title="画像・音声ファイルを添付">＋</button>
+    <input
+      class="composer-input"
+      bind:value={input}
+      disabled={blocked}
+      placeholder={approvals.length
+        ? "上のリクエストを承認または拒否してください"
+        : isRunning ? "応答を受信中…" : "メッセージを入力"}
+      autocomplete="off"
+    />
+    {#if isRunning}
+      <button type="button" class="btn btn-danger" onclick={() => agent.abortRun()}>停止</button>
+    {:else}
+      <button type="submit" class="btn btn-primary" disabled={blocked || (!input.trim() && !attachments.length)}>
+        送信
+      </button>
+    {/if}
+  </form>
+</div>

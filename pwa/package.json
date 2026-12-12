@@ -5,27 +5,22 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "npm run typecheck && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
     "@ag-ui/client": "^1.0.5",
-    "@streamdown/code": "^2.0.1",
-    "@streamdown/math": "^1.1.0",
-    "@streamdown/mermaid": "^1.0.5",
-    "katex": "^0.19.1",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "streamdown": "^2.8.2",
+    "streamdown-svelte": "^3.0.6",
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^6.0.0",
     "@tailwindcss/vite": "^4.3.5",
-    "@types/react": "^19.1.0",
-    "@types/react-dom": "^19.1.0",
-    "@vitejs/plugin-react": "^4.5.0",
+    "jsdom": "^26.1.0",
+    "svelte": "^5.0.0",
+    "svelte-check": "^4.0.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.8.0",
     "vitest": "^3.2.0"
