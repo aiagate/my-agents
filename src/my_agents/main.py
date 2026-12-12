@@ -20,8 +20,12 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic_ai.models import Model
 
+from my_agents.ag_ui import AgUIService, AgUIThreadStore
 from my_agents.bus import (
     ApprovalRequestEvent,
     ApprovalResponseEvent,
@@ -57,6 +61,7 @@ from my_agents.voice import (
 _LOG = logging.getLogger(__name__)
 
 _VOICE_PROVIDER_KEYS = ("llm_provider", "tts_provider", "stt_provider", "vad_provider")
+_DEFAULT_PWA_DIST = Path(__file__).resolve().parents[2] / "pwa" / "dist"
 
 _INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -927,6 +932,9 @@ def create_app(
     worker_llm: LLMClient | None = None,
     allowed_hosts: set[str] | None = None,
     enable_scheduler: bool = True,
+    ag_ui_model: Model | None = None,
+    ag_ui_store: AgUIThreadStore | None = None,
+    pwa_dist_dir: Path | None = None,
 ) -> FastAPI:
     app_settings = load_settings() if settings is None else settings
     _validate_no_overlap(app_settings.workspace_path, app_settings.obsidian_vault_path)
@@ -938,10 +946,19 @@ def create_app(
     vault = Vault(app_settings.obsidian_vault_path)
     consolidation = DailyConsolidation(Vault(app_settings.obsidian_vault_path, VaultRole.CONSOLIDATION))
     store = HistoryStore(app_settings.workspace_path / "history.json") if history is None else history
+    ag_ui_thread_store = AgUIThreadStore(app_settings.db_path) if ag_ui_store is None else ag_ui_store
     meter = ResourceMeter(
         app_settings.max_context_tokens,
         app_settings.input_cost_per_1m,
         app_settings.output_cost_per_1m,
+    )
+    ag_ui_service = AgUIService(
+        app_settings,
+        bash,
+        vault,
+        ag_ui_thread_store,
+        meter=meter,
+        model=ag_ui_model,
     )
     ws_manager = ConnectionManager()
 
@@ -1214,6 +1231,7 @@ def create_app(
             while voice_tasks:
                 await asyncio.gather(*list(voice_tasks), return_exceptions=True)
                 await asyncio.sleep(0)
+            await ag_ui_service.close()
             await event_bus.close()
 
     app = FastAPI(lifespan=lifespan)
@@ -1234,6 +1252,8 @@ def create_app(
     app.state.active_voice_providers = active_providers
     app.state.history = store
     app.state.meter = meter
+    app.state.ag_ui = ag_ui_service
+    app.state.ag_ui_store = ag_ui_thread_store
 
     @app.middleware("http")
     async def guard_host_origin(request: Request, call_next: Callable[[Request], Any]) -> Any:
@@ -1246,6 +1266,14 @@ def create_app(
             )
         return await call_next(request)
 
+    if app_settings.dev_allow_insecure_host_origin:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+        )
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -1253,6 +1281,18 @@ def create_app(
     @app.get("/")
     async def index() -> HTMLResponse:
         return HTMLResponse(_INDEX_HTML)
+
+    @app.post("/ag-ui")
+    async def ag_ui_endpoint(request: Request) -> Response:
+        return await ag_ui_service.handle_request(request)
+
+    @app.get("/ag-ui/threads/{thread_id}/messages")
+    async def ag_ui_thread_messages(thread_id: str) -> dict[str, Any]:
+        return {"threadId": thread_id, "messages": ag_ui_service.dump_thread_messages(thread_id)}
+
+    @app.delete("/ag-ui/threads/{thread_id}")
+    async def ag_ui_delete_thread(thread_id: str) -> dict[str, Any]:
+        return {"threadId": thread_id, "deleted": ag_ui_thread_store.delete(thread_id)}
 
     @app.get("/api/voice/providers")
     @app.get("/api/voice/config")
@@ -1492,6 +1532,27 @@ def create_app(
         finally:
             pipeline.reset_buffer()
             ws_manager.disconnect(websocket)
+
+    resolved_pwa_dir = _DEFAULT_PWA_DIST if pwa_dist_dir is None else pwa_dist_dir
+    if (resolved_pwa_dir / "index.html").is_file():
+
+        @app.get("/pwa", include_in_schema=False)
+        async def pwa_redirect() -> RedirectResponse:
+            return RedirectResponse(url="/pwa/", status_code=307)
+
+        app.mount("/pwa", StaticFiles(directory=str(resolved_pwa_dir), html=True), name="pwa")
+    else:
+
+        @app.get("/pwa", include_in_schema=False)
+        @app.get("/pwa/", include_in_schema=False)
+        async def pwa_not_built() -> JSONResponse:
+            return JSONResponse(
+                {
+                    "code": "pwa_not_built",
+                    "message": "Build the PWA first: cd pwa && npm install && npm run build",
+                },
+                status_code=503,
+            )
 
     return app
 

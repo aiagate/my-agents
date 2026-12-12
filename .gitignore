@@ -25,3 +25,8 @@ docs/
 
 # macOS
 .DS_Store
+
+# PWA
+pwa/node_modules/
+pwa/dist/
+*.tsbuildinfo
