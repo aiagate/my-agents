@@ -2,9 +2,9 @@
 
 Only the local adapter runs on the host and is not an isolation boundary. The
 container adapters mount the workspace read-write at ``/workspace`` and expose a
-bounded slice of the vault at ``/vault``: ``00_inbox`` and ``01_handoffs`` are
-staged and committed back, non-UTF-8 or unsafe entries are skipped, deletions
-never propagate, and ``10_memory``, ``MEMORY.md``, ``TOOLS.md`` and ``USER.md`` are read-only.
+bounded slice of the vault at ``/vault``: ``00_inbox``, ``01_handoffs`` and
+``USER.md`` are staged and committed back. Non-UTF-8 or unsafe entries are skipped,
+and deletions never propagate. ``10_memory``, ``MEMORY.md`` and ``TOOLS.md`` are read-only.
 """
 
 import asyncio
@@ -31,7 +31,7 @@ _VAULT_MOUNTS: tuple[tuple[str, str, str], ...] = (
     ("10_memory", "/vault/10_memory", "ro"),
     ("MEMORY.md", "/vault/MEMORY.md", "ro"),
     ("TOOLS.md", "/vault/TOOLS.md", "ro"),
-    ("USER.md", "/vault/USER.md", "ro"),
+    ("USER.md", "/vault/USER.md", "rw"),
 )
 
 
@@ -449,12 +449,24 @@ def _commit_staged(
     handoffs_staging: Path | None,
     handoffs: Path | None,
     handoffs_originals: dict[str, bytes],
+    user_staging: Path | None,
+    user: Path | None,
+    user_original: bytes | None,
 ) -> str:
     summary = ""
     if inbox_staging is not None and inbox is not None:
         summary += _commit_inbox_files(inbox_staging, inbox, inbox_originals)
     if handoffs_staging is not None and handoffs is not None:
         summary += _commit_handoffs(handoffs_staging, handoffs, handoffs_originals)
+    if user_staging is not None and user is not None and user_original is not None:
+        data = _read_staged_file(str(user_staging))
+        if data is not None and data != user_original:
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                return summary + "\nUSER.md: skipped (invalid UTF-8)"
+            if _read_staged_file(str(user)) != user_original or not _atomic_write_bytes(user, data):
+                summary += "\nUSER.md: skipped (host file changed or unavailable)"
     return summary
 
 
@@ -489,7 +501,9 @@ class _ContainerSandbox:
     def agent_vault_path(self) -> Path | None:
         return Path("/vault") if self.vault_path is not None else None
 
-    def _mount_specs(self, inbox_mount_path: Path | None, handoffs_mount_path: Path | None) -> list[str]:
+    def _mount_specs(
+        self, inbox_mount_path: Path | None, handoffs_mount_path: Path | None, user_mount_path: Path | None
+    ) -> list[str]:
         """One runtime-agnostic source:target:mode list for `-v`."""
         specs = [f"{self.workspace_path.expanduser().resolve()}:/workspace:rw"]
         vault = self.vault_path
@@ -501,6 +515,8 @@ class _ContainerSandbox:
                 source = inbox_mount_path if inbox_mount_path is not None else None
             elif name == "01_handoffs":
                 source = handoffs_mount_path if handoffs_mount_path is not None else None
+            elif name == "USER.md":
+                source = user_mount_path
             else:
                 source = vault / name
             if source is None:
@@ -520,6 +536,7 @@ class _ContainerSandbox:
         *,
         inbox_mount_path: Path | None,
         handoffs_mount_path: Path | None,
+        user_mount_path: Path | None,
     ) -> list[str]:
         raise NotImplementedError
 
@@ -538,6 +555,9 @@ class _ContainerSandbox:
         handoffs: Path | None = None
         handoffs_staging: Path | None = None
         handoffs_originals: dict[str, bytes] = {}
+        user: Path | None = None
+        user_staging: Path | None = None
+        user_original: bytes | None = None
         try:
             if self.vault_path is not None:
                 inbox = self.vault_path / "00_inbox"
@@ -552,11 +572,18 @@ class _ContainerSandbox:
                         handoffs_staging, handoffs_originals = _stage_regular_files(handoffs, "my-agents-handoffs-")
                     except OSError as exc:
                         raise RuntimeError("failed to stage handoffs") from exc
+                # Apple Container shares permissions for file mounts from the same host directory.
+                user = self.vault_path / "USER.md"
+                user_original = _read_staged_file(str(user))
+                if user_original is not None:
+                    user_staging = Path(tempfile.mkdtemp(prefix="my-agents-user-")) / "USER.md"
+                    user_staging.write_bytes(user_original)
             argv = self._build_exec_argv(
                 command,
                 container_name,
                 inbox_mount_path=inbox_staging,
                 handoffs_mount_path=handoffs_staging,
+                user_mount_path=user_staging,
             )
             started = monotonic()
             spawn = asyncio.create_task(
@@ -600,6 +627,9 @@ class _ContainerSandbox:
                     handoffs_staging,
                     handoffs,
                     handoffs_originals,
+                    user_staging,
+                    user,
+                    user_original,
                 )
                 return BashResult(
                     stdout=_decode(stdout),
@@ -639,6 +669,9 @@ class _ContainerSandbox:
                 handoffs_staging,
                 handoffs,
                 handoffs_originals,
+                user_staging,
+                user,
+                user_original,
             )
             return BashResult(
                 stdout=_decode(stdout),
@@ -648,6 +681,8 @@ class _ContainerSandbox:
                 duration_ms=round((monotonic() - started) * 1000),
             )
         finally:
+            if user_staging is not None:
+                shutil.rmtree(user_staging.parent, ignore_errors=True)
             if inbox_staging is not None:
                 shutil.rmtree(inbox_staging, ignore_errors=True)
             if handoffs_staging is not None:
@@ -668,12 +703,14 @@ class DockerGVisorSandbox(_ContainerSandbox):
         *,
         inbox_mount_path: Path | None,
         handoffs_mount_path: Path | None,
+        user_mount_path: Path | None,
     ) -> list[str]:
         return self.build_docker_command(
             command,
             container_name,
             inbox_mount_path=inbox_mount_path,
             handoffs_mount_path=handoffs_mount_path,
+            user_mount_path=user_mount_path,
         )
 
     def build_docker_command(
@@ -682,6 +719,7 @@ class DockerGVisorSandbox(_ContainerSandbox):
         container_name: str,
         inbox_mount_path: Path | None = None,
         handoffs_mount_path: Path | None = None,
+        user_mount_path: Path | None = None,
     ) -> list[str]:
         # No --network flag: Docker defaults to outbound-capable networking.
         argv = [
@@ -694,7 +732,7 @@ class DockerGVisorSandbox(_ContainerSandbox):
             "--workdir",
             "/workspace",
         ]
-        for spec in self._mount_specs(inbox_mount_path, handoffs_mount_path):
+        for spec in self._mount_specs(inbox_mount_path, handoffs_mount_path, user_mount_path):
             argv.extend(["-v", spec])
         argv.extend([self.docker_image, "bash", "-lc", command])
         return argv
@@ -714,12 +752,14 @@ class AppleContainerSandbox(_ContainerSandbox):
         *,
         inbox_mount_path: Path | None,
         handoffs_mount_path: Path | None,
+        user_mount_path: Path | None,
     ) -> list[str]:
         return self.build_container_command(
             command,
             container_name,
             inbox_mount_path=inbox_mount_path,
             handoffs_mount_path=handoffs_mount_path,
+            user_mount_path=user_mount_path,
         )
 
     def build_container_command(
@@ -728,6 +768,7 @@ class AppleContainerSandbox(_ContainerSandbox):
         container_name: str,
         inbox_mount_path: Path | None = None,
         handoffs_mount_path: Path | None = None,
+        user_mount_path: Path | None = None,
     ) -> list[str]:
         # No --network flag: Apple Container attaches networking by default.
         argv = [
@@ -741,7 +782,7 @@ class AppleContainerSandbox(_ContainerSandbox):
             "--workdir",
             "/workspace",
         ]
-        for spec in self._mount_specs(inbox_mount_path, handoffs_mount_path):
+        for spec in self._mount_specs(inbox_mount_path, handoffs_mount_path, user_mount_path):
             argv.extend(["-v", spec])
         argv.extend([self.docker_image, "bash", "-lc", command])
         return argv

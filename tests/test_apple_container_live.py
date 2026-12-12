@@ -81,6 +81,8 @@ def test_live_vault_boundaries_and_staging(tmp_path: Path) -> None:
     memory_note.write_text("long-term\n", encoding="utf-8")
     index = vault / "MEMORY.md"
     index.write_text("memory\n", encoding="utf-8")
+    user = vault / "USER.md"
+    user.write_text("original\n", encoding="utf-8")
     inbox = vault / "00_inbox"
     (inbox / "existing.md").write_text("original\n", encoding="utf-8")
     (inbox / "deleted.md").write_text("keep\n", encoding="utf-8")
@@ -90,6 +92,7 @@ def test_live_vault_boundaries_and_staging(tmp_path: Path) -> None:
     command = (
         "echo evil > /vault/10_memory/evil.md 2>/dev/null; "
         "rm -f /vault/10_memory/existing.md 2>/dev/null; "
+        "echo updated > /vault/USER.md; "
         "echo hacked > /vault/MEMORY.md 2>/dev/null; "
         "[ -e /vault/99_archive ] && echo leaked:99_archive || echo absent:99_archive; "
         "echo tampered > /vault/00_inbox/existing.md; "
@@ -107,6 +110,7 @@ def test_live_vault_boundaries_and_staging(tmp_path: Path) -> None:
     assert "leaked:99_archive" not in result.stdout
     assert memory_note.read_text(encoding="utf-8") == "long-term\n"
     assert not (vault / "10_memory" / "evil.md").exists()
+    assert user.read_text(encoding="utf-8") == "updated\n"
     assert index.read_text(encoding="utf-8") == "memory\n"
     assert (inbox / "existing.md").read_text(encoding="utf-8") == "tampered\n"
     assert (inbox / "deleted.md").read_text(encoding="utf-8") == "keep\n"

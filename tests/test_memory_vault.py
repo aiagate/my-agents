@@ -70,8 +70,12 @@ def test_prompt_notes_are_selected_before_reading(session: Vault) -> None:
     foreground = {"SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "AGENTS.md"}
     for name in foreground | {"TOOLS.md", "PROACTIVE_PREFERENCES.md"}:
         (session.root / name).write_text(f"content of {name}", encoding="utf-8")
-        with pytest.raises(PermissionError):
-            session.write_note(name, "override")
+        if name == "USER.md":
+            session.write_note(name, "updated")
+            assert session.read_note(name) == "updated"
+        else:
+            with pytest.raises(PermissionError):
+                session.write_note(name, "override")
         with pytest.raises(PermissionError):
             session.delete_note(name)
 

@@ -53,10 +53,12 @@ def build_system_prompt(
     if vault_path is not None:
         vault_label = "/vault" if isolated else str(vault_path)
         lines.append(f"Obsidian Vault: {vault_label}")
-        lines.append(f"Writable Vault paths: {vault_label}/00_inbox/ and {vault_label}/01_handoffs/.")
+        lines.append(
+            f"Writable Vault paths: {vault_label}/00_inbox/, {vault_label}/01_handoffs/, and {vault_label}/USER.md."
+        )
         lines.append(
             f"{vault_label}/10_memory/ and MEMORY.md are aggregation-only (read-only here). "
-            "Consult USER.md and TOOLS.md in the Vault only as needed. Both are read-only."
+            "Consult USER.md and TOOLS.md in the Vault only as needed. TOOLS.md is read-only."
         )
     if foreground:
         lines.append(

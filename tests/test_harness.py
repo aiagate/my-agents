@@ -84,7 +84,7 @@ def test_build_system_prompt(tmp_path: Path) -> None:
     base = build_system_prompt(workspace, vault)
     assert str(workspace) in base
     assert str(vault) in base
-    assert f"Writable Vault paths: {vault}/00_inbox/ and {vault}/01_handoffs/" in base
+    assert f"Writable Vault paths: {vault}/00_inbox/, {vault}/01_handoffs/, and {vault}/USER.md" in base
     assert f"{vault}/10_memory/ and MEMORY.md are aggregation-only" in base
     assert "writable anywhere" not in base
     assert "dispatch_worker" in base
@@ -177,7 +177,7 @@ def test_foreground_and_background_prompts_share_the_same_paths(tmp_path: Path) 
     for prompt in (foreground, background):
         assert "Workspace: /workspace" in prompt
         assert "Obsidian Vault: /vault" in prompt
-        assert "Writable Vault paths: /vault/00_inbox/ and /vault/01_handoffs/" in prompt
+        assert "Writable Vault paths: /vault/00_inbox/, /vault/01_handoffs/, and /vault/USER.md" in prompt
         assert str(tmp_path) not in prompt
 
 

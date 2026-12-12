@@ -137,26 +137,33 @@ def test_apple_container_bounds_vault_mounts(tmp_workspace: Path, tmp_vault: Pat
 
 
 @pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
-def test_vault_note_mounts_are_allowlisted_and_read_only(
+def test_only_user_note_is_writable_among_allowlisted_vault_notes(
     tmp_workspace: Path, tmp_vault: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
 ) -> None:
-    allowed = ("MEMORY.md", "TOOLS.md", "USER.md")
+    allowed = {"MEMORY.md": "ro", "TOOLS.md": "ro", "USER.md": "rw"}
     for name in (*allowed, "SOUL.md", "AGENTS.md", "IDENTITY.md", "PROACTIVE_PREFERENCES.md"):
         (tmp_vault / name).touch()
     sandbox = runtime(tmp_workspace, vault_path=tmp_vault)
 
     def mounts() -> list[str]:
         if isinstance(sandbox, DockerGVisorSandbox):
-            return _mounts(sandbox.build_docker_command("true", "c"))
-        return _mounts(sandbox.build_container_command("true", "c"))
+            return _mounts(sandbox.build_docker_command("true", "c", user_mount_path=tmp_vault / "USER.md"))
+        return _mounts(sandbox.build_container_command("true", "c", user_mount_path=tmp_vault / "USER.md"))
 
     workspace = f"{tmp_workspace.resolve()}:/workspace:rw"
-    assert mounts() == [workspace, *(f"{tmp_vault.resolve()}/{name}:/vault/{name}:ro" for name in allowed)]
+    assert mounts() == [
+        workspace,
+        *(f"{tmp_vault.resolve()}/{name}:/vault/{name}:{mode}" for name, mode in allowed.items()),
+    ]
 
     for name in allowed:
         (tmp_vault / name).unlink()
     (tmp_vault / "TOOLS.md").symlink_to(tmp_vault / "SOUL.md")
-    (tmp_vault / "USER.md").mkdir()
+    user = tmp_vault / "USER.md"
+    user.symlink_to(tmp_vault / "SOUL.md")
+    assert mounts() == [workspace]
+    user.unlink()
+    user.mkdir()
     os.mkfifo(tmp_vault / "MEMORY.md")
     assert mounts() == [workspace]
 
@@ -611,6 +618,32 @@ async def test_handoffs_staging_failure_cleans_inbox(
 
 def _mount_source(argv: list[str], target: str) -> Path:
     return next(Path(mount.split(":")[0]) for mount in _mounts(argv) if mount.endswith(f":{target}"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("concurrent_edit", [False, True])
+async def test_user_note_staging_preserves_concurrent_edits(
+    monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, tmp_vault: Path, concurrent_edit: bool
+) -> None:
+    user = tmp_vault / "USER.md"
+    user.write_text("original", encoding="utf-8")
+
+    async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        source = _mount_source(list(argv), "/vault/USER.md:rw")
+        assert source.parent != user.parent
+        assert source.read_text(encoding="utf-8") == "original"
+        source.write_text("updated", encoding="utf-8")
+        if concurrent_edit:
+            user.write_text("concurrent", encoding="utf-8")
+        return _FakeProc()
+
+    monkeypatch.setattr("my_agents.sandbox.bash.shutil.which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
+    result = await sandbox.execute("true", 5)
+
+    assert user.read_text(encoding="utf-8") == ("concurrent" if concurrent_edit else "updated")
+    assert ("USER.md: skipped" in result.stderr) == concurrent_edit
 
 
 @pytest.mark.anyio

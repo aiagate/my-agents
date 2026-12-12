@@ -133,8 +133,12 @@ class Vault:
         path = self._resolve(rel_path)
         if path == self._root:
             raise ValueError("note path must not be the vault root")
-        if self._role is VaultRole.SESSION and self._top_area(path) not in _SESSION_WRITE_DIRS:
-            raise PermissionError(f"session writes are limited to {', '.join(_SESSION_WRITE_DIRS)}")
+        if (
+            self._role is VaultRole.SESSION
+            and path != self._root / "USER.md"
+            and self._top_area(path) not in _SESSION_WRITE_DIRS
+        ):
+            raise PermissionError(f"session writes are limited to {', '.join(_SESSION_WRITE_DIRS)}, USER.md")
         return self._atomic_write(path, content)
 
     def create_memory_note(self, rel_path: str | Path, content: str) -> Path:
