@@ -27,6 +27,7 @@ class Settings(BaseModel):
     port: int = 8000
     sandbox_mode: SandboxMode = "gvisor"
     docker_image: str = "python:3.13-slim"
+    push_subject: str = ""
     mcp_webhook_secret: str = ""
     # Development escape hatches: each one relaxes exactly one guardrail.
     dev_allow_insecure_host_origin: bool = False

@@ -4,6 +4,7 @@ Run it with ``python -m my_agents.main`` or, without import side effects,
 ``uvicorn my_agents.main:create_app --factory``.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -27,12 +28,14 @@ from my_agents.bus import (
     ApprovalRequestEvent,
     ApprovalResponseEvent,
     EventBus,
+    JobRecord,
 )
 from my_agents.config import Settings, load_settings
 from my_agents.harness import HistoryStore
 from my_agents.llm import LLMClient, OpenAICompatibleLLMClient
 from my_agents.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
+from my_agents.push import Push
 from my_agents.sandbox import ApprovalGate, BashSandbox, CuaRunner, create_bash_sandbox
 from my_agents.sessions import (
     AgentScheduler,
@@ -157,8 +160,12 @@ def create_app(
     consolidation = DailyConsolidation(Vault(app_settings.obsidian_vault_path, VaultRole.CONSOLIDATION))
     store = HistoryStore(app_settings.workspace_path / "history.json") if history is None else history
 
+    push = Push(app_settings.db_path, app_settings.push_subject) if app_settings.push_subject else None
+
     async def notify_approval(event: ApprovalRequestEvent) -> None:
         ag_ui_service.approval_requested(event)
+        if push:
+            push.notify("承認が必要です", event.request_id)
 
     gate = ApprovalGate(event_bus, on_request=notify_approval)
     cua = (
@@ -187,7 +194,13 @@ def create_app(
         session,
         configured=llm is not None or bool(app_settings.llm_base_url.strip() and app_settings.llm_model.strip()),
     )
-    workers.on_status = ag_ui_service.live.worker_status
+
+    def worker_status(job: JobRecord, status: str) -> None:
+        ag_ui_service.live.worker_status(job, status)
+        if push and status in ("completed", "failed"):
+            push.notify("作業が完了しました" if status == "completed" else "作業に失敗しました", job.job_id)
+
+    workers.on_status = worker_status
     mcp_receiver = MCPEventsReceiver(event_bus)
     scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
     monitor = HeartbeatMonitor(event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault)))
@@ -223,6 +236,8 @@ def create_app(
             await session.stop()
             await workers.stop()
             gate.cancel_all()
+            if push:
+                await asyncio.gather(*push.tasks)
             await event_bus.close()
 
     app = FastAPI(lifespan=lifespan)
@@ -257,6 +272,9 @@ def create_app(
             allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
             allow_headers=["*"],
         )
+
+    if push:
+        app.include_router(push.router())
 
     @app.get("/health")
     async def health() -> dict[str, str]:

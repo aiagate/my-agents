@@ -17,6 +17,9 @@ dependencies = [
     "pyyaml",
     "python-dotenv",
     "ag-ui-protocol>=1.0.0,<2",
+    "pywebpush>=2.5.0",
+    "cryptography>=51.0.1",
+    "requests>=2.34.2",
 ]
 
 [dependency-groups]

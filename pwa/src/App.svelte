@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PushSettings from "./PushSettings.svelte";
   import AssistantMarkdown from "./AssistantMarkdown.svelte";
   import { onMount } from "svelte";
   import {
@@ -270,6 +271,7 @@
       {/if}
     </div>
     <div class="header-actions">
+      <PushSettings />
       {#if installPrompt}
         <button type="button" class="btn btn-primary" onclick={handleInstall}>インストール</button>
       {/if}
