@@ -1,3 +1,4 @@
+import { AssistantMarkdown } from "./AssistantMarkdown";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   randomUUID,
@@ -100,6 +101,7 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isRunning, setIsRunning] = useState(false);
+  const [streamingId, setStreamingId] = useState<string | null>(null);
   const [isHydrating, setIsHydrating] = useState(true);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
@@ -155,7 +157,12 @@ export function App() {
         const { status, tool } = event.content;
         setProgress(status === "tool" ? `${tool} を実行中` : status === "thinking" ? "考えています…" : "");
       },
-      onTextMessageStartEvent: () => { if (!cancelled) setProgress("応答を受信中"); },
+      onTextMessageStartEvent: ({ event }) => {
+        if (cancelled) return;
+        setStreamingId(event.messageId);
+        setProgress("応答を受信中");
+      },
+      onTextMessageEndEvent: () => { if (!cancelled) setStreamingId(null); },
       onRunFinishedEvent: (result) => {
         if (!cancelled && result.outcome === "interrupt") {
           setSession((current) => ({ ...current, interrupts: result.interrupts }));
@@ -206,6 +213,7 @@ export function App() {
     } finally {
       setProgress("");
       setIsRunning(false);
+      setStreamingId(null);
       live.finish();
     }
   };
@@ -356,7 +364,7 @@ export function App() {
               }
               return (
                 <div key={message.id} className="msg-row">
-                  {hasText ? <div className="bubble bubble-assistant">{text}</div> : null}
+                  {hasText ? <AssistantMarkdown text={text} streaming={message.id === streamingId} /> : null}
                   {toolCalls.map((call) => renderToolCall(call))}
                 </div>
               );

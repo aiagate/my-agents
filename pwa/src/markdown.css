@@ -1,0 +1,51 @@
+/* Only generate Streamdown utilities. Keep Tailwind's global reset out of the PWA. */
+@layer theme, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "../node_modules/streamdown/dist/*.js";
+
+@theme inline {
+  --color-background: var(--surface);
+  --color-foreground: var(--text);
+  --color-primary: var(--accent-strong);
+  --color-muted: var(--surface-alt);
+  --color-muted-foreground: var(--muted);
+  --color-sidebar: var(--bg);
+  --color-border: var(--border);
+}
+
+.bubble.bubble-assistant {
+  white-space: normal;
+  min-width: 0;
+}
+
+.bubble-assistant :where(p, pre, blockquote, ol, ul, h1, h2, h3, h4, h5, h6) {
+  margin: 0;
+}
+
+.bubble-assistant :where(pre, .katex-display) {
+  overflow-x: auto;
+}
+
+.bubble-assistant :where(th, td) {
+  min-width: 7em;
+  white-space: normal;
+}
+
+.bubble-assistant a {
+  color: var(--accent-strong);
+}
+
+@layer theme {
+  [data-streamdown], [data-streamdown] * {
+    border: 0 solid var(--border);
+  }
+  [data-streamdown] button {
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+  [data-streamdown] table {
+    border-collapse: collapse;
+  }
+}
