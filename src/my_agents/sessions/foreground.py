@@ -13,7 +13,6 @@ from my_agents.bus import (
     McpNotificationEvent,
     ScheduledTaskEvent,
     UserMessageEvent,
-    VoiceUtteranceEvent,
     WorkerCompletedEvent,
 )
 from my_agents.harness import (
@@ -65,11 +64,9 @@ def _bash_registry(sandbox):
     return registry
 
 
-async def _chat(llm, messages, registry, meter=None):
+async def _chat(llm, messages, registry):
     while True:
         reply = await llm.chat(messages, tools=registry.get_tool_specs())
-        if meter is not None:
-            meter.record_usage(reply.prompt_tokens, reply.completion_tokens, reply.total_tokens)
         message = {"role": "assistant", "content": reply.content}
         messages.append(message)
         if not reply.tool_calls:
@@ -100,9 +97,6 @@ class ForegroundSession:
         tool_registry=None,
         worker_manager=None,
         approval_gate=None,
-        meter=None,
-        on_response=None,
-        on_error=None,
     ):
         self.settings, self.bus, self.llm = settings, bus, llm
         self.bash_sandbox = bash_sandbox
@@ -112,20 +106,11 @@ class ForegroundSession:
             worker_manager.register_tools(self.tool_registry)
         if approval_gate is not None:
             _register_approval(self.tool_registry, approval_gate)
-        self.approval_gate, self.meter, self.on_response = approval_gate, meter, on_response
-        self.on_error = on_error
+        self.approval_gate = approval_gate
         self.on_change: Callable[[], None] | None = None
-        self._lock = asyncio.Lock()
         self._consumer = None
         self._handlers = set()
-        # Text and voice turns share one history.json; serialize both paths.
-        self._turn_lock = asyncio.Lock()
-        self._turn_task: asyncio.Task[str] | None = None
-
-    @property
-    def turn_lock(self) -> asyncio.Lock:
-        """The lock a voice turn holds for its load -> LLM -> save cycle."""
-        return self._turn_lock
+        self.turn_lock = asyncio.Lock()
 
     def _notify_change(self) -> None:
         if self.on_change is not None:
@@ -146,49 +131,21 @@ class ForegroundSession:
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
         if synthetic:
             user_message["name"] = "agent_event"
-        await self._turn_lock.acquire()
+        await self.turn_lock.acquire()
         try:
-            # Track only the executing turn: a queued turn is not in progress.
-            task = asyncio.create_task(self._execute_turn(user_message, on_message, on_delta))
-            self._turn_task = task
-            return await task
+            return await self._execute_turn(user_message, on_message, on_delta)
         finally:
-            self._turn_task = None
-            self._turn_lock.release()
+            self.turn_lock.release()
             self._notify_change()
 
-    def interrupt_turn(self) -> None:
-        """Barge-in: stop the in-flight turn; the next one still runs."""
-        task = self._turn_task
-        # A second cancel would abort the cleanup running in the finally.
-        if task is not None and not task.done() and not task.cancelling():
-            task.cancel()
-
-    async def _notify_error(self, code: str, message: str) -> None:
-        if self.on_error is None:
-            return
-        pending = self.on_error(code, message)
-        if inspect.isawaitable(pending):
-            await pending
-
-    async def _history_messages(self, *, report_errors: bool = True) -> list[dict[str, Any]]:
-        """Read history; corruption is reported, never repaired behind the user."""
-        try:
-            history = self.history.load()
-            validate_chat_history(history)
-        except HistoryError as exc:
-            if report_errors:
-                await self._notify_error(exc.code, str(exc))
-            raise
+    def _history_messages(self) -> list[dict[str, Any]]:
+        history = self.history.load()
+        validate_chat_history(history)
         return history
 
-    async def _append_history(self, *messages: dict[str, Any]) -> None:
-        try:
-            self.history.append(*messages)
-            self._notify_change()
-        except HistoryError as exc:
-            await self._notify_error(exc.code, str(exc))
-            raise
+    def _append_history(self, *messages: dict[str, Any]) -> None:
+        self.history.append(*messages)
+        self._notify_change()
 
     async def _execute_turn(
         self,
@@ -213,21 +170,19 @@ class ForegroundSession:
                 else ""
             ),
         )
-        await self._history_messages()
-        await self._append_history(user_message)
+        self._history_messages()
+        self._append_history(user_message)
 
         denied = False
         while True:
             # Reload before every request so the model's own pruning is sent.
-            history = await self._history_messages()
+            history = self._history_messages()
             messages = [{"role": "system", "content": system_prompt}, *history]
             tools = None if denied else self.tool_registry.get_tool_specs()
             if on_delta is not None and "on_delta" in inspect.signature(self.llm.chat).parameters:
                 reply = await self.llm.chat(messages, tools=tools, on_delta=on_delta)
             else:
                 reply = await self.llm.chat(messages, tools=tools)
-            if self.meter is not None:
-                self.meter.record_usage(reply.prompt_tokens, reply.completion_tokens, reply.total_tokens)
 
             if denied and reply.tool_calls:
                 raise PermissionError("tool calls after approval denial")
@@ -242,15 +197,11 @@ class ForegroundSession:
                     }
                     for call in reply.tool_calls
                 ]
-            await self._append_history(assistant_message)
+            self._append_history(assistant_message)
 
             if not reply.tool_calls:
                 if on_message is not None:
                     on_message(assistant_message)
-                if self.on_response is not None:
-                    pending = self.on_response(reply.content)
-                    if inspect.isawaitable(pending):
-                        await pending
                 return reply.content
 
             denied = await self._run_tool_group(assistant_message, reply.tool_calls, on_message)
@@ -281,12 +232,12 @@ class ForegroundSession:
                         denied = approval
                         text = f"{type(exc).__name__}: {exc}"
                 result = {"role": "tool", "tool_call_id": call.id, "content": text}
-                await self._append_history(result)
+                self._append_history(result)
                 written.add(call.id)
                 if on_message is not None:
                     on_message(result)
         except (asyncio.CancelledError, Exception):
-            # Keep history sendable on barge-in or a failed output listener.
+            # Keep history sendable on cancellation or a failed output listener.
             self._complete_interrupted_tool_calls(calls, written)
             raise
         return denied
@@ -350,7 +301,7 @@ class ForegroundSession:
                 if self.approval_gate is not None:
                     self.approval_gate.resolve(event.request_id, event.approved)
                 return None
-            case UserMessageEvent() | VoiceUtteranceEvent():
+            case UserMessageEvent():
                 return await self.run_turn(event.text)
             case ScheduledTaskEvent():
                 text = event.prompt

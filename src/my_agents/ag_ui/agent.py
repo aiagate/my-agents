@@ -110,7 +110,7 @@ class AgUIService:
         for key in [key for key, value in self.paused.items() if value is turn]:
             del self.paused[key]
         if not turn.task.cancelled():
-            turn.task.exception()  # Also retrieve failures after an out-of-band WebSocket decision.
+            turn.task.exception()  # Also retrieve failures after an decision from another client.
 
     async def close(self) -> None:
         self.live.closing = True

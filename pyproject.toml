@@ -16,7 +16,6 @@ dependencies = [
     "sqlalchemy>=2.0",
     "pyyaml",
     "python-dotenv",
-    "websockets",
     "ag-ui-protocol>=1.0.0,<2",
 ]
 

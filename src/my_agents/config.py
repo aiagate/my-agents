@@ -8,7 +8,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 type SandboxMode = Literal["gvisor", "apple_container", "local_dev"]
-type AvatarFormat = str
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -34,18 +33,7 @@ class Settings(BaseModel):
     dev_disposable: bool = False
     dev_no_external_accounts: bool = False
     dev_dummy_vault: bool = False
-    max_context_tokens: int = 128_000
-    input_cost_per_1m: float = 0.0
-    output_cost_per_1m: float = 0.0
     heartbeat_interval_sec: int = 300
-    voice_stt_provider: str = "openai"
-    voice_tts_provider: str = "openai"
-    voice_stt_model: str = "whisper-1"
-    voice_tts_model: str = "tts-1"
-    voice_tts_voice: str = "alloy"
-    voice_avatar_format: str = "vrm"
-    voice_vad_threshold_rms: float = 500.0
-    voice_vad_hangover_chunks: int = 2
 
     @property
     def effective_light_model(self) -> str:

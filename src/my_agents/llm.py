@@ -23,9 +23,6 @@ class ToolCall:
 class LLMResponse:
     content: str
     tool_calls: tuple[ToolCall, ...]
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -63,22 +60,14 @@ class _Choice(BaseModel):
     message: _Message
 
 
-class TokenUsage(BaseModel):
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
-
-
 class _Completion(BaseModel):
     choices: list[_Choice] = Field(min_length=1)
-    usage: TokenUsage | None = None
 
 
 async def _read_stream(response: httpx.Response, on_delta: Callable[[str], None]) -> dict[str, Any]:
     """Forward text immediately, but never execute an unfinished tool request."""
     text: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
-    usage = None
     finished = False
     async for line in response.aiter_lines():
         if not line.startswith("data:"):
@@ -89,8 +78,6 @@ async def _read_stream(response: httpx.Response, on_delta: Callable[[str], None]
         chunk = json.loads(data)
         if "error" in chunk:
             raise RuntimeError("LLM stream returned an error")
-        if chunk.get("usage"):
-            usage = chunk["usage"]
         for choice in chunk["choices"]:
             if choice.get("index", 0) != 0:
                 continue
@@ -114,7 +101,7 @@ async def _read_stream(response: httpx.Response, on_delta: Callable[[str], None]
     if not finished:
         raise RuntimeError("incomplete LLM stream")
     message = {"content": "".join(text), "tool_calls": [calls[i] for i in sorted(calls)]}
-    return {"choices": [{"message": message}], "usage": usage}
+    return {"choices": [{"message": message}]}
 
 
 class OpenAICompatibleLLMClient:
@@ -146,7 +133,7 @@ class OpenAICompatibleLLMClient:
         headers = {"Authorization": f"Bearer {self._settings.llm_api_key}"}
 
         if on_delta is not None:
-            payload.update(stream=True, stream_options={"include_usage": True})
+            payload["stream"] = True
         try:
             async with (
                 nullcontext(self._http_client) if self._http_client is not None else httpx.AsyncClient() as client
@@ -169,15 +156,11 @@ class OpenAICompatibleLLMClient:
             raise RuntimeError(f"LLM request failed: {exc}") from exc
         completion = _Completion.model_validate(raw)
         message = completion.choices[0].message
-        usage = completion.usage or TokenUsage()
         return LLMResponse(
             message.content or "",
             tuple(
                 ToolCall(c.id if c.id is not None else str(i), c.function.name, c.function.arguments)
                 for i, c in enumerate(message.tool_calls or [])
             ),
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.total_tokens,
             raw,
         )

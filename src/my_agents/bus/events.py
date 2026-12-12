@@ -18,11 +18,6 @@ class UserMessageEvent(_Event):
     event_type: Literal["user_message"] = "user_message"
 
 
-class VoiceUtteranceEvent(_Event):
-    text: str
-    event_type: Literal["voice_utterance"] = "voice_utterance"
-
-
 class WorkerCompletedEvent(_Event):
     task_id: str
     kind: str
@@ -69,7 +64,6 @@ class ApprovalResponseEvent(_Event):
 
 type Event = (
     UserMessageEvent
-    | VoiceUtteranceEvent
     | WorkerCompletedEvent
     | McpNotificationEvent
     | ScheduledTaskEvent

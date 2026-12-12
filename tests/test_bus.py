@@ -17,7 +17,6 @@ from my_agents.bus import (
     McpNotificationEvent,
     ScheduledTaskEvent,
     UserMessageEvent,
-    VoiceUtteranceEvent,
     WorkerCompletedEvent,
     deserialize_event,
     serialize_event,
@@ -25,7 +24,6 @@ from my_agents.bus import (
 
 EVENTS: list[Event] = [
     UserMessageEvent(text="hello"),
-    VoiceUtteranceEvent(text="spoken"),
     WorkerCompletedEvent(task_id="t1", kind="bash", status="completed", summary="done", inbox_path="inbox.md"),
     McpNotificationEvent(source="calendar", event_name="created", summary="new", payload={"id": "a"}),
     ScheduledTaskEvent(job_id="j1", prompt="report", payload={"hour": 3}),

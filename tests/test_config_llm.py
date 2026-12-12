@@ -119,7 +119,7 @@ def _settings(**overrides: str) -> Settings:
 
 
 @pytest.mark.anyio
-async def test_chat_returns_text_and_usage() -> None:
+async def test_chat_returns_text() -> None:
     seen: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -138,7 +138,6 @@ async def test_chat_returns_text_and_usage() -> None:
 
     assert response.content == "hello"
     assert response.tool_calls == ()
-    assert (response.prompt_tokens, response.completion_tokens, response.total_tokens) == (3, 4, 7)
     assert seen["url"] == "http://llm.local/v1/chat/completions"
     assert seen["body"] == {"model": "model", "messages": [{"role": "user", "content": "hi"}]}
     assert seen["auth"] == "Bearer "
@@ -183,7 +182,6 @@ async def test_chat_parses_tool_calls_and_model_override() -> None:
         ("call-1", "run", {"cmd": "ls"}),
         ("1", "stop", {}),
     ]
-    assert (response.prompt_tokens, response.completion_tokens, response.total_tokens) == (0, 0, 0)
 
 
 @pytest.mark.anyio
@@ -218,7 +216,7 @@ async def test_chat_error_body_is_not_truncated() -> None:
 
 
 @pytest.mark.anyio
-async def test_stream_emits_text_before_finish_and_assembles_tools_and_usage() -> None:
+async def test_stream_emits_text_before_finish_and_assembles_tools() -> None:
     deltas: list[str] = []
 
     class Stream(httpx.AsyncByteStream):
@@ -237,13 +235,12 @@ async def test_stream_emits_text_before_finish_and_assembles_tools_and_usage() -
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
-        assert payload["stream"] and payload["stream_options"]["include_usage"]
+        assert payload["stream"]
         return httpx.Response(200, headers={"content-type": "text/event-stream; charset=utf-8"}, stream=Stream())
 
     response = await _client(_settings(), httpx.MockTransport(handler)).chat([], on_delta=deltas.append)
     assert deltas == ["hi ", "there"]
     assert response.content == "hi there"
-    assert response.total_tokens == 12
     assert [(call.id, call.name, call.arguments) for call in response.tool_calls] == [
         ("a", "run", {"cmd": "ls"}),
         ("b", "other", {}),

@@ -1,4 +1,4 @@
-"""Phase 2 E2E: HTTP surface, chat/tool loop, workers and schedules."""
+"""Phase 2 E2E: HTTP surface, workers and schedules."""
 
 import time
 from collections.abc import Iterator
@@ -7,10 +7,9 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 
 from my_agents.config import Settings
-from my_agents.llm import LLMResponse, ToolCall
+from my_agents.llm import LLMResponse
 from my_agents.main import create_app
 from my_agents.sandbox import BashSandbox
 
@@ -68,9 +67,9 @@ def _wait_for_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict
 def test_health_and_index(client) -> None:
     test_client, _, _ = client
     assert test_client.get("/health").json() == {"status": "ok"}
-    index = test_client.get("/")
-    assert index.status_code == 200
-    assert "my-agents" in index.text
+    index = test_client.get("/", follow_redirects=False)
+    assert index.status_code == 307
+    assert index.headers["location"] == "/pwa/"
 
 
 def test_unknown_host_and_origin_are_rejected(client) -> None:
@@ -95,38 +94,6 @@ def test_insecure_host_origin_flag_only_relaxes_that_check(tmp_path: Path) -> No
         response = test_client.get("/health", headers={"host": "unexpected.example"})
 
     assert response.status_code == 200
-
-
-def test_ws_rejects_unknown_host(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    app = create_app(settings, llm=FakeLLM(), bash_sandbox=BashSandbox(settings.workspace_path))
-
-    with TestClient(app) as test_client:
-        with pytest.raises(WebSocketDisconnect):
-            with test_client.websocket_connect("/ws", headers={"host": "unexpected.example"}) as ws:
-                ws.receive_json()
-
-
-def test_ws_chat_runs_a_bash_tool(tmp_path: Path) -> None:
-    tool_call = ToolCall("call-1", "execute_bash", {"command": "echo hi > marker.txt", "timeout_sec": 30})
-    llm = FakeLLM([LLMResponse("", (tool_call,)), LLMResponse("tool finished", ())])
-    test_client, _, settings = _make_client(tmp_path, llm)
-    with test_client, test_client.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "user_message", "text": "make a marker"})
-        message = ws.receive_json()
-
-    assert message["type"] == "assistant_message"
-    assert message["text"] == "tool finished"
-    assert (settings.workspace_path / "marker.txt").read_text().strip() == "hi"
-    assert len(llm.calls) == 2
-
-
-def test_ws_rejects_invalid_payload(client) -> None:
-    test_client, _, _ = client
-    with test_client.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "user_message", "text": "   "})
-        message = ws.receive_json()
-    assert message == {"type": "error", "code": "invalid_payload", "message": "text must be a non-empty string"}
 
 
 def test_background_worker_is_submitted_and_listed(client) -> None:

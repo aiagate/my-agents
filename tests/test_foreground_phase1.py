@@ -426,7 +426,7 @@ async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, b
     deltas: list[str] = []
     task = asyncio.create_task(session.run_turn("question", on_delta=deltas.append))
     await asyncio.wait_for(started.wait(), 1)
-    session.interrupt_turn()
+    task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert deltas == ["partial"]

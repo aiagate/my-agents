@@ -1,4 +1,4 @@
-"""Thin harness primitives: tool registry, prompt, history and meter."""
+"""Thin harness primitives: tool registry, prompt, and history."""
 
 import json
 from pathlib import Path
@@ -8,14 +8,12 @@ import pytest
 from my_agents.config import Settings
 from my_agents.harness import (
     HistoryStore,
-    ResourceMeter,
     ToolRegistry,
     bash_tool_spec,
     build_system_prompt,
     parse_bash_arguments,
 )
 from my_agents.harness.prompt import resolve_agent_paths
-from my_agents.llm import TokenUsage
 
 
 class _MountSandbox:
@@ -219,20 +217,3 @@ def test_history_store_lifecycle(tmp_path: Path) -> None:
     store.clear()
     assert store.load() == []
     assert store.path.exists()
-
-
-def test_resource_meter_records_and_formats() -> None:
-    meter = ResourceMeter(max_tokens=1000, input_cost_per_1m=1.0, output_cost_per_1m=2.0)
-
-    meter.record(TokenUsage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500))
-    assert meter.used_tokens == 1500
-    assert meter.total_cost == pytest.approx(0.002)
-
-    meter.record_usage(2000, 0)
-    assert meter.used_tokens == 2000
-    assert meter.total_cost == pytest.approx(0.004)
-
-    text = meter.format(elapsed_sec=1.25)
-    assert "Context: 2000/1000 tokens" in text
-    assert "Cost: $0.0040" in text
-    assert "Elapsed: 1.2s" in text

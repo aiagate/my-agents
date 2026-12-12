@@ -1,4 +1,4 @@
-"""AG-UI and WebSocket clients share the same foreground session."""
+"""AG-UI foreground session and PWA serving."""
 
 import asyncio
 import json
@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from my_agents.config import Settings
 from my_agents.llm import LLMResponse, ToolCall
@@ -41,14 +42,14 @@ def _payload(text: str) -> dict[str, Any]:
     }
 
 
-def test_ag_ui_shares_foreground_history_with_websocket_and_restart(tmp_path: Path) -> None:
+def test_ag_ui_preserves_foreground_history_across_turns_and_restart(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     llm = AsyncMock()
     llm.chat.side_effect = [LLMResponse(text, ()) for text in ("first", "second", "third")]
     app = create_app(settings, llm=llm, enable_scheduler=False)
-    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "user_message", "text": "hello"})
-        assert ws.receive_json()["text"] == "first"
+    with TestClient(app) as client:
+        first = _events(client.post("/ag-ui", json={**_payload("hello"), "runId": "initial"}).text)
+        assert first[-1]["outcome"]["type"] == "success"
         response = client.post("/ag-ui", json=_payload("follow-up"))
         assert response.headers["content-type"].startswith("text/event-stream")
         events = _events(response.text)
@@ -65,9 +66,8 @@ def test_ag_ui_shares_foreground_history_with_websocket_and_restart(tmp_path: Pa
         ]
         assert events[0]["runId"] == events[-1]["runId"] == "run-1"
         assert events[4]["delta"] == "second"
-        assert ws.receive_json()["text"] == "second"
-        ws.send_json({"type": "user_message", "text": "last"})
-        assert ws.receive_json()["text"] == "third"
+        last = _events(client.post("/ag-ui", json={**_payload("last"), "runId": "last"}).text)
+        assert last[-1]["outcome"]["type"] == "success"
 
     contents = ["hello", "first", "follow-up", "second", "last", "third"]
     for index, call in enumerate(llm.chat.await_args_list):
@@ -79,11 +79,11 @@ def test_ag_ui_shares_foreground_history_with_websocket_and_restart(tmp_path: Pa
         assert len({m["id"] for m in messages}) == len(contents)
 
 
-def test_ag_ui_foreground_tools_memory_and_meter(tmp_path: Path) -> None:
+def test_ag_ui_foreground_tools_and_memory(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     llm = AsyncMock()
     command = ToolCall("call-1", "execute_bash", {"command": "echo marker", "timeout_sec": 10})
-    llm.chat.side_effect = [LLMResponse("", (command,)), LLMResponse("done", (), 5, 1), LLMResponse("again", ())]
+    llm.chat.side_effect = [LLMResponse("", (command,)), LLMResponse("done", ()), LLMResponse("again", ())]
     app = create_app(settings, llm=llm, enable_scheduler=False)
     with TestClient(app) as client:
         memory = settings.obsidian_vault_path / "MEMORY.md"
@@ -100,7 +100,6 @@ def test_ag_ui_foreground_tools_memory_and_meter(tmp_path: Path) -> None:
         assert all(event["toolCallId"] == "call-1" for event in tools)
         assert json.loads(tools[3]["content"])["stdout"].strip() == "marker"
         assert events[-1]["outcome"] == {"type": "success"}
-        assert app.state.meter.used_tokens == 6
         messages = client.get("/ag-ui/threads/main/messages").json()["messages"]
         assert messages[1]["toolCalls"][0]["id"] == messages[2]["toolCallId"] == "call-1"
         memory.write_text("Remember: use pytest.")
@@ -325,3 +324,26 @@ async def test_text_delta_delivered_before_turn_finishes(tmp_path: Path) -> None
         assert [event["delta"] for event in rest if event["type"] == "TEXT_MESSAGE_CONTENT"] == [" second"]
         assert rest[-1]["outcome"]["type"] == "success"
         assert app.state.history.load()[-1]["content"] == "first second"
+
+
+@pytest.mark.anyio
+async def test_pending_cua_approval_on_connect_and_denial(tmp_path: Path) -> None:
+    app = create_app(_settings(tmp_path), llm=AsyncMock(), enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        run = asyncio.create_task(app.state.cua_runner.run("t-replay", "step outside", timeout_sec=5))
+        while not app.state.approvals.pending_requests():
+            await asyncio.sleep(0)
+        stream = app.state.ag_ui.live.subscribe()
+        state = (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"]
+        [pending] = state["interrupts"]
+        assert pending["metadata"]["taskId"] == "t-replay"
+        assert pending["message"] == "step outside"
+        entry = {"interruptId": pending["id"], "status": "resolved", "payload": {"approved": False}}
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.post("/ag-ui", json={**_payload(""), "messages": [], "resume": [entry]})
+            assert response.status_code == 200
+        with pytest.raises(PermissionError):
+            await run
+        assert (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"]["interrupts"] == []
+        await stream.aclose()

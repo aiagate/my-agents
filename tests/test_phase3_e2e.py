@@ -104,60 +104,23 @@ def test_cua_approval_via_http_api(client) -> None:
     test_client, app = client
     assert test_client.get("/api/approvals").json() == []
 
-    with test_client.websocket_connect("/ws") as ws:
-        run = test_client.portal.start_task_soon(_run_cua(app, "t-http", "delete a file"))
-        broadcast = ws.receive_json()
-        request_id = broadcast["request_id"]
-        assert broadcast["type"] == "approval_request"
-        assert broadcast["task_id"] == "t-http"
-        assert broadcast["reason"] == ""
+    run = _portal(test_client).start_task_soon(_run_cua(app, "t-http", "delete a file"))
+    request = _wait_for_approval(test_client)
+    request_id = request["request_id"]
+    assert request["type"] == "approval_request"
+    assert request["task_id"] == "t-http"
+    assert request["reason"] == ""
 
-        pending = test_client.get("/api/approvals").json()
-        assert [item["request_id"] for item in pending] == [request_id]
+    pending = test_client.get("/api/approvals").json()
+    assert [item["request_id"] for item in pending] == [request_id]
 
-        response = test_client.post("/api/approvals", json={"request_id": request_id, "approved": True})
-        assert response.status_code == 200
-        assert response.json() == {"request_id": request_id, "approved": True, "resolved": True}
+    response = test_client.post("/api/approvals", json={"request_id": request_id, "approved": True})
+    assert response.status_code == 200
+    assert response.json() == {"request_id": request_id, "approved": True, "resolved": True}
 
-        assert "delete a file" in run.result(timeout=5).output
+    assert "delete a file" in run.result(timeout=5).output
 
     assert test_client.get("/api/approvals").json() == []
-
-
-def test_cua_approval_via_websocket_denies(client) -> None:
-    test_client, app = client
-    with test_client.websocket_connect("/ws") as ws:
-        run = test_client.portal.start_task_soon(_run_cua(app, "t-ws", "format the disk"))
-        request = ws.receive_json()
-        ws.send_json(
-            {"type": "approval_response", "request_id": request["request_id"], "approved": False}
-        )
-        ack = ws.receive_json()
-
-    assert ack == {
-        "type": "approval_ack",
-        "request_id": request["request_id"],
-        "approved": False,
-        "resolved": True,
-    }
-    with pytest.raises(PermissionError):
-        run.result(timeout=5)
-
-
-def test_pending_approval_is_replayed_on_connect(client) -> None:
-    test_client, app = client
-    # Start the CUA run before any socket is connected.
-    run = test_client.portal.start_task_soon(_run_cua(app, "t-replay", "step outside"))
-    pending = _wait_for_approval(test_client)
-    with test_client.websocket_connect("/ws") as ws:
-        replayed = ws.receive_json()
-    assert replayed["type"] == "approval_request"
-    assert replayed["request_id"] == pending["request_id"]
-    assert test_client.post(
-        "/api/approvals", json={"request_id": pending["request_id"], "approved": False}
-    ).json()["resolved"] is True
-    with pytest.raises(PermissionError):
-        run.result(timeout=5)
 
 
 def test_approval_validation(client) -> None:
@@ -169,19 +132,25 @@ def test_approval_validation(client) -> None:
     ).json() == {"request_id": "missing", "approved": True, "resolved": False}
 
 
+def _wait_for_assistant(client: TestClient) -> str:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        messages = client.get("/ag-ui/threads/main/messages").json()["messages"]
+        if messages and messages[-1]["role"] == "assistant":
+            return messages[-1]["content"]
+        time.sleep(0.02)
+    raise AssertionError("no assistant message appeared")
+
+
 def test_mcp_webhook_reaches_foreground(client) -> None:
     test_client, _ = client
-    with test_client.websocket_connect("/ws") as ws:
-        response = test_client.post(
-            "/api/mcp/webhook",
-            json={"source": "github", "event": "push", "message": "new commit"},
-        )
-        assert response.status_code == 202
-        assert response.json()["status"] == "accepted"
-        message = ws.receive_json()
-
-    assert message["type"] == "assistant_message"
-    assert message["text"] == "handled"
+    response = test_client.post(
+        "/api/mcp/webhook",
+        json={"source": "github", "event": "push", "message": "new commit"},
+    )
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+    assert _wait_for_assistant(test_client) == "handled"
 
 
 def test_mcp_webhook_validation(client) -> None:
@@ -236,11 +205,5 @@ def test_mcp_webhook_signature_is_checked_when_secret_is_set(tmp_path: Path) -> 
 
 def test_heartbeat_event_reaches_foreground(client) -> None:
     test_client, app = client
-    with test_client.websocket_connect("/ws") as ws:
-        test_client.portal.call(
-            app.state.bus.publish, HeartbeatEvent(summary="vault changed", diff="+1 -0")
-        )
-        message = ws.receive_json()
-
-    assert message["type"] == "assistant_message"
-    assert message["text"] == "handled"
+    _portal(test_client).call(app.state.bus.publish, HeartbeatEvent(summary="vault changed", diff="+1 -0"))
+    assert _wait_for_assistant(test_client) == "handled"
