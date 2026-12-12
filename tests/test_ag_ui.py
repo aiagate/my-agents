@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
-from my_agents.config import Settings
+from my_agents.config import Settings, load_settings
 from my_agents.llm import LLMResponse, ToolCall
 from my_agents.main import create_app
 from my_agents.sandbox import BashSandbox
@@ -40,6 +40,31 @@ def _payload(text: str) -> dict[str, Any]:
         "context": [],
         "forwardedProps": {},
     }
+
+
+def test_chat_and_push_share_the_configured_public_host(tmp_path: Path) -> None:
+    origin = "https://chat.example"
+    settings = load_settings(
+        {
+            "PUBLIC_HOST": "chat.example",
+            "PUSH_SUBJECT": "https://contact.example",
+            "WORKSPACE_PATH": str(tmp_path / "workspace"),
+            "OBSIDIAN_VAULT_PATH": str(tmp_path / "vault"),
+            "DB_PATH": str(tmp_path / "test.db"),
+        }
+    )
+    llm = AsyncMock()
+    llm.chat.return_value = LLMResponse("reply", ())
+    app = create_app(settings, llm=llm, enable_scheduler=False)
+    with TestClient(app, base_url=origin) as client:
+        key = client.get("/api/push/key").json()["key"]
+        assert client.get("http://127.0.0.1:8000/api/push/key").json()["key"] == key
+        response = client.post("/ag-ui", json=_payload("hello"), headers={"origin": origin})
+        assert _events(response.text)[-1]["outcome"]["type"] == "success"
+        messages = client.get("http://127.0.0.1:8000/ag-ui/threads/main/messages").json()["messages"]
+        assert [m["content"] for m in messages] == ["hello", "reply"]
+        assert client.get("https://contact.example/api/push/key").status_code == 403
+        assert client.post("/ag-ui", headers={"origin": "https://other.example"}).status_code == 403
 
 
 def test_ag_ui_preserves_foreground_history_across_turns_and_restart(tmp_path: Path) -> None:

@@ -152,6 +152,8 @@ def create_app(
     app_settings = load_settings() if settings is None else settings
     _validate_no_overlap(app_settings.workspace_path, app_settings.obsidian_vault_path)
     trusted_hosts = {host.lower() for host in _DEFAULT_TRUSTED_HOSTS | (allowed_hosts or set())}
+    if app_settings.public_host:
+        trusted_hosts.add(app_settings.public_host.lower())
 
     event_bus = EventBus(app_settings.db_path) if bus is None else bus
     chat_llm = OpenAICompatibleLLMClient(app_settings, timeout_sec=app_settings.llm_timeout_sec) if llm is None else llm

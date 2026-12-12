@@ -18,7 +18,10 @@ npm --prefix pwa run build
 uv run --env-file .env python -m my_agents.main
 ```
 
-## スマホでの通知確認（Cloudflare Tunnel）
+## スマホでチャットと通知を使う（Cloudflare Tunnel）
+
+PC とスマホで同じチャット履歴、Vault、バックグラウンド作業を共有します。
+トンネルから通常のエージェントを操作できるため、起動前に Cloudflare Access で本人だけにアクセスを制限します。
 
 ### トンネルの確認と作成
 
@@ -38,16 +41,30 @@ cf tunnels list --name my-agents-dev --is-deleted=false
 
 ### 起動
 
-設定済みの開発用 Mac では、通常起動の代わりに次の 2 コマンドを別々のターミナルで順に実行します。
-専用の検証環境で、登録済みの通知購読を引き継ぎます。
+通常の LLM 設定に加え、`.env` に次の 2 行を設定します。
+
+```dotenv
+PUBLIC_HOST=agents-dev.shimae.dev
+PUSH_SUBJECT=https://agents-dev.shimae.dev
+```
+
+`PUBLIC_HOST` は追加で許可するホスト名、`PUSH_SUBJECT` は Web Push の署名に使う連絡先です。
+`HOST` は既定の `127.0.0.1` のままにします。設定を変更したら通常のアプリを再起動します。
+通知専用のサーバーは不要です。
 
 ```sh
-uv run uvicorn app:app --app-dir "$HOME/.my-agents/push-dev" --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 3
+uv run --env-file .env python -m my_agents.main
 ```
+
+設定済みの開発用 Mac では、別のターミナルでトンネルを起動します。
 
 ```sh
 uv run python "$HOME/.my-agents/push-dev/tunnel.py"
 ```
 
-スマホで [検証用 PWA](https://agents-dev.shimae.dev/pwa/) を開き、Cloudflare Access で認証します。
+スマホで [PWA](https://agents-dev.shimae.dev/pwa/) を開き、Cloudflare Access で認証します。
 初回はホーム画面に追加し、アイコンから起動して「通知」→「通知を許可」→「テスト送信」を選びます。
+承認待ちとバックグラウンド作業の完了・失敗が通知されます。通知をタップするとチャットが開きます。
+
+通知の署名鍵と端末の購読情報は `DB_PATH`（既定は `data/my_agents.db`）に保存されます。
+以前の通知検証用 DB とは別なので、DB を切り替える場合は旧環境で「通知をオフ」にしてから新環境で再登録します。

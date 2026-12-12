@@ -24,6 +24,7 @@ class Settings(BaseModel):
     workspace_path: Path = Path("data/workspace")
     db_path: Path = Path("data/my_agents.db")
     host: str = "127.0.0.1"
+    public_host: str = ""
     port: int = 8000
     sandbox_mode: SandboxMode = "gvisor"
     docker_image: str = "python:3.13-slim"
