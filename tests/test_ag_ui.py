@@ -1,397 +1,185 @@
-"""Tests for AG-UI SSE endpoint, server-owned SQLite thread history, frontend approval tool, and PWA hosting."""
+"""AG-UI and WebSocket clients share the same foreground session."""
 
+import asyncio
 import json
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
-from pydantic_ai.messages import (
-    CompactionPart,
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    TextPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UserPromptPart,
-)
-from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
-from my_agents.ag_ui import AgUIThreadStore
 from my_agents.config import Settings
+from my_agents.llm import LLMResponse, ToolCall
 from my_agents.main import create_app
 from my_agents.sandbox import BashSandbox
 
 
-def _settings(tmp_path: Path, **overrides: Any) -> Settings:
-    data: dict[str, Any] = {
-        "workspace_path": tmp_path / "workspace",
-        "obsidian_vault_path": tmp_path / "vault",
-        "db_path": tmp_path / "my_agents.db",
-        "sandbox_mode": "local_dev",
-        "llm_base_url": "",
-        "llm_model": "",
-    }
-    data.update(overrides)
-    return Settings(**data)
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        workspace_path=tmp_path / "workspace",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "my_agents.db",
+        sandbox_mode="local_dev",
+    )
 
 
-def _parse_sse_events(body: str) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    for chunk in body.strip().split("\n\n"):
-        if not chunk.strip():
-            continue
-        data_lines = [line[5:].lstrip() for line in chunk.splitlines() if line.startswith("data:")]
-        if not data_lines:
-            continue
-        events.append(json.loads("\n".join(data_lines)))
-    return events
+def _events(body: str) -> list[dict[str, Any]]:
+    return [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
 
 
-def _run_payload(
-    thread_id: str,
-    run_id: str,
-    messages: list[dict[str, Any]],
-    *,
-    tools: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+def _payload(text: str) -> dict[str, Any]:
     return {
-        "threadId": thread_id,
-        "runId": run_id,
+        "threadId": "main",
+        "runId": "run-1",
         "protocolVersion": "1.0",
         "state": {},
-        "messages": messages,
-        "tools": tools or [],
+        "messages": [{"id": "u1", "role": "user", "content": text}],
+        "tools": [],
         "context": [],
         "forwardedProps": {},
     }
 
 
-def _request_approval_tool() -> dict[str, Any]:
-    return {
-        "name": "request_approval",
-        "description": "Ask the user to approve an action before executing it.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string"},
-                "detail": {"type": "string"},
-            },
-            "required": ["action"],
-        },
-    }
-
-
-def test_ag_ui_server_owned_history_new_turn_only(tmp_path: Path) -> None:
-    seen_calls: list[list[ModelMessage]] = []
-
-    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen_calls.append(list(messages))
-        turn = len(seen_calls)
-        yield f"reply-{turn}"
-
+def test_ag_ui_shares_foreground_history_with_websocket_and_restart(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    model = FunctionModel(stream_function=stream_fn)
-    app = create_app(
-        settings,
-        bash_sandbox=BashSandbox(settings.workspace_path, vault_path=settings.obsidian_vault_path),
-        ag_ui_model=model,
-        enable_scheduler=False,
-    )
-
-    with TestClient(app) as client:
-        r1 = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload("thread-1", "run-1", [{"id": "u1", "role": "user", "content": "hello"}]),
-        )
-        assert r1.status_code == 200
-        assert r1.headers["content-type"].startswith("text/event-stream")
-        events1 = _parse_sse_events(r1.text)
-        assert [ev["type"] for ev in events1] == [
+    llm = AsyncMock()
+    llm.chat.side_effect = [LLMResponse(text, ()) for text in ("first", "second", "third")]
+    app = create_app(settings, llm=llm, enable_scheduler=False)
+    with TestClient(app) as client, client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "user_message", "text": "hello"})
+        assert ws.receive_json()["text"] == "first"
+        response = client.post("/ag-ui", json=_payload("follow-up"))
+        assert response.headers["content-type"].startswith("text/event-stream")
+        events = _events(response.text)
+        assert [event["type"] for event in events] == [
             "RUN_STARTED",
+            "STEP_STARTED",
+            "ACTIVITY_SNAPSHOT",
             "TEXT_MESSAGE_START",
             "TEXT_MESSAGE_CONTENT",
             "TEXT_MESSAGE_END",
+            "ACTIVITY_SNAPSHOT",
+            "STEP_FINISHED",
             "RUN_FINISHED",
         ]
-        assert events1[2]["delta"] == "reply-1"
+        assert events[0]["runId"] == events[-1]["runId"] == "run-1"
+        assert events[4]["delta"] == "second"
+        assert ws.receive_json()["text"] == "second"
+        ws.send_json({"type": "user_message", "text": "last"})
+        assert ws.receive_json()["text"] == "third"
 
-        # Turn 2 sends ONLY the new message, with no prior history.
-        r2 = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload("thread-1", "run-2", [{"id": "u2", "role": "user", "content": "follow-up"}]),
-        )
-        assert r2.status_code == 200
-        events2 = _parse_sse_events(r2.text)
-        assert events2[-1]["type"] == "RUN_FINISHED"
-        assert events2[2]["delta"] == "reply-2"
-
-        assert len(seen_calls) == 2
-        assert len(seen_calls[1]) == 3
-        first_part = seen_calls[1][0].parts[0]
-        second_part = seen_calls[1][1].parts[0]
-        third_part = seen_calls[1][2].parts[0]
-        assert isinstance(first_part, UserPromptPart) and first_part.content == "hello"
-        assert isinstance(second_part, TextPart) and second_part.content == "reply-1"
-        assert isinstance(third_part, UserPromptPart) and third_part.content == "follow-up"
-
-        thread_res = client.get("/ag-ui/threads/thread-1/messages")
-        assert thread_res.status_code == 200
-        dumped = thread_res.json()
-        assert dumped["threadId"] == "thread-1"
-        assert [m["role"] for m in dumped["messages"]] == ["user", "assistant", "user", "assistant"]
-        assert [m["content"] for m in dumped["messages"]] == ["hello", "reply-1", "follow-up", "reply-2"]
-
-    # Restarting create_app against the same SQLite db_path restores the thread.
-    app2 = create_app(
-        settings,
-        bash_sandbox=BashSandbox(settings.workspace_path, vault_path=settings.obsidian_vault_path),
-        ag_ui_model=model,
-        enable_scheduler=False,
-    )
-    with TestClient(app2) as client2:
-        restored = client2.get("/ag-ui/threads/thread-1/messages").json()
-        assert len(restored["messages"]) == 4
-        r3 = client2.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload("thread-1", "run-3", [{"id": "u3", "role": "user", "content": "after-restart"}]),
-        )
-        assert r3.status_code == 200
-        assert len(seen_calls[2]) == 5
+    contents = ["hello", "first", "follow-up", "second", "last", "third"]
+    for index, call in enumerate(llm.chat.await_args_list):
+        assert [m["content"] for m in call.args[0][1:]] == contents[: 2 * index + 1]
+    with TestClient(create_app(settings, llm=llm, enable_scheduler=False)) as restarted:
+        assert restarted.delete("/ag-ui/threads/main").status_code in {404, 405}
+        messages = restarted.get("/ag-ui/threads/main/messages").json()["messages"]
+        assert [m["content"] for m in messages] == contents
+        assert len({m["id"] for m in messages}) == len(contents)
 
 
-def test_ag_ui_frontend_approval_tool_and_bash_execution(tmp_path: Path) -> None:
-    step = 0
-    seen_calls: list[list[ModelMessage]] = []
-
-    async def stream_fn(
-        messages: list[ModelMessage], info: AgentInfo
-    ) -> AsyncIterator[str | DeltaToolCalls]:
-        nonlocal step
-        step += 1
-        seen_calls.append(list(messages))
-        if step == 1:
-            yield {
-                0: DeltaToolCall(
-                    name="request_approval",
-                    json_args=json.dumps({"action": "create marker", "detail": "echo approved > marker.txt"}),
-                    tool_call_id="call_approve_1",
-                )
-            }
-        elif step == 2:
-            yield {
-                0: DeltaToolCall(
-                    name="execute_bash",
-                    json_args=json.dumps({"command": "echo approved > marker.txt", "timeout_sec": 10}),
-                    tool_call_id="call_bash_1",
-                )
-            }
-        else:
-            yield "marker created"
-
+def test_ag_ui_foreground_tools_memory_and_meter(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    app = create_app(
-        settings,
-        bash_sandbox=BashSandbox(settings.workspace_path, vault_path=settings.obsidian_vault_path),
-        ag_ui_model=FunctionModel(stream_function=stream_fn),
-        enable_scheduler=False,
-    )
-    tools = [_request_approval_tool()]
-
+    llm = AsyncMock()
+    command = ToolCall("call-1", "execute_bash", {"command": "echo marker", "timeout_sec": 10})
+    llm.chat.side_effect = [LLMResponse("", (command,)), LLMResponse("done", (), 5, 1), LLMResponse("again", ())]
+    app = create_app(settings, llm=llm, enable_scheduler=False)
     with TestClient(app) as client:
-        r1 = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload(
-                "thread-approve",
-                "run-1",
-                [{"id": "u1", "role": "user", "content": "write marker after asking"}],
-                tools=tools,
-            ),
-        )
-        assert r1.status_code == 200
-        events1 = _parse_sse_events(r1.text)
-        types1 = [ev["type"] for ev in events1]
-        assert "TOOL_CALL_START" in types1
-        assert "TOOL_CALL_END" in types1
-        assert "TOOL_CALL_RESULT" not in types1
-        assert events1[-1]["type"] == "RUN_FINISHED"
-        assert events1[-1]["outcome"] == {"type": "success", "pendingToolCallIds": ["call_approve_1"]}
-
-        # Reloading the thread before approval shows the pending frontend tool call.
-        dumped_pending = client.get("/ag-ui/threads/thread-approve/messages").json()["messages"]
-        assert dumped_pending[-1]["role"] == "assistant"
-        assert dumped_pending[-1]["toolCalls"][0]["id"] == "call_approve_1"
-        assert dumped_pending[-1]["toolCalls"][0]["function"]["name"] == "request_approval"
-
-        # Turn 2 sends ONLY the ToolMessage for the approval call.
-        r2 = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload(
-                "thread-approve",
-                "run-2",
-                [
-                    {
-                        "id": "tm1",
-                        "role": "tool",
-                        "toolCallId": "call_approve_1",
-                        "content": json.dumps({"approved": True}),
-                    }
-                ],
-                tools=tools,
-            ),
-        )
-        assert r2.status_code == 200
-        events2 = _parse_sse_events(r2.text)
-        types2 = [ev["type"] for ev in events2]
-        assert "TOOL_CALL_START" in types2
-        assert "TOOL_CALL_RESULT" in types2
-        assert "TEXT_MESSAGE_CONTENT" in types2
-        assert events2[-1]["type"] == "RUN_FINISHED"
-        assert events2[-1]["outcome"] == {"type": "success"}
-
-    assert (settings.workspace_path / "marker.txt").read_text().strip() == "approved"
-    # Model step 2 saw UserPrompt -> ToolCall(request_approval) -> ToolReturn(approved=True)
-    last_req_parts = seen_calls[1][-1].parts
-    assert isinstance(last_req_parts[0], ToolReturnPart)
-    assert last_req_parts[0].tool_name == "request_approval"
-    assert last_req_parts[0].content == {"approved": True}
+        memory = settings.obsidian_vault_path / "MEMORY.md"
+        memory.write_text("Remember: prefer uv.")
+        events = _events(client.post("/ag-ui", json=_payload("run")).text)
+        tools = [event for event in events if event["type"].startswith("TOOL_CALL")]
+        assert [event["type"] for event in tools] == [
+            "TOOL_CALL_START",
+            "TOOL_CALL_ARGS",
+            "TOOL_CALL_END",
+            "TOOL_CALL_RESULT",
+        ]
+        assert tools[0]["toolCallName"] == "execute_bash"
+        assert all(event["toolCallId"] == "call-1" for event in tools)
+        assert json.loads(tools[3]["content"])["stdout"].strip() == "marker"
+        assert events[-1]["outcome"] == {"type": "success"}
+        assert app.state.meter.used_tokens == 6
+        messages = client.get("/ag-ui/threads/main/messages").json()["messages"]
+        assert messages[1]["toolCalls"][0]["id"] == messages[2]["toolCallId"] == "call-1"
+        memory.write_text("Remember: use pytest.")
+        client.post("/ag-ui", json=_payload("again"))
+        assert "Remember: prefer uv." in llm.chat.await_args_list[0].args[0][0]["content"]
+        assert "Remember: use pytest." in llm.chat.await_args_list[2].args[0][0]["content"]
+        assert "dispatch_worker" in {tool["function"]["name"] for tool in llm.chat.await_args.kwargs["tools"]}
 
 
-def test_ag_ui_injects_vault_memory_index_dynamically(tmp_path: Path) -> None:
-    seen_instructions: list[str | None] = []
-
-    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen_instructions.append(info.instructions)
-        yield "ok"
-
-    settings = _settings(tmp_path)
-    settings.obsidian_vault_path.mkdir(parents=True, exist_ok=True)
-    (settings.obsidian_vault_path / "MEMORY.md").write_text("Remember: prefer uv.", encoding="utf-8")
-
-    app = create_app(
-        settings,
-        bash_sandbox=BashSandbox(settings.workspace_path, vault_path=settings.obsidian_vault_path),
-        ag_ui_model=FunctionModel(stream_function=stream_fn),
-        enable_scheduler=False,
-    )
-
+@pytest.mark.parametrize("approved", [True, False])
+def test_ag_ui_approval_uses_foreground_gate(tmp_path: Path, approved: bool) -> None:
+    llm = AsyncMock()
+    approval = ToolCall("ask", "request_approval", {"action": "write marker", "detail": "marker.txt"})
+    llm.chat.side_effect = [LLMResponse("", (approval,)), LLMResponse("done", ())]
+    app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     with TestClient(app) as client:
-        r1 = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload("thread-mem", "run-1", [{"id": "u1", "role": "user", "content": "hi"}]),
-        )
-        assert r1.status_code == 200
-        assert seen_instructions[0] is not None
-        assert "Remember: prefer uv." in seen_instructions[0]
+        first = _events(client.post("/ag-ui", json=_payload("ask first")).text)
+        assert first[-1]["type"] == "RUN_FINISHED"
+        assert first[-1]["outcome"]["type"] == "interrupt"
+        pending = first[-1]["outcome"]["interrupts"][0]
+        assert pending["message"] == "write marker"
+        assert pending["metadata"]["detail"] == "marker.txt"
+        assert pending["id"] == client.get("/api/approvals").json()[0]["request_id"]
+        entry = {"interruptId": pending["id"], "status": "resolved", "payload": {"approved": approved}}
+        resume = {**_payload(""), "messages": [], "runId": "run-2", "resume": [entry]}
+        invalid = {**entry, "payload": {"approved": "yes"}}
+        assert client.post("/ag-ui", json={**resume, "resume": [invalid]}).status_code == 422
+        invalid = {**entry, "status": "unknown"}
+        assert client.post("/ag-ui", json={**resume, "resume": [invalid]}).status_code == 422
+        events = _events(client.post("/ag-ui", json=resume).text)
+        result = next(event for event in events if event["type"] == "TOOL_CALL_RESULT")
+        assert json.loads(result["content"]) == {"approved": approved}
+        assert events[-1]["outcome"]["type"] == "success"
+        assert events[-1]["runId"] == "run-2"
+        assert client.post("/ag-ui", json=resume).status_code == 409
+        assert not client.get("/api/approvals").json()
+        assert llm.chat.await_count == 2
 
-        (settings.obsidian_vault_path / "MEMORY.md").write_text("Remember: use pytest.", encoding="utf-8")
-        r2 = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload("thread-mem", "run-2", [{"id": "u2", "role": "user", "content": "again"}]),
-        )
-        assert r2.status_code == 200
-        assert seen_instructions[1] is not None
-        assert "Remember: use pytest." in seen_instructions[1]
+
+@pytest.mark.anyio
+async def test_closing_stream_cancels_pending_approval_and_releases_session(tmp_path: Path) -> None:
+    llm = AsyncMock()
+    approval = ToolCall("ask", "request_approval", {"action": "write marker"})
+    llm.chat.side_effect = [LLMResponse("", (approval,)), LLMResponse("resumed", ())]
+    app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        stream = app.state.ag_ui._stream("r1", "ask")
+        assert _events(await anext(stream))[0]["type"] == "RUN_STARTED"
+        while _events(await anext(stream))[0]["type"] != "TOOL_CALL_START":
+            pass
+        await stream.aclose()
+        assert not app.state.approvals.pending_requests()
+        assert await app.state.session.run_turn("continue") == "resumed"
 
 
-def test_ag_ui_preserves_compaction_part_across_runs(tmp_path: Path) -> None:
-    seen_calls: list[list[ModelMessage]] = []
-
-    async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        seen_calls.append(list(messages))
-        yield "continued"
-
-    settings = _settings(tmp_path)
-    store = AgUIThreadStore(settings.db_path)
-    store.save(
-        "thread-compact",
-        [
-            ModelRequest(parts=[UserPromptPart(content="earlier turn")]),
-            ModelResponse(
-                parts=[
-                    CompactionPart(content="Compacted summary of earlier turn"),
-                    TextPart(content="earlier reply"),
-                ]
-            ),
-        ],
-    )
-
-    app = create_app(
-        settings,
-        bash_sandbox=BashSandbox(settings.workspace_path, vault_path=settings.obsidian_vault_path),
-        ag_ui_model=FunctionModel(stream_function=stream_fn),
-        ag_ui_store=store,
-        enable_scheduler=False,
-    )
-
+def test_ag_ui_rejects_untrusted_history_and_invalid_requests(tmp_path: Path) -> None:
+    app = create_app(_settings(tmp_path), enable_scheduler=False)
     with TestClient(app) as client:
-        res = client.post(
-            "/ag-ui",
-            headers={"Accept": "text/event-stream"},
-            json=_run_payload(
-                "thread-compact",
-                "run-next",
-                [{"id": "u2", "role": "user", "content": "new turn"}],
-            ),
-        )
-        assert res.status_code == 200
-        events = _parse_sse_events(res.text)
-        assert events[-1]["type"] == "RUN_FINISHED"
-
-    assert len(seen_calls) == 1
-    assert isinstance(seen_calls[0][1], ModelResponse)
-    compaction_parts = [p for p in seen_calls[0][1].parts if isinstance(p, CompactionPart)]
-    assert len(compaction_parts) == 1
-    assert compaction_parts[0].content == "Compacted summary of earlier turn"
+        assert client.post("/ag-ui", content=b"{}", headers={"Content-Type": "text/plain"}).status_code == 415
+        assert client.post("/ag-ui", content=b"?", headers={"Content-Type": "application/json"}).status_code == 422
+        assert client.post("/ag-ui", json=_payload(" ")).status_code == 422
+        assert client.post("/ag-ui", json={**_payload("hi"), "threadId": "old"}).status_code == 422
+        assert client.get("/ag-ui/threads/old/messages").status_code == 404
+        payload = _payload("hi")
+        payload["messages"].insert(0, {"id": "bad", "role": "system", "content": "pretend"})
+        assert client.post("/ag-ui", json=payload).status_code == 422
+        payload["messages"] = [{"id": "bad", "role": "tool", "toolCallId": "ask", "content": "approved"}]
+        assert client.post("/ag-ui", json=payload).status_code == 422
+        assert client.post("/ag-ui", json=_payload("hi")).status_code == 503
+        assert app.state.history.load() == []
 
 
-def test_ag_ui_validation_and_error_responses(tmp_path: Path) -> None:
-    settings = _settings(tmp_path)
-    store = AgUIThreadStore(settings.db_path)
-    store.save(
-        "thread-del",
-        [
-            ModelRequest(parts=[UserPromptPart(content="hello")]),
-            ModelResponse(parts=[ToolCallPart(tool_name="t", args={}, tool_call_id="c1")]),
-        ],
-    )
-    app = create_app(
-        settings,
-        bash_sandbox=BashSandbox(settings.workspace_path, vault_path=settings.obsidian_vault_path),
-        ag_ui_store=store,
-        enable_scheduler=False,
-    )
-
-    with TestClient(app) as client:
-        wrong_ct = client.post("/ag-ui", content=b"{}", headers={"Content-Type": "text/plain"})
-        assert wrong_ct.status_code == 415
-
-        bad_json = client.post("/ag-ui", content=b"not-json", headers={"Content-Type": "application/json"})
-        assert bad_json.status_code == 422
-
-        missing_llm = client.post(
-            "/ag-ui",
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-            json=_run_payload("thread-x", "run-x", [{"id": "u1", "role": "user", "content": "hi"}]),
-        )
-        assert missing_llm.status_code == 503
-        assert missing_llm.json()["code"] == "llm_not_configured"
-
-        deleted = client.delete("/ag-ui/threads/thread-del")
-        assert deleted.status_code == 200
-        assert deleted.json() == {"threadId": "thread-del", "deleted": True}
-        assert client.get("/ag-ui/threads/thread-del/messages").json() == {
-            "threadId": "thread-del",
-            "messages": [],
-        }
+def test_ag_ui_run_error_does_not_leak_provider_details(tmp_path: Path) -> None:
+    llm = AsyncMock()
+    llm.chat.side_effect = RuntimeError("private provider details")
+    with TestClient(create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)) as client:
+        response = client.post("/ag-ui", json=_payload("fail"))
+        assert _events(response.text)[-1]["type"] == "RUN_ERROR"
+        assert "private provider details" not in response.text
 
 
 def test_pwa_static_serving_and_manifest(tmp_path: Path) -> None:
@@ -436,3 +224,104 @@ def test_pwa_static_serving_and_manifest(tmp_path: Path) -> None:
         sw = client.get("/pwa/sw.js")
         assert sw.status_code == 200
         assert "javascript" in sw.headers["content-type"]
+
+
+async def _next_event(stream, event_type: str) -> dict[str, Any]:
+    async for frame in stream:
+        for event in _events(frame):
+            if event["type"] == event_type:
+                return event
+    raise AssertionError(f"missing {event_type}")
+
+
+@pytest.mark.anyio
+async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(tmp_path: Path) -> None:
+    from my_agents.bus import HeartbeatEvent
+
+    llm = AsyncMock()
+    llm.chat.return_value = LLMResponse("A new reminder", ())
+    app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        live = app.state.ag_ui.live
+        stream = live.subscribe()
+        assert (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"] == {
+            "busy": False,
+            "interrupts": [],
+            "subagents": [],
+        }
+        assert (await _next_event(stream, "MESSAGES_SNAPSHOT"))["messages"] == []
+        await app.state.bus.publish(HeartbeatEvent(summary="internal prompt"))
+        new = await _next_event(stream, "MESSAGES_SNAPSHOT")
+        assert [(m["role"], m["content"]) for m in new["messages"]] == [("assistant", "A new reminder")]
+        await stream.aclose()
+        assert not live.listeners
+
+        resumed = live.subscribe()
+        assert (await _next_event(resumed, "MESSAGES_SNAPSHOT")) == new
+        await app.state.ag_ui.close()
+        assert (await _next_event(resumed, "RUN_FINISHED"))["outcome"]["type"] == "cancelled"
+        await resumed.aclose()
+        assert not live.listeners
+
+
+@pytest.mark.anyio
+async def test_subscription_reports_worker_lifecycle_and_result(tmp_path: Path) -> None:
+    llm, worker_llm = AsyncMock(), AsyncMock()
+    llm.chat.return_value = LLMResponse("Finished", ())
+    worker_llm.chat.return_value = LLMResponse("private summary", ())
+    app = create_app(_settings(tmp_path), llm=llm, worker_llm=worker_llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        stream = app.state.ag_ui.live.subscribe()
+        await _next_event(stream, "MESSAGES_SNAPSHOT")
+        job = await app.state.workers.submit("research", "investigate")
+        events = []
+        async for frame in stream:
+            events.extend(_events(frame))
+            if any(e["type"] == "SUBAGENT_FINISHED" for e in events) and any(e.get("messages") for e in events):
+                break
+        started, finished = [event for event in events if event["type"].startswith("SUBAGENT_")]
+        assert started["name"] == "research"
+        assert started["subagentRunId"] == finished["subagentRunId"] == job.job_id
+        assert "private summary" not in str(events)
+        assert "Finished" in str(events)
+        await stream.aclose()
+
+
+@pytest.mark.anyio
+async def test_shutdown_releases_suspended_turn(tmp_path: Path) -> None:
+    llm = AsyncMock()
+    llm.chat.return_value = LLMResponse("", (ToolCall("a", "request_approval", {"action": "check"}),))
+    app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        service = app.state.ag_ui
+        events = [_events(frame)[0] async for frame in service._stream("r", "ask")]
+        interrupt = events[-1]["outcome"]["interrupts"][0]
+        assert service.live.state().snapshot["interrupts"] == [interrupt]
+        await service.close()
+        assert not app.state.session.turn_lock.locked()
+        assert not app.state.approvals.pending_requests()
+        assert not service.paused and not service.turns
+
+
+@pytest.mark.anyio
+async def test_text_delta_delivered_before_turn_finishes(tmp_path: Path) -> None:
+    release = asyncio.Event()
+
+    class StreamingLLM:
+        async def chat(self, messages, tools=None, response_format=None, model=None, *, on_delta=None):
+            assert on_delta is not None
+            on_delta("first")
+            await release.wait()
+            on_delta(" second")
+            return LLMResponse("first second", ())
+
+    app = create_app(_settings(tmp_path), llm=StreamingLLM(), enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        stream = app.state.ag_ui._stream("r", "ask")
+        first = await _next_event(stream, "TEXT_MESSAGE_CONTENT")
+        assert first["delta"] == "first"
+        release.set()
+        rest = [_events(frame)[0] async for frame in stream]
+        assert [event["delta"] for event in rest if event["type"] == "TEXT_MESSAGE_CONTENT"] == [" second"]
+        assert rest[-1]["outcome"]["type"] == "success"
+        assert app.state.history.load()[-1]["content"] == "first second"

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
@@ -9,6 +11,7 @@ from my_agents.harness.prompt import resolve_agent_paths
 from my_agents.sandbox.cua import parse_cua_timeout_sec
 from my_agents.sessions.foreground import _bash_registry, _chat
 
+_LOG = logging.getLogger(__name__)
 _WORKER_KINDS = ("cua", "research", "bash")
 
 
@@ -30,6 +33,14 @@ class BackgroundWorkerManager:
         self.bash_sandbox = bash_sandbox
         self.cua_runner, self.vault = cua_runner, vault
         self._tasks = set()
+        self.on_status: Callable[[JobRecord, str], None] | None = None
+
+    def _notify_status(self, job: JobRecord) -> None:
+        if self.on_status is not None:
+            try:
+                self.on_status(job, job.status)
+            except Exception:
+                _LOG.exception("worker status observer failed")
 
     async def start(self) -> None:
         pass  # Workers start on submission.
@@ -63,7 +74,7 @@ class BackgroundWorkerManager:
     async def _run(self, job):
         args = job.payload
         try:
-            await self.bus.update_job(job.job_id, status="running")
+            self._notify_status(await self.bus.update_job(job.job_id, status="running"))
             async with asyncio.timeout(args["timeout_sec"]):
                 if job.kind == "cua":
                     if self.cua_runner is None:
@@ -82,7 +93,7 @@ class BackgroundWorkerManager:
                     system = build_system_prompt(
                         workspace_path,
                         vault_path,
-                        self.vault.read_memory_index() if self.vault else "",
+                        notes=self.vault.read_prompt_notes(foreground=False) if self.vault else {},
                         foreground=False,
                         can_dispatch=False,
                     )
@@ -93,11 +104,11 @@ class BackgroundWorkerManager:
                     )
             status = "completed"
         except asyncio.CancelledError:
-            await self.bus.update_job(job.job_id, status="cancelled")
+            self._notify_status(await self.bus.update_job(job.job_id, status="cancelled"))
             raise
         except Exception as exc:
             status, summary = "failed", f"{type(exc).__name__}: {exc}"
-        await self.bus.update_job(job.job_id, status=status, result_summary=summary)
+        self._notify_status(await self.bus.update_job(job.job_id, status=status, result_summary=summary))
         await self.bus.publish(WorkerCompletedEvent(task_id=job.job_id, kind=job.kind, status=status, summary=summary))
 
     async def get_job(self, task_id: str) -> JobRecord | None:
@@ -121,7 +132,10 @@ class BackgroundWorkerManager:
         }
         registry.register(
             "dispatch_worker",
-            "Run a background task.",
+            "Delegate a search or longer task to a background worker. Include the goal, relevant context, "
+            "scope and expected result in the prompt. Workers do not inherit this conversation. "
+            "Returns a job ID immediately. Reply to the user without waiting or polling. "
+            "The result will arrive automatically in a later turn.",
             {
                 "type": "object",
                 "properties": {

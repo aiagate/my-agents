@@ -243,3 +243,25 @@ async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: Eve
         assert "CUA stub" in output
     finally:
         await manager.stop()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+async def test_worker_status_observer_is_isolated(tmp_path: Path, bus: EventBus, status: str) -> None:
+    class BlockingLLM:
+        async def chat(self, messages, tools=None):
+            await asyncio.Event().wait()
+
+    llms = {"completed": FinalLLM(), "failed": FailingLLM(), "cancelled": BlockingLLM()}
+    manager = await _start_manager(tmp_path, bus, llm=llms[status])
+    seen = []
+
+    def observe(job, state):
+        seen.append((job.job_id, job.status, state))
+        raise RuntimeError("lost client")
+
+    manager.on_status = observe
+    job = await manager.submit("research", "test")
+    await manager.stop()
+    assert seen == [(job.job_id, "running", "running"), (job.job_id, status, status)]
+    assert (await _wait_job(manager, job.job_id, status)).status == status

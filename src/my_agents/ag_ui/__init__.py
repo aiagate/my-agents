@@ -1,12 +1,5 @@
-"""AG-UI (Agent-User Interaction Protocol) integration for my-agents."""
+"""AG-UI transport for the shared foreground session."""
 
-from my_agents.ag_ui.agent import AgUIDeps, AgUIService, BashExecutor, build_ag_ui_agent
-from my_agents.ag_ui.store import AgUIThreadStore
+from my_agents.ag_ui.agent import AgUIService
 
-__all__ = [
-    "AgUIDeps",
-    "AgUIService",
-    "AgUIThreadStore",
-    "BashExecutor",
-    "build_ag_ui_agent",
-]
+__all__ = ["AgUIService"]

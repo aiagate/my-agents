@@ -17,7 +17,7 @@ dependencies = [
     "pyyaml",
     "python-dotenv",
     "websockets",
-    "pydantic-ai-slim[ag-ui,openai]>=2.81.0",
+    "ag-ui-protocol>=1.0.0,<2",
 ]
 
 [dependency-groups]

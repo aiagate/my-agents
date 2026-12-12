@@ -1,11 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { randomUUID, type BaseEvent, type RunAgentInput } from "@ag-ui/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type BaseEvent, type Message, type RunAgentInput } from "@ag-ui/client";
 import {
-  APPROVAL_TOOL_NAME,
-  FRONTEND_TOOLS,
+  THREAD_ID,
   ServerHistoryHttpAgent,
-  findPendingApproval,
+  extractToolResults,
+  subscribeSession,
+  resumeApproval,
+  readAttachments,
 } from "./agui";
+
+afterEach(() => vi.unstubAllGlobals());
 
 function sseResponse(events: BaseEvent[]): Response {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
@@ -46,103 +50,179 @@ describe("ServerHistoryHttpAgent", () => {
 
     const agent = new ServerHistoryHttpAgent({
       url: "/ag-ui",
-      threadId: "t-new-turn",
+      threadId: THREAD_ID,
       fetch: fakeFetch,
     });
 
     agent.addMessage({ id: "u1", role: "user", content: "first prompt" });
-    await agent.runAgent({ tools: FRONTEND_TOOLS });
+    await agent.runAgent();
 
     expect(sentPayloads[0].messages).toHaveLength(1);
     expect(sentPayloads[0].messages[0]?.id).toBe("u1");
 
     agent.addMessage({ id: "u2", role: "user", content: "second prompt" });
-    await agent.runAgent({ tools: FRONTEND_TOOLS });
+    await agent.runAgent();
 
     expect(sentPayloads[1].messages).toHaveLength(1);
     expect(sentPayloads[1].messages[0]?.id).toBe("u2");
     expect(agent.messages.map((m) => m.id)).toEqual(["u1", "m1", "u2", "m2"]);
   });
 
-  it("handles frontend approval tool calls and resumes with ToolMessage only", async () => {
-    const sentPayloads: RunAgentInput[] = [];
-    let callCount = 0;
-
-    const fakeFetch = async (_url: string, init: RequestInit): Promise<Response> => {
-      callCount += 1;
-      const body = JSON.parse(String(init.body)) as RunAgentInput;
-      sentPayloads.push(body);
-
-      if (callCount === 1) {
-        return sseResponse([
-          { type: "RUN_STARTED", threadId: body.threadId, runId: body.runId, protocolVersion: "1.0" },
-          { type: "TEXT_MESSAGE_START", messageId: "a1", role: "assistant" },
-          { type: "TEXT_MESSAGE_END", messageId: "a1" },
-          {
-            type: "TOOL_CALL_START",
-            toolCallId: "call_approve_1",
-            toolCallName: APPROVAL_TOOL_NAME,
-            parentMessageId: "a1",
-          },
-          {
-            type: "TOOL_CALL_ARGS",
-            toolCallId: "call_approve_1",
-            delta: JSON.stringify({ action: "delete old logs", detail: "rm -f *.log" }),
-          },
-          { type: "TOOL_CALL_END", toolCallId: "call_approve_1" },
-          {
-            type: "RUN_FINISHED",
-            threadId: body.threadId,
-            runId: body.runId,
-            outcome: { type: "success", pendingToolCallIds: ["call_approve_1"] },
-          },
-        ] as BaseEvent[]);
-      }
-
-      return sseResponse([
-        { type: "RUN_STARTED", threadId: body.threadId, runId: body.runId, protocolVersion: "1.0" },
-        { type: "TEXT_MESSAGE_START", messageId: "a2", role: "assistant" },
-        { type: "TEXT_MESSAGE_CONTENT", messageId: "a2", delta: "approved and done" },
-        { type: "TEXT_MESSAGE_END", messageId: "a2" },
-        { type: "RUN_FINISHED", threadId: body.threadId, runId: body.runId, outcome: { type: "success" } },
-      ] as BaseEvent[]);
-    };
-
+  it("loads shared history without replaying an interrupted turn and streams server tools", async () => {
+    const history: Message[] = [{ id: "old", role: "user", content: "old turn" }];
     const agent = new ServerHistoryHttpAgent({
       url: "/ag-ui",
-      threadId: "t-approval",
-      fetch: fakeFetch,
+      threadId: THREAD_ID,
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init.body)) as RunAgentInput;
+        expect(body.threadId).toBe("main");
+        expect(body.messages.map((m) => m.id)).toEqual(["new"]);
+        expect(body.tools).toEqual([]);
+        return sseResponse([
+          { type: "RUN_STARTED", threadId: body.threadId, runId: body.runId, protocolVersion: "1.0" },
+          { type: "TOOL_CALL_START", toolCallId: "call1", toolCallName: "execute_bash", parentMessageId: "a1" },
+          { type: "TOOL_CALL_ARGS", toolCallId: "call1", delta: '{"command":"pwd","timeout_sec":1}' },
+          { type: "TOOL_CALL_END", toolCallId: "call1" },
+          { type: "TOOL_CALL_RESULT", toolCallId: "call1", messageId: "result", role: "tool", content: "/tmp" },
+          { type: "RUN_FINISHED", threadId: body.threadId, runId: body.runId, outcome: { type: "success" } },
+        ] as BaseEvent[]);
+      },
     });
+    agent.setMessages(history);
+    agent.addMessage({ id: "new", role: "user", content: "pwd" });
+    await agent.runAgent();
+    expect(agent.messages[0]).toEqual(history[0]);
+    expect(extractToolResults(agent.messages).get("call1")?.content).toBe("/tmp");
+  });
+});
 
-    agent.addMessage({ id: "u1", role: "user", content: "clean logs" });
-    await agent.runAgent({ tools: FRONTEND_TOOLS });
+describe("shared session", () => {
+  it("receives idle turns, keeps partial replies and uses a fresh snapshot after streaming", async () => {
+    const sources: FakeSource[] = [];
+    class FakeSource {
+      static CLOSED = 2;
+      readyState = 1;
+      constructor(readonly url: string) { sources.push(this); }
+      onmessage?: (event: { data: string }) => void;
+      onerror?: () => void;
+      close = vi.fn();
+      send(event: object) { this.onmessage?.({ data: JSON.stringify(event) }); }
+      history(content: string) {
+        this.send({ type: "MESSAGES_SNAPSHOT", messages: [{ id: "m", role: "assistant", content }] });
+      }
+    }
+    vi.stubGlobal("EventSource", FakeSource);
+    const agent = new ServerHistoryHttpAgent({ url: "/ag-ui", threadId: THREAD_ID });
+    const handlers = { state: vi.fn(), connected: vi.fn(), error: vi.fn() };
+    const changed = vi.fn();
+    agent.subscribe({ onMessagesChanged: ({ messages }) => { changed(messages); } });
+    const live = subscribeSession("/ag-ui/", agent, handlers);
+    const source = sources[0];
+    expect(source.url).toBe("/ag-ui/connect");
+    source.history("hello");
+    await vi.waitFor(() => expect(changed).toHaveBeenCalled());
+    source.history("proactive");
+    expect(agent.messages[0].content).toBe("proactive");
+    source.onerror?.();
+    expect(handlers.connected).toHaveBeenLastCalledWith(false);
+    source.history("reconnected");
+    expect(handlers.connected).toHaveBeenLastCalledWith(true);
+    live.begin();
+    source.history("outdated");
+    expect(agent.messages[0].content).toBe("reconnected");
+    const snapshot = { busy: true, interrupts: [{ id: "confirm", reason: "approval" }], subagents: [] };
+    source.send({ type: "STATE_SNAPSHOT", snapshot });
+    expect(handlers.state).toHaveBeenCalledWith(snapshot);
+    live.finish();
+    expect(source.close).toHaveBeenCalled();
+    sources[1].history("latest");
+    source.history("late packet");
+    expect(agent.messages.map((m) => m.content)).toEqual(["latest"]);
+    agent.pendingInterrupts = snapshot.interrupts;
+    sources[1].send({ type: "STATE_SNAPSHOT", snapshot: { ...snapshot, interrupts: [] } });
+    expect(agent.pendingInterrupts).toEqual([]);
+    live.close();
+    expect(sources[1].close).toHaveBeenCalled();
+  });
 
-    const pending = findPendingApproval(agent.messages);
-    expect(pending).toEqual({
-      toolCallId: "call_approve_1",
-      action: "delete old logs",
-      detail: "rm -f *.log",
-      rawArgs: '{"action":"delete old logs","detail":"rm -f *.log"}',
+  it.each([true, false])("resumes an interrupted tool without replaying input (%s)", async (approved) => {
+    const sent: RunAgentInput[] = [];
+    const agent = new ServerHistoryHttpAgent({
+      url: "/ag-ui", threadId: THREAD_ID,
+      fetch: async (_url, init) => {
+        const body: RunAgentInput = JSON.parse(String(init.body));
+        sent.push(body);
+        const ids = { threadId: body.threadId, runId: body.runId };
+        const interrupts = [{ id: "request", reason: "approval", message: "Proceed?" }];
+        return sseResponse([
+          { type: "RUN_STARTED", ...ids, protocolVersion: "1.0" },
+          ...(body.resume ? [
+            { type: "TOOL_CALL_RESULT", toolCallId: "call", messageId: "result", role: "tool", content: String(approved) },
+            { type: "RUN_FINISHED", ...ids, outcome: { type: "success" } },
+          ] : [
+            { type: "TOOL_CALL_START", toolCallId: "call", toolCallName: "request_approval" },
+            { type: "TOOL_CALL_ARGS", toolCallId: "call", delta: '{"action":"Proceed?"}' },
+            { type: "TOOL_CALL_END", toolCallId: "call" },
+            { type: "RUN_FINISHED", ...ids, outcome: { type: "interrupt", interrupts } },
+          ]),
+        ] as BaseEvent[]);
+      },
     });
+    agent.addMessage({ id: "u", role: "user", content: "do it" });
+    await agent.runAgent();
+    expect(agent.pendingInterrupts[0].id).toBe("request");
+    await agent.runAgent(resumeApproval("request", approved));
+    expect(sent[1].messages).toEqual([]);
+    expect(sent[1].resume).toEqual([{ interruptId: "request", status: "resolved", payload: { approved } }]);
+    expect(extractToolResults(agent.messages).get("call")?.content).toBe(String(approved));
+    expect(agent.pendingInterrupts).toEqual([]);
+  });
 
-    const toolMsgId = randomUUID();
-    agent.addMessage({
-      id: toolMsgId,
-      role: "tool",
-      toolCallId: pending!.toolCallId,
-      content: JSON.stringify({ approved: true }),
+  it("sends media as typed data parts and consumes incremental text with progress", async () => {
+    vi.stubGlobal("FileReader", class {
+      result = "data:application/octet-stream;base64,QUJD";
+      onload?: () => void;
+      readAsDataURL() { this.onload?.(); }
     });
-    await agent.runAgent({ tools: FRONTEND_TOOLS });
+    const media = await readAttachments(["image/png", "audio/wav"].map((type) => new File(["ABC"], "a", { type })));
+    expect(media).toEqual([
+      { type: "image", source: { type: "data", mimeType: "image/png", value: "QUJD" } },
+      { type: "audio", source: { type: "data", mimeType: "audio/wav", value: "QUJD" } },
+    ]);
+    const deltas: string[] = [];
+    const states: string[] = [];
+    const agent = new ServerHistoryHttpAgent({
+      url: "/ag-ui", threadId: THREAD_ID,
+      fetch: async (_url, init) => {
+        const body: RunAgentInput = JSON.parse(String(init.body));
+        expect(body.messages[0].content).toEqual(media);
+        const ids = { threadId: body.threadId, runId: body.runId };
+        return sseResponse([
+          { type: "RUN_STARTED", ...ids, protocolVersion: "1.0" },
+          { type: "STEP_STARTED", stepName: "foreground" },
+          { type: "ACTIVITY_SNAPSHOT", messageId: "p", activityType: "progress", content: { status: "thinking" } },
+          { type: "TEXT_MESSAGE_START", messageId: "a", role: "assistant" },
+          { type: "TEXT_MESSAGE_CONTENT", messageId: "a", delta: "one" },
+          { type: "TEXT_MESSAGE_CONTENT", messageId: "a", delta: "two" },
+          { type: "TEXT_MESSAGE_END", messageId: "a" },
+          { type: "STEP_FINISHED", stepName: "foreground" },
+          { type: "RUN_FINISHED", ...ids, outcome: { type: "success" } },
+        ] as BaseEvent[]);
+      },
+    });
+    agent.addMessage({ id: "u", role: "user", content: media });
+    await agent.runAgent({}, {
+      onTextMessageContentEvent: ({ event }) => { deltas.push(event.delta); },
+      onActivitySnapshotEvent: ({ event }) => { states.push(event.content.status); },
+    });
+    expect(deltas).toEqual(["one", "two"]);
+    expect(states).toEqual(["thinking"]);
+    expect(agent.messages.at(-1)?.content).toBe("onetwo");
+  });
 
-    expect(findPendingApproval(agent.messages)).toBeNull();
-    expect(sentPayloads[1].tools.map((t) => t.name)).toContain(APPROVAL_TOOL_NAME);
-    expect(sentPayloads[1].messages).toHaveLength(1);
-    expect(sentPayloads[1].messages[0]).toEqual({
-      id: toolMsgId,
-      role: "tool",
-      toolCallId: "call_approve_1",
-      content: '{"approved":true}',
-    });
-    expect("name" in sentPayloads[1].messages[0]!).toBe(false);
+  it("rejects unsupported or oversized files before reading them", async () => {
+    await expect(readAttachments([new File(["a"], "a", { type: "text/plain" })])).rejects.toThrow("JPEG");
+    const file = new File([new Uint8Array(6 * 1024 * 1024)], "a", { type: "image/jpeg" });
+    await expect(readAttachments([file, file])).rejects.toThrow("10 MiB");
   });
 });

@@ -17,6 +17,7 @@ class ApprovalGate:
     ) -> None:
         self.bus = bus
         self._on_request = on_request
+        self.on_change: Callable[[], None] | None = None
         self._pending: dict[str, tuple[asyncio.Future[bool], ApprovalRequestEvent]] = {}
 
     def pending_requests(self) -> list[ApprovalRequestEvent]:
@@ -37,6 +38,8 @@ class ApprovalGate:
             return await future
         finally:
             self._pending.pop(request_id, None)
+            if self.on_change is not None:
+                self.on_change()
 
     def resolve(self, request_id: str, approved: bool) -> bool:
         entry = self._pending.get(request_id)

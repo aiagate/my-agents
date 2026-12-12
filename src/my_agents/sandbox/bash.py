@@ -4,7 +4,7 @@ Only the local adapter runs on the host and is not an isolation boundary. The
 container adapters mount the workspace read-write at ``/workspace`` and expose a
 bounded slice of the vault at ``/vault``: ``00_inbox`` and ``01_handoffs`` are
 staged and committed back, non-UTF-8 or unsafe entries are skipped, deletions
-never propagate, and ``10_memory``/``MEMORY.md`` are read-only.
+never propagate, and ``10_memory``, ``MEMORY.md``, ``TOOLS.md`` and ``USER.md`` are read-only.
 """
 
 import asyncio
@@ -30,6 +30,8 @@ _VAULT_MOUNTS: tuple[tuple[str, str, str], ...] = (
     ("01_handoffs", "/vault/01_handoffs", "rw"),
     ("10_memory", "/vault/10_memory", "ro"),
     ("MEMORY.md", "/vault/MEMORY.md", "ro"),
+    ("TOOLS.md", "/vault/TOOLS.md", "ro"),
+    ("USER.md", "/vault/USER.md", "ro"),
 )
 
 
@@ -500,11 +502,13 @@ class _ContainerSandbox:
             elif name == "01_handoffs":
                 source = handoffs_mount_path if handoffs_mount_path is not None else None
             else:
-                candidate = vault / name
-                source = candidate if candidate.exists() and not candidate.is_symlink() else None
+                source = vault / name
             if source is None:
                 continue
-            if mode == "rw" and not _is_mountable_dir(source):
+            if name.endswith(".md"):
+                if not source.is_file(follow_symlinks=False):
+                    continue
+            elif not _is_mountable_dir(source):
                 continue
             specs.append(f"{source}:{target}:{mode}")
         return specs

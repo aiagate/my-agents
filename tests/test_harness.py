@@ -113,11 +113,34 @@ def test_build_system_prompt(tmp_path: Path) -> None:
 
     with_memory = build_system_prompt(workspace, vault, memory_index="- note A", extra_instructions="Extra rules")
     assert "## Long-Term Memory Index\n- note A" in with_memory
-    assert with_memory.endswith("Extra rules")
+    assert with_memory.index("Extra rules") < with_memory.index("Long-Term Memory Index")
 
     no_vault = build_system_prompt(workspace)
     assert "Obsidian Vault" not in no_vault
     assert "writable" not in no_vault
+
+
+@pytest.mark.parametrize(
+    ("foreground", "proactive", "expected"),
+    [
+        (True, False, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY"]),
+        (True, True, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY", "PROACTIVE_PREFERENCES"]),
+        (False, False, ["AGENTS", "TOOLS"]),
+    ],
+)
+def test_prompt_keeps_notes_after_role_and_runtime(
+    tmp_path: Path, foreground: bool, proactive: bool, expected: list[str]
+) -> None:
+    names = ["TOOLS", "USER", "MEMORY", "SOUL", "AGENTS", "IDENTITY", "PROACTIVE_PREFERENCES", "OTHER"]
+    notes = {f"{name}.md": f"note-{name}" for name in names}
+    prompt = build_system_prompt(
+        tmp_path, notes=notes, foreground=foreground, proactive=proactive, memory_index="old index"
+    )
+    assert prompt.startswith("## Conversation" if foreground else "## Background work")
+    assert ("agent_event" in prompt) is proactive
+    assert "old index" not in prompt
+    assert [line for line in prompt.splitlines() if line.startswith("note-")] == [f"note-{name}" for name in expected]
+    assert prompt.index("Workspace:") < prompt.index("note-")
 
 
 def test_resolve_agent_paths_prefers_the_sandbox_over_sandbox_mode(tmp_path: Path) -> None:

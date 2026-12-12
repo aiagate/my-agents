@@ -3,7 +3,10 @@
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from my_agents.config import Settings
+from my_agents.main import create_app
 from my_agents.memory import MEMORY_INDEX_NAME, Vault, VaultRole
 
 
@@ -25,8 +28,66 @@ def test_ensure_initialized_creates_layout(tmp_path: Path) -> None:
     root = tmp_path / "nested" / "vault"
 
     assert Vault(root).ensure_initialized() == root
-    for name in ("00_inbox", "01_handoffs", "10_memory/rules", "99_archive"):
+    for name in (
+        "00_inbox",
+        "01_handoffs",
+        "10_memory/rules",
+        "10_memory/daily",
+        "10_memory/people",
+        "10_memory/groups",
+        "99_archive",
+    ):
         assert (root / name).is_dir()
+
+
+def test_startup_adds_only_missing_templates(tmp_path: Path, tmp_vault: Path) -> None:
+    settings = Settings(
+        obsidian_vault_path=tmp_vault,
+        db_path=tmp_path / "test.db",
+        workspace_path=tmp_path / "workspace",
+    )
+    vault = Vault(tmp_vault)
+    with TestClient(create_app(settings, enable_scheduler=False)):
+        assert {p.name for p in vault.list_notes()} == {
+            "SOUL.md",
+            "IDENTITY.md",
+            "AGENTS.md",
+            "USER.md",
+            "TOOLS.md",
+            "PROACTIVE_PREFERENCES.md",
+        }
+        assert vault.read_prompt_notes(foreground=True, proactive=True) == {}
+        assert vault.read_prompt_notes(foreground=False) == {}
+
+    existing = {path: f"custom {path}\n" for path in [*vault.list_notes(), Path(MEMORY_INDEX_NAME)]}
+    for path, content in existing.items():
+        (tmp_vault / path).write_text(content, encoding="utf-8")
+    vault.ensure_initialized(create_prompt_notes=True)
+    assert {path: vault.read_note(path) for path in existing} == existing
+
+
+def test_prompt_notes_are_selected_before_reading(session: Vault) -> None:
+    foreground = {"SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "AGENTS.md"}
+    for name in foreground | {"TOOLS.md", "PROACTIVE_PREFERENCES.md"}:
+        (session.root / name).write_text(f"content of {name}", encoding="utf-8")
+        with pytest.raises(PermissionError):
+            session.write_note(name, "override")
+        with pytest.raises(PermissionError):
+            session.delete_note(name)
+
+    assert set(session.read_prompt_notes(foreground=True)) == foreground
+    assert set(session.read_prompt_notes(foreground=True, proactive=True)) == foreground | {"PROACTIVE_PREFERENCES.md"}
+    assert set(session.read_prompt_notes(foreground=False, proactive=True)) == {"AGENTS.md", "TOOLS.md"}
+
+    (session.root / "AGENTS.md").unlink()
+    (session.root / "TOOLS.md").write_text(" \n", encoding="utf-8")
+    (session.root / "SOUL.md").unlink()
+    (session.root / "SOUL.md").symlink_to(session.root / "USER.md")
+    assert session.read_prompt_notes(foreground=False) == {}
+    with pytest.raises(ValueError, match="symbolic links"):
+        session.read_prompt_notes(foreground=True)
+    with pytest.raises(ValueError, match="symbolic links"):
+        session.ensure_initialized(create_prompt_notes=True)
 
 
 def test_memory_index_roundtrip_is_consolidation_only(consolidation: Vault, session: Vault, tmp_vault: Path) -> None:
@@ -157,14 +218,16 @@ def test_consolidation_creates_memory_notes_without_overwriting(consolidation: V
         session.create_memory_note("10_memory/rules/2025-01-01-y.md", "note\n")
 
 
-def test_symlinked_layout_directory_is_rejected(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["00_inbox", "10_memory"])
+def test_symlinked_layout_directory_is_rejected(tmp_path: Path, name: str) -> None:
     external = tmp_path / "external"
     external.mkdir()
-    (tmp_path / "vault" / "00_inbox").parent.mkdir(parents=True)
-    (tmp_path / "vault" / "00_inbox").symlink_to(external, target_is_directory=True)
+    (tmp_path / "vault").mkdir()
+    (tmp_path / "vault" / name).symlink_to(external, target_is_directory=True)
 
     with pytest.raises(ValueError):
         Vault(tmp_path / "vault").ensure_initialized()
+    assert not list(external.iterdir())
 
 
 def test_symlinked_vault_root_is_allowed(tmp_path: Path) -> None:

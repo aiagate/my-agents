@@ -1,49 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   randomUUID,
   type AgentSubscriber,
   type Message,
+  type RunAgentParameters,
   type ToolCall,
   type ToolMessage,
 } from "@ag-ui/client";
 import {
-  APPROVAL_TOOL_NAME,
-  FRONTEND_TOOLS,
+  THREAD_ID,
+  type SessionState,
+  subscribeSession,
+  resumeApproval,
+  readAttachments,
+  ACCEPTED_MEDIA,
   ServerHistoryHttpAgent,
   extractToolResults,
-  findPendingApproval,
-  loadThreadMessages,
-  parseApprovalArgs,
 } from "./agui";
 
-const THREAD_STORAGE_KEY = "my-agents:ag-ui:threadId";
 const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
-}
-
-function readOrCreateThreadId(): string {
-  try {
-    const existing = window.localStorage.getItem(THREAD_STORAGE_KEY);
-    if (existing && existing.trim()) {
-      return existing;
-    }
-  } catch {
-    // Ignore storage unavailability.
-  }
-  const fresh = randomUUID();
-  persistThreadId(fresh);
-  return fresh;
-}
-
-function persistThreadId(threadId: string): void {
-  try {
-    window.localStorage.setItem(THREAD_STORAGE_KEY, threadId);
-  } catch {
-    // Ignore storage unavailability.
-  }
 }
 
 function renderMessageText(content: Message["content"]): string {
@@ -109,7 +88,15 @@ function formatToolOutput(name: string, result: ToolMessage): string {
 }
 
 export function App() {
-  const [threadId, setThreadId] = useState<string>(() => readOrCreateThreadId());
+  const [session, setSession] = useState<SessionState>({ busy: false, interrupts: [], subagents: [] });
+  const approvals = session.interrupts.filter((item) => item.reason === "approval");
+  const [progress, setProgress] = useState("");
+  const [connected, setConnected] = useState(false);
+  const [attachments, setAttachments] = useState<Awaited<ReturnType<typeof readAttachments>>>([]);
+  const [reading, setReading] = useState(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const subscription = useRef<ReturnType<typeof subscribeSession> | null>(null);
+  const [responding, setResponding] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isRunning, setIsRunning] = useState(false);
@@ -118,6 +105,7 @@ export function App() {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const agentRef = useRef<ServerHistoryHttpAgent | null>(null);
+  const blocked = isRunning || isHydrating || !connected || session.busy || approvals.length > 0 || reading;
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -135,7 +123,7 @@ export function App() {
     let cancelled = false;
     const agent = new ServerHistoryHttpAgent({
       url: AG_UI_URL,
-      threadId,
+      threadId: THREAD_ID,
     });
     agentRef.current = agent;
     setMessages([]);
@@ -158,107 +146,117 @@ export function App() {
           setErrorText(error.message || "通信エラーが発生しました");
         }
       },
-      onRunFinalized: () => {
-        if (!cancelled) {
-          setIsRunning(false);
+      onStepStartedEvent: ({ event }) => {
+        if (!cancelled) setProgress(event.stepName === "foreground" ? "応答を準備中" : event.stepName);
+      },
+      onStepFinishedEvent: () => { if (!cancelled) setProgress(""); },
+      onActivitySnapshotEvent: ({ event }) => {
+        if (cancelled || event.activityType !== "progress") return;
+        const { status, tool } = event.content;
+        setProgress(status === "tool" ? `${tool} を実行中` : status === "thinking" ? "考えています…" : "");
+      },
+      onTextMessageStartEvent: () => { if (!cancelled) setProgress("応答を受信中"); },
+      onRunFinishedEvent: (result) => {
+        if (!cancelled && result.outcome === "interrupt") {
+          setSession((current) => ({ ...current, interrupts: result.interrupts }));
         }
       },
     };
     const { unsubscribe } = agent.subscribe(subscriber);
-
-    loadThreadMessages(AG_UI_URL, threadId)
-      .then((history) => {
-        if (cancelled) {
-          return;
-        }
-        agent.setMessages(history);
-        setMessages([...history]);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setErrorText(err instanceof Error ? err.message : "履歴の読み込みに失敗しました");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setIsHydrating(false);
-        }
-      });
+    const live = subscribeSession(AG_UI_URL, agent, {
+      state: setSession,
+      connected: (ready) => {
+        setConnected(ready);
+        if (ready) setIsHydrating(false);
+      },
+      error: setErrorText,
+    });
+    subscription.current = live;
 
     return () => {
       cancelled = true;
+      live.close();
       unsubscribe();
       agent.abortRun();
       if (agentRef.current === agent) {
         agentRef.current = null;
       }
     };
-  }, [threadId]);
+  }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isRunning]);
+  }, [messages, isRunning, approvals.length]);
 
   const toolResults = useMemo(() => extractToolResults(messages), [messages]);
-  const pendingApproval = useMemo(() => findPendingApproval(messages), [messages]);
 
-  const executeRun = useCallback(async () => {
+  const executeRun = async (parameters?: RunAgentParameters) => {
     const agent = agentRef.current;
-    if (!agent || isRunning) {
-      return;
-    }
+    const live = subscription.current;
+    if (!agent || !live || isRunning) return;
+    live.begin();
     setErrorText(null);
     setIsRunning(true);
     try {
-      await agent.runAgent({ tools: FRONTEND_TOOLS });
+      await agent.runAgent(parameters);
     } catch (err: unknown) {
       if (!(err instanceof DOMException && err.name === "AbortError")) {
         setErrorText(err instanceof Error ? err.message : "リクエストに失敗しました");
       }
     } finally {
+      setProgress("");
       setIsRunning(false);
+      live.finish();
     }
-  }, [isRunning]);
+  };
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = input.trim();
     const agent = agentRef.current;
-    if (!trimmed || !agent || isRunning || pendingApproval !== null) {
-      return;
-    }
-    setInput("");
+    if ((!trimmed && !attachments.length) || !agent || blocked) return;
     agent.addMessage({
       id: randomUUID(),
       role: "user",
-      content: trimmed,
+      content: attachments.length
+        ? [...(trimmed ? [{ type: "text" as const, text: trimmed }] : []), ...attachments]
+        : trimmed,
     });
-    setMessages([...agent.messages]);
-    await executeRun();
-  };
-
-  const handleApprove = async (toolCallId: string) => {
-    const agent = agentRef.current;
-    if (!agent || isRunning) {
-      return;
-    }
-    agent.addMessage({
-      id: randomUUID(),
-      role: "tool",
-      toolCallId,
-      content: JSON.stringify({ approved: true }),
-    });
-    setMessages([...agent.messages]);
-    await executeRun();
-  };
-
-  const handleNewThread = () => {
-    agentRef.current?.abortRun();
-    const nextThreadId = randomUUID();
-    persistThreadId(nextThreadId);
-    setThreadId(nextThreadId);
     setInput("");
-    setIsRunning(false);
+    setAttachments([]);
+    setMessages([...agent.messages]);
+    await executeRun();
+  };
+
+  const handleDecision = async (id: string, approved: boolean) => {
+    setResponding(true);
+    try {
+      const decision = resumeApproval(id, approved);
+      if (isRunning || agentRef.current?.pendingInterrupts.some((item) => item.id !== id)) {
+        // An independent approval must not consume this client's pending interrupt.
+        const responder = new ServerHistoryHttpAgent({ url: AG_UI_URL, threadId: THREAD_ID });
+        await responder.runAgent(decision);
+      } else {
+        await executeRun(decision);
+      }
+    } catch (error) {
+      if (error instanceof Error) setErrorText(error.message);
+    } finally {
+      setResponding(false);
+    }
+  };
+
+  const selectAttachments = async (files: File[]) => {
+    if (!files.length) return;
+    setReading(true);
+    try {
+      setAttachments(await readAttachments(files));
+      setErrorText(null);
+    } catch (error) {
+      if (error instanceof Error) setErrorText(error.message);
+    } finally {
+      setReading(false);
+    }
   };
 
   const handleInstall = async () => {
@@ -272,34 +270,6 @@ export function App() {
 
   const renderToolCall = (call: ToolCall) => {
     const result = toolResults.get(call.id);
-    if (call.function.name === APPROVAL_TOOL_NAME) {
-      const parsed = parseApprovalArgs(call.function.arguments);
-      if (result) {
-        return (
-          <div key={call.id} className="approval-resolved">
-            承認済み: {parsed.action}
-          </div>
-        );
-      }
-      return (
-        <div key={call.id} className="approval-card">
-          <div className="approval-label">承認リクエスト</div>
-          <div className="approval-action">{parsed.action}</div>
-          {parsed.detail ? <pre className="tool-pre">{parsed.detail}</pre> : null}
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={isRunning}
-            onClick={() => {
-              void handleApprove(call.id);
-            }}
-          >
-            承認
-          </button>
-        </div>
-      );
-    }
-
     const argsText = formatToolArgs(call.function.name, call.function.arguments);
     const outputText = result ? formatToolOutput(call.function.name, result) : "";
     return (
@@ -326,8 +296,8 @@ export function App() {
       <header className="header">
         <div className="header-title">
           <h1>my-agents</h1>
-          <span className="thread-chip">{threadId.slice(0, 8)}</span>
-          {isRunning ? <span className="status-dot" aria-label="実行中" /> : null}
+          {isRunning || session.busy ? <span className="status-dot" aria-label="実行中" /> : null}
+          {!connected && <span className="session-status" role="status">接続中…</span>}
         </div>
         <div className="header-actions">
           {installPrompt ? (
@@ -335,9 +305,6 @@ export function App() {
               インストール
             </button>
           ) : null}
-          <button type="button" className="btn" onClick={handleNewThread}>
-            新規
-          </button>
         </div>
       </header>
 
@@ -360,14 +327,23 @@ export function App() {
           <div className="empty-state">履歴を読み込んでいます…</div>
         ) : messages.length === 0 ? (
           <div className="empty-state">
-            AG-UI サーバー履歴モードで接続しています。メッセージを送って会話を開始してください。
+            メッセージを送って会話を開始してください。
           </div>
         ) : (
           messages.map((message) => {
             if (message.role === "user") {
               return (
                 <div key={message.id} className="msg-row">
-                  <div className="bubble bubble-user">{renderMessageText(message.content)}</div>
+                  <div className="bubble bubble-user">{typeof message.content === "string" ? message.content : message.content.map((part, i) => {
+                    if (part.type === "text") return part.text;
+                    if ((part.type === "image" || part.type === "audio") && part.source.type === "data") {
+                      const src = `data:${part.source.mimeType};base64,${part.source.value}`;
+                      return part.type === "image"
+                        ? <img key={i} src={src} alt="添付画像" loading="lazy" />
+                        : <audio key={i} src={src} controls preload="none" />;
+                    }
+                    return `[${part.type}]`;
+                  })}</div>
                 </div>
               );
             }
@@ -402,18 +378,50 @@ export function App() {
             return null;
           })
         )}
+        {approvals.map((request) => (
+          <div key={request.id} className="approval-card">
+            <div className="approval-label">承認リクエスト {request.metadata?.taskId}</div>
+            <div className="approval-action">{request.message}</div>
+            {request.metadata?.detail && <pre className="tool-pre">{request.metadata?.detail}</pre>}
+            <button type="button" className="btn btn-primary" disabled={responding || !connected}
+              onClick={() => void handleDecision(request.id, true)}>承認</button>
+            <button type="button" className="btn btn-danger" disabled={responding || !connected}
+              onClick={() => void handleDecision(request.id, false)}>拒否</button>
+          </div>
+        ))}
         <div ref={bottomRef} />
       </main>
 
+      <div className="session-status" role="status">
+        {progress || (session.busy && !approvals.length ? "処理中…" : "")}
+        {session.subagents.length > 0 && <div>サブエージェント実行中 · {session.subagents.map((item) => item.name).join("、")}</div>}
+      </div>
+      {attachments.length > 0 && (
+        <div className="attachments">
+          {attachments.map((part, index) => (
+            <button key={index} className="btn" type="button"
+              onClick={() => setAttachments((items) => items.filter((_, i) => i !== index))}>
+              {part.type === "image" ? "画像" : "音声"} {index + 1} ×
+            </button>
+          ))}
+        </div>
+      )}
       <form className="composer" onSubmit={(e) => void handleSubmit(e)}>
+        <input type="file" multiple hidden ref={fileRef} accept={ACCEPTED_MEDIA.join(",")}
+          onChange={(event) => {
+            void selectAttachments(Array.from(event.target.files ?? []));
+            event.target.value = "";
+          }} />
+        <button className="btn" type="button" onClick={() => fileRef.current?.click()} disabled={blocked}
+          aria-label="画像・音声ファイルを添付" title="画像・音声ファイルを添付">＋</button>
         <input
           className="composer-input"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          disabled={isRunning || isHydrating || pendingApproval !== null}
+          disabled={blocked}
           placeholder={
-            pendingApproval !== null
-              ? "上の承認ボタンを押してください"
+            approvals.length > 0
+              ? "上のリクエストを承認または拒否してください"
               : isRunning
                 ? "応答を受信中…"
                 : "メッセージを入力"
@@ -434,7 +442,7 @@ export function App() {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={isHydrating || pendingApproval !== null || !input.trim()}
+            disabled={blocked || (!input.trim() && !attachments.length)}
           >
             送信
           </button>

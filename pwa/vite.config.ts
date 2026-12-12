@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      "/ag-ui": {
+      "^/ag-ui": {
         target: "http://127.0.0.1:8000",
         changeOrigin: true,
         configure: (proxy) => {

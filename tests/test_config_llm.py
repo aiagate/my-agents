@@ -215,3 +215,59 @@ async def test_chat_error_body_is_not_truncated() -> None:
         await client.chat([{"role": "user", "content": "hi"}])
     assert "500" in str(excinfo.value)
     assert body in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_stream_emits_text_before_finish_and_assembles_tools_and_usage() -> None:
+    deltas: list[str] = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b': comment\n\ndata: {"choices":[{"delta":{"content":"hi "}}]}\n\n'
+            assert deltas == ["hi "]
+            first = [
+                {"index": 0, "id": "a", "function": {"name": "run", "arguments": '{"cmd":'}},
+                {"index": 1, "id": "b", "function": {"name": "other", "arguments": "{}"}},
+            ]
+            last = [{"index": 0, "function": {"arguments": '"ls"}'}}]
+            for delta in ({"content": "there", "tool_calls": first}, {"tool_calls": last}):
+                yield f'data: {json.dumps({"choices": [{"delta": delta}]})}\n\n'.encode()
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+            yield b'data: {"choices":[],"usage":{"total_tokens":12}}\n\ndata: [DONE]\n\n'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["stream"] and payload["stream_options"]["include_usage"]
+        return httpx.Response(200, headers={"content-type": "text/event-stream; charset=utf-8"}, stream=Stream())
+
+    response = await _client(_settings(), httpx.MockTransport(handler)).chat([], on_delta=deltas.append)
+    assert deltas == ["hi ", "there"]
+    assert response.content == "hi there"
+    assert response.total_tokens == 12
+    assert [(call.id, call.name, call.arguments) for call in response.tool_calls] == [
+        ("a", "run", {"cmd": "ls"}),
+        ("b", "other", {}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_stream_rejects_truncated_tool_call() -> None:
+    delta = {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "run", "arguments": "{}"}}]}
+    response = httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text=f'data: {json.dumps({"choices": [{"delta": delta}]})}\n\n',
+    )
+    client = _client(_settings(), httpx.MockTransport(lambda _: response))
+    with pytest.raises(RuntimeError, match="incomplete"):
+        await client.chat([], on_delta=lambda _: None)
+
+
+@pytest.mark.anyio
+async def test_stream_handles_nonstreaming_provider_without_retry() -> None:
+    response = httpx.Response(200, json={"choices": [{"message": {"content": "done"}}]})
+    client = _client(_settings(), httpx.MockTransport(lambda _: response))
+    deltas: list[str] = []
+    reply = await client.chat([], on_delta=deltas.append)
+    assert reply.content == "done"
+    assert not deltas

@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from socket import socket
 from typing import Any, TypeGuard
 from urllib.parse import urlsplit
 
@@ -23,9 +24,8 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic_ai.models import Model
 
-from my_agents.ag_ui import AgUIService, AgUIThreadStore
+from my_agents.ag_ui import AgUIService
 from my_agents.bus import (
     ApprovalRequestEvent,
     ApprovalResponseEvent,
@@ -932,8 +932,6 @@ def create_app(
     worker_llm: LLMClient | None = None,
     allowed_hosts: set[str] | None = None,
     enable_scheduler: bool = True,
-    ag_ui_model: Model | None = None,
-    ag_ui_store: AgUIThreadStore | None = None,
     pwa_dist_dir: Path | None = None,
 ) -> FastAPI:
     app_settings = load_settings() if settings is None else settings
@@ -946,19 +944,10 @@ def create_app(
     vault = Vault(app_settings.obsidian_vault_path)
     consolidation = DailyConsolidation(Vault(app_settings.obsidian_vault_path, VaultRole.CONSOLIDATION))
     store = HistoryStore(app_settings.workspace_path / "history.json") if history is None else history
-    ag_ui_thread_store = AgUIThreadStore(app_settings.db_path) if ag_ui_store is None else ag_ui_store
     meter = ResourceMeter(
         app_settings.max_context_tokens,
         app_settings.input_cost_per_1m,
         app_settings.output_cost_per_1m,
-    )
-    ag_ui_service = AgUIService(
-        app_settings,
-        bash,
-        vault,
-        ag_ui_thread_store,
-        meter=meter,
-        model=ag_ui_model,
     )
     ws_manager = ConnectionManager()
 
@@ -990,6 +979,7 @@ def create_app(
 
     async def broadcast_approval(event: ApprovalRequestEvent) -> None:
         # Push straight to the socket: the foreground may be busy in a turn.
+        ag_ui_service.approval_requested(event)
         await ws_manager.broadcast(_approval_payload(event))
 
     gate = ApprovalGate(event_bus, on_request=broadcast_approval)
@@ -1024,6 +1014,11 @@ def create_app(
         on_response=send_assistant,
         on_error=send_error,
     )
+    ag_ui_service = AgUIService(
+        session,
+        configured=llm is not None or bool(app_settings.llm_base_url.strip() and app_settings.llm_model.strip()),
+    )
+    workers.on_status = ag_ui_service.live.worker_status
     mcp_receiver = MCPEventsReceiver(event_bus)
     scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
     monitor = HeartbeatMonitor(event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault)))
@@ -1121,6 +1116,7 @@ def create_app(
                     return
                 # Bash or a user may edit the file while the voice providers run.
                 record_voice_exchange(voice_history(), turn)
+            ag_ui_service.live.changed()
             if seq != voice_turn_seq:
                 return
             await ws_manager.broadcast({"type": "voice_transcript", "text": turn.transcript})
@@ -1200,7 +1196,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-        vault.ensure_initialized()
+        ag_ui_service.live.closing = False
+        vault.ensure_initialized(create_prompt_notes=True)
         await event_bus.start()
         if enable_scheduler:
             scheduler.add_cron_job(
@@ -1224,6 +1221,7 @@ def create_app(
             # Stop new work first, then release waiters, then drain, then the bus.
             if enable_scheduler:
                 scheduler.stop()
+            await ag_ui_service.close()
             await session.stop()
             await workers.stop()
             gate.cancel_all()
@@ -1231,7 +1229,6 @@ def create_app(
             while voice_tasks:
                 await asyncio.gather(*list(voice_tasks), return_exceptions=True)
                 await asyncio.sleep(0)
-            await ag_ui_service.close()
             await event_bus.close()
 
     app = FastAPI(lifespan=lifespan)
@@ -1253,7 +1250,6 @@ def create_app(
     app.state.history = store
     app.state.meter = meter
     app.state.ag_ui = ag_ui_service
-    app.state.ag_ui_store = ag_ui_thread_store
 
     @app.middleware("http")
     async def guard_host_origin(request: Request, call_next: Callable[[Request], Any]) -> Any:
@@ -1286,13 +1282,13 @@ def create_app(
     async def ag_ui_endpoint(request: Request) -> Response:
         return await ag_ui_service.handle_request(request)
 
-    @app.get("/ag-ui/threads/{thread_id}/messages")
-    async def ag_ui_thread_messages(thread_id: str) -> dict[str, Any]:
-        return {"threadId": thread_id, "messages": ag_ui_service.dump_thread_messages(thread_id)}
+    @app.get("/ag-ui/connect")
+    async def ag_ui_connect() -> Response:
+        return ag_ui_service.connect()
 
-    @app.delete("/ag-ui/threads/{thread_id}")
-    async def ag_ui_delete_thread(thread_id: str) -> dict[str, Any]:
-        return {"threadId": thread_id, "deleted": ag_ui_thread_store.delete(thread_id)}
+    @app.get("/ag-ui/threads/main/messages")
+    async def ag_ui_thread_messages() -> Response:
+        return ag_ui_service.messages()
 
     @app.get("/api/voice/providers")
     @app.get("/api/voice/config")
@@ -1559,7 +1555,16 @@ def create_app(
 
 def main() -> None:
     settings = load_settings()
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
+    app = create_app(settings)
+
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets: list[socket] | None = None) -> None:
+            # Uvicorn drains HTTP requests before lifespan teardown. End the
+            # open subscriptions first, otherwise shutdown waits indefinitely.
+            await app.state.ag_ui.close()
+            await super().shutdown(sockets)
+
+    Server(uvicorn.Config(app, host=settings.host, port=settings.port)).run()
 
 
 if __name__ == "__main__":

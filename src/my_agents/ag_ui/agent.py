@@ -1,199 +1,220 @@
-"""Pydantic AI AG-UI adapter service integrated with my-agents Vault and BashSandbox."""
+"""Translate AG-UI HTTP/SSE runs into turns on the single foreground session."""
 
-import inspect
-import json
+import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import asdict, dataclass
-from typing import Annotated, Any, Protocol
+from typing import Any
+from uuid import uuid4
 
-from ag_ui.core import BaseEvent
+from ag_ui import core
+from ag_ui.encoder import EventEncoder
 from fastapi import Request, Response
-from fastapi.responses import JSONResponse
-from openai import AsyncOpenAI
-from pydantic import Field, ValidationError
-from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai.models import Model
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.run import AgentRunResult
-from pydantic_ai.ui.ag_ui import AGUIAdapter
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import ValidationError
 
-from my_agents.ag_ui.store import AgUIThreadStore
-from my_agents.config import Settings
-from my_agents.harness import ResourceMeter, build_system_prompt, parse_bash_arguments
-from my_agents.harness.prompt import resolve_agent_paths
-from my_agents.memory import Vault
-from my_agents.sandbox import BashResult
+from my_agents.bus import ApprovalRequestEvent
+from my_agents.harness import HistoryError
+from my_agents.sessions import ForegroundSession
 
-_APPROVAL_INSTRUCTIONS = (
-    "If the frontend provides the `request_approval` tool, call it before performing destructive, "
-    "external, or user-requested approval actions and wait for its result before proceeding."
-)
+from .live import LiveSession, interrupt, messages
+from .media import to_openai
+
+type Content = str | list[dict[str, Any]]
+type Output = asyncio.Queue[core.BaseEvent | core.Interrupt | None]
 
 
-class BashExecutor(Protocol):
-    async def execute(self, command: str, timeout_sec: int | None = None) -> BashResult: ...
+def _sse(stream: AsyncIterator[str]) -> StreamingResponse:
+    return StreamingResponse(
+        stream, media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+    )
 
 
-@dataclass(slots=True)
-class AgUIDeps:
-    """Dependencies injected into each AG-UI agent run."""
+class _Turn:
+    """A gate may pause one foreground turn across multiple AG-UI runs."""
 
-    settings: Settings
-    bash_sandbox: BashExecutor
-    vault: Vault
-    meter: ResourceMeter | None = None
+    def __init__(self, session: ForegroundSession, content: Content) -> None:
+        self.output: Output = asyncio.Queue()
+        self.message_id: str | None = None
+        self.owner: asyncio.Task[Any] | None = None
+        self.task = asyncio.create_task(session.run_turn(content, on_message=self.message, on_delta=self.delta))
+        self.task.add_done_callback(lambda _: self.output.put_nowait(None))
 
+    def delta(self, text: str) -> None:
+        if not text:
+            return
+        if self.message_id is None:
+            self.message_id = uuid4().hex
+            self.output.put_nowait(core.TextMessageStartEvent(message_id=self.message_id, role="assistant"))
+        self.output.put_nowait(core.TextMessageContentEvent(message_id=self.message_id, delta=text))
 
-def build_ag_ui_agent() -> Agent[AgUIDeps, str]:
-    """Create the Pydantic AI agent wired to Vault memory and ``execute_bash``."""
-    agent: Agent[AgUIDeps, str] = Agent(None, deps_type=AgUIDeps)
-
-    @agent.instructions
-    def _build_instructions(ctx: RunContext[AgUIDeps]) -> str:
-        workspace_path, vault_path = resolve_agent_paths(ctx.deps.bash_sandbox, ctx.deps.settings)
-        return build_system_prompt(
-            workspace_path,
-            vault_path,
-            ctx.deps.vault.read_memory_index(),
-            foreground=False,
-            can_dispatch=False,
-            extra_instructions=_APPROVAL_INSTRUCTIONS,
-        )
-
-    @agent.tool
-    async def execute_bash(
-        ctx: RunContext[AgUIDeps],
-        command: Annotated[str, Field(description="Shell command to execute.")],
-        timeout_sec: Annotated[int, Field(ge=1, description="Positive timeout in seconds; there is no upper limit.")],
-    ) -> str:
-        """Run a shell command in the workspace."""
-        try:
-            parsed_command, parsed_timeout = parse_bash_arguments({"command": command, "timeout_sec": timeout_sec})
-        except ValueError as exc:
-            raise ModelRetry(str(exc)) from exc
-        result = await ctx.deps.bash_sandbox.execute(parsed_command, parsed_timeout)
-        return json.dumps(asdict(result), ensure_ascii=False)
-
-    return agent
+    def message(self, message: dict[str, Any]) -> None:
+        # Match gate requests to the actual executing task, never a queued turn or a child worker.
+        self.owner = asyncio.current_task()
+        if message["role"] == "tool":
+            self.output.put_nowait(
+                core.ToolCallResultEvent(
+                    message_id=uuid4().hex,
+                    tool_call_id=message["tool_call_id"],
+                    content=message["content"],
+                    role="tool",
+                )
+            )
+            return
+        if self.message_id is None:
+            self.delta(message.get("content") or "")
+        parent = self.message_id or uuid4().hex
+        if self.message_id is not None:
+            self.output.put_nowait(core.TextMessageEndEvent(message_id=self.message_id))
+            self.message_id = None
+        for call in message.get("tool_calls", []):
+            function = call["function"]
+            self.output.put_nowait(
+                core.ToolCallStartEvent(
+                    tool_call_id=call["id"], tool_call_name=function["name"], parent_message_id=parent
+                )
+            )
+            self.output.put_nowait(core.ToolCallArgsEvent(tool_call_id=call["id"], delta=function["arguments"]))
+            self.output.put_nowait(core.ToolCallEndEvent(tool_call_id=call["id"]))
 
 
 class AgUIService:
-    """Coordinate AG-UI HTTP SSE runs with server-owned per-thread SQLite history."""
+    def __init__(self, session: ForegroundSession, *, configured: bool = True) -> None:
+        self.session = session
+        self.configured = configured
+        self.live = LiveSession(session)
+        self.turns: set[_Turn] = set()
+        self.paused: dict[str, _Turn] = {}
 
-    def __init__(
-        self,
-        settings: Settings,
-        bash_sandbox: BashExecutor,
-        vault: Vault,
-        thread_store: AgUIThreadStore,
-        *,
-        meter: ResourceMeter | None = None,
-        model: Model | None = None,
-        agent: Agent[AgUIDeps, str] | None = None,
-    ) -> None:
-        self._settings = settings
-        self._bash_sandbox = bash_sandbox
-        self._vault = vault
-        self.thread_store = thread_store
-        self._meter = meter
-        self._model = model
-        self.agent = build_ag_ui_agent() if agent is None else agent
-        self._openai_client: AsyncOpenAI | None = None
-        self._cached_model: Model | None = None
+    def connect(self) -> StreamingResponse:
+        return _sse(self.live.subscribe())
 
-    def resolve_model(self) -> Model:
-        """Return the injected model or lazily build an OpenAI-compatible Pydantic AI model."""
-        if self._model is not None:
-            return self._model
-        if self._cached_model is not None:
-            return self._cached_model
-        base_url = self._settings.llm_base_url.strip()
-        model_name = self._settings.llm_model.strip()
-        if not base_url or not model_name:
-            raise RuntimeError("LLM_BASE_URL and LLM_MODEL are required")
-        self._openai_client = AsyncOpenAI(
-            base_url=base_url,
-            api_key=self._settings.llm_api_key or "not-set",
-            timeout=self._settings.llm_timeout_sec,
-        )
-        self._cached_model = OpenAIChatModel(
-            model_name,
-            provider=OpenAIProvider(openai_client=self._openai_client),
-        )
-        return self._cached_model
-
-    async def handle_request(self, request: Request) -> Response:
-        """Parse an AG-UI ``RunAgentInput`` request and stream SSE events."""
+    def messages(self) -> JSONResponse:
         try:
-            adapter = await AGUIAdapter[AgUIDeps, str].from_request(
-                request,
-                agent=self.agent,
-                manage_message_history="server",
-            )
-        except ValidationError as exc:
-            return Response(
-                content=exc.json(include_input=False),
-                media_type="application/json",
-                status_code=422,
-            )
+            return JSONResponse({"threadId": "main", "messages": messages(self.session)})
+        except HistoryError as exc:
+            return JSONResponse({"code": exc.code, "message": exc.message}, status_code=500)
+        except ValueError:
+            return JSONResponse({"code": "invalid_history"}, status_code=500)
 
-        try:
-            model = self.resolve_model()
-        except RuntimeError as exc:
-            return JSONResponse({"code": "llm_not_configured", "message": str(exc)}, status_code=503)
+    def approval_requested(self, event: ApprovalRequestEvent) -> None:
+        self.live.changed()
+        for turn in self.turns:
+            if turn.owner is asyncio.current_task():
+                self.paused[event.request_id] = turn
+                turn.output.put_nowait(interrupt(event))
+                # Only a new run may consume results after the interrupt.
+                turn.output = asyncio.Queue()
+                break
 
-        thread_id = adapter.run_input.thread_id
-        deps = AgUIDeps(
-            settings=self._settings,
-            bash_sandbox=self._bash_sandbox,
-            vault=self._vault,
-            meter=self._meter,
-        )
-
-        def on_complete(result: AgentRunResult[Any]) -> None:
-            self.thread_store.save(thread_id, result.all_messages())
-            if self._meter is not None:
-                usage = result.usage
-                self._meter.record_usage(
-                    usage.input_tokens or 0,
-                    usage.output_tokens or 0,
-                    usage.total_tokens or 0,
-                )
-
-        async def locked_stream() -> AsyncIterator[BaseEvent]:
-            async with self.thread_store.lock_for(thread_id):
-                stored = self.thread_store.load(thread_id)
-                stream = adapter.run_stream(
-                    message_history=stored,
-                    model=model,
-                    deps=deps,
-                    on_complete=on_complete,
-                )
-                aclose = getattr(stream, "aclose", None)
-                try:
-                    async for event in stream:
-                        yield event
-                finally:
-                    if callable(aclose):
-                        pending = aclose()
-                        if inspect.isawaitable(pending):
-                            await pending
-
-        return adapter.streaming_response(locked_stream())
-
-    def dump_thread_messages(self, thread_id: str) -> list[dict[str, Any]]:
-        """Serialize stored thread messages into AG-UI ``Message`` dictionaries."""
-        stored = self.thread_store.load(thread_id)
-        if not stored:
-            return []
-        dumped = AGUIAdapter.dump_messages(stored)
-        return [message.model_dump(mode="json", by_alias=True, exclude_none=True) for message in dumped]
+    def _forget(self, turn: _Turn) -> None:
+        self.turns.discard(turn)
+        for key in [key for key, value in self.paused.items() if value is turn]:
+            del self.paused[key]
+        if not turn.task.cancelled():
+            turn.task.exception()  # Also retrieve failures after an out-of-band WebSocket decision.
 
     async def close(self) -> None:
-        """Release HTTP client and SQLite store resources."""
-        if self._openai_client is not None:
-            await self._openai_client.close()
-            self._openai_client = None
-        self._cached_model = None
-        self.thread_store.close()
+        self.live.closing = True
+        self.live.changed()
+        tasks = [turn.task for turn in self.turns]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def handle_request(self, request: Request) -> Response:
+        if self.live.closing:
+            return Response(status_code=503)
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            return Response(status_code=415)
+        try:
+            run = core.RunAgentInput.model_validate_json(await request.body())
+        except ValidationError as exc:
+            return Response(exc.json(include_input=False), media_type="application/json", status_code=422)
+
+        if run.thread_id != "main":
+            return JSONResponse({"code": "unknown_thread", "message": "Use threadId main"}, status_code=422)
+        if run.resume:
+            return self._resume(run)
+        # Never accept previous history, tool results or instructions from the client.
+        if len(run.messages) != 1 or not isinstance(run.messages[0], core.UserMessage):
+            return JSONResponse({"code": "invalid_turn", "message": "Send one user message"}, status_code=422)
+        try:
+            content = to_openai(run.messages[0].content)
+        except ValueError as exc:
+            return JSONResponse({"code": "invalid_turn", "message": str(exc)}, status_code=422)
+        if not self.configured:
+            return JSONResponse(
+                {"code": "llm_not_configured", "message": "LLM_BASE_URL and LLM_MODEL are required"}, status_code=503
+            )
+        return _sse(self._stream(run.run_id, content))
+
+    def _resume(self, run: core.RunAgentInput) -> Response:
+        if run.messages or not run.resume or len(run.resume) != 1:
+            return JSONResponse({"code": "invalid_resume"}, status_code=422)
+        entry = run.resume[0]
+        if entry.status == "cancelled":
+            approved = False
+        elif isinstance(entry.payload, dict) and isinstance(entry.payload.get("approved"), bool):
+            approved = entry.payload["approved"]
+        else:
+            return JSONResponse({"code": "invalid_decision"}, status_code=422)
+        # Resolve immediately, outside the turn lock held by the waiting tool.
+        gate = self.session.approval_gate
+        if gate is None or not gate.resolve(entry.interrupt_id, approved):
+            return JSONResponse({"code": "stale_interrupt"}, status_code=409)
+        turn = self.paused.pop(entry.interrupt_id, None)
+        return _sse(self._stream(run.run_id, None, turn, turn.output if turn else None))
+
+    async def _stream(
+        self, run_id: str, content: Content | None, turn: _Turn | None = None, output: Output | None = None
+    ) -> AsyncIterator[str]:
+        encode = EventEncoder().encode
+        paused = False
+        activity_id = uuid4().hex
+
+        def progress(status: str, **detail: str) -> str:
+            return encode(
+                core.ActivitySnapshotEvent(
+                    message_id=activity_id, activity_type="progress", content={"status": status, **detail}
+                )
+            )
+
+        try:
+            yield encode(core.RunStartedEvent(thread_id="main", run_id=run_id, protocol_version="1.0"))
+            if content is not None and self.live.closing:
+                yield encode(core.RunErrorEvent(code="shutdown", message="Server is stopping"))
+                return
+            if content is not None:
+                turn = _Turn(self.session, content)
+                self.turns.add(turn)
+                turn.task.add_done_callback(lambda _: self._forget(turn))
+                output = turn.output
+            outcome: core.RunFinishedOutcome = core.RunFinishedSuccessOutcome()
+            if turn is not None and output is not None:
+                yield encode(core.StepStartedEvent(step_name="foreground"))
+                yield progress("thinking")
+                while (event := await output.get()) is not None:
+                    if isinstance(event, core.Interrupt):
+                        outcome = core.RunFinishedInterruptOutcome(interrupts=[event])
+                        break
+                    if isinstance(event, core.ToolCallStartEvent):
+                        yield progress("tool", tool=event.tool_call_name)
+                    yield encode(event)
+                    if isinstance(event, core.ToolCallResultEvent):
+                        yield progress("thinking")
+                if not isinstance(outcome, core.RunFinishedInterruptOutcome):
+                    if turn.task.cancelled():
+                        outcome = core.RunFinishedCancelledOutcome()
+                    else:
+                        turn.task.result()
+                yield progress("done")
+                yield encode(core.StepFinishedEvent(step_name="foreground"))
+            paused = isinstance(outcome, core.RunFinishedInterruptOutcome)
+            yield encode(core.RunFinishedEvent(thread_id="main", run_id=run_id, outcome=outcome))
+        except HistoryError as exc:
+            yield encode(core.RunErrorEvent(code=exc.code, message=exc.message))
+        except Exception:
+            yield encode(core.RunErrorEvent(code="turn_failed", message="Foreground turn failed"))
+        finally:
+            if turn is not None and not paused and not turn.task.done():
+                turn.task.cancel()
+                await asyncio.gather(turn.task, return_exceptions=True)

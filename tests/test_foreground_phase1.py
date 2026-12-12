@@ -11,7 +11,9 @@ import pytest
 from my_agents.bus import (
     ApprovalResponseEvent,
     EventBus,
+    HeartbeatEvent,
     McpNotificationEvent,
+    ScheduledTaskEvent,
     UserMessageEvent,
     WorkerCompletedEvent,
 )
@@ -19,7 +21,7 @@ from my_agents.config import Settings
 from my_agents.harness import HistoryStore, ToolRegistry, bash_tool_spec
 from my_agents.llm import LLMResponse, ToolCall
 from my_agents.memory import Vault
-from my_agents.sandbox import BashResult
+from my_agents.sandbox import ApprovalGate, BashResult
 from my_agents.sessions import BackgroundWorkerManager, ForegroundSession
 
 
@@ -118,6 +120,81 @@ async def test_turn_succeeds_without_memory_index(tmp_path: Path, bus: EventBus)
     saved = session.history.load()
     assert saved[-1] == {"role": "assistant", "content": "hello"}
     assert any(m.get("content") == "hi" for m in saved)
+
+
+def _seed_prompt_notes(vault: Vault) -> None:
+    vault.ensure_initialized()
+    for name in ("SOUL", "IDENTITY", "USER", "AGENTS", "MEMORY", "TOOLS", "PROACTIVE_PREFERENCES"):
+        (vault.root / f"{name}.md").write_text(f"sentinel-{name}", encoding="utf-8")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "event",
+    [
+        HeartbeatEvent(summary="changed"),
+        ScheduledTaskEvent(job_id="daily", prompt="daily brief"),
+        McpNotificationEvent(source="calendar", event_name="changed", summary="new event"),
+        WorkerCompletedEvent(task_id="lookup", kind="research", status="completed", summary="found"),
+    ],
+)
+async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_path: Path, bus: EventBus, event) -> None:
+    llm = ScriptedLLM([LLMResponse("ok", ())] * 3)
+    session = _session(tmp_path, bus, llm)
+    _seed_prompt_notes(session.vault)
+
+    await session.run_turn("agent_event")
+    (session.vault.root / "SOUL.md").write_text("updated-persona", encoding="utf-8")
+    await session.handle_event(event)
+    await session.handle_event(UserMessageEvent(text="hello"))
+
+    direct, proactive, next_turn = (call[0]["content"] for call in llm.calls)
+    for prompt in (direct, proactive, next_turn):
+        for name in ("IDENTITY", "USER", "AGENTS", "MEMORY"):
+            assert f"sentinel-{name}" in prompt
+        assert "sentinel-TOOLS" not in prompt
+    assert "sentinel-SOUL" in direct
+    assert "updated-persona" in proactive and "updated-persona" in next_turn
+    assert "sentinel-SOUL" not in next_turn
+    assert "sentinel-PROACTIVE_PREFERENCES" in proactive
+    assert "sentinel-PROACTIVE_PREFERENCES" not in direct + next_turn
+    assert "sentinel-" not in json.dumps(session.history.load())
+
+
+@pytest.mark.anyio
+async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_path: Path, bus: EventBus) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class WorkerLLM(ScriptedLLM):
+        async def chat(self, messages, tools=None, response_format=None, model=None):
+            entered.set()
+            await release.wait()
+            return await super().chat(messages, tools)
+
+    vault = Vault(tmp_path / "vault")
+    _seed_prompt_notes(vault)
+    worker = WorkerLLM([LLMResponse("found", ())])
+    manager = BackgroundWorkerManager(bus, _settings(tmp_path), worker, FakeSandbox(), vault=vault)
+    dispatch = ToolCall("lookup", "dispatch_worker", {"kind": "research", "prompt": "check notes"})
+    llm = ScriptedLLM([LLMResponse("", (dispatch,)), LLMResponse("checking", ()), LLMResponse("still here", ())])
+    session = _session(tmp_path, bus, llm, worker_manager=manager)
+    try:
+        async with asyncio.timeout(3):
+            assert await session.run_turn("private question") == "checking"
+            await entered.wait()
+            assert await session.run_turn("hello?") == "still here"
+            release.set()
+            event = await bus.next_event()
+            assert isinstance(event, WorkerCompletedEvent) and event.summary == "found"
+    finally:
+        await manager.stop()
+
+    system = worker.calls[0][0]["content"]
+    assert "sentinel-AGENTS" in system and "sentinel-TOOLS" in system
+    for name in ("SOUL", "IDENTITY", "USER", "MEMORY", "PROACTIVE_PREFERENCES"):
+        assert f"sentinel-{name}" not in system
+    assert "private question" not in json.dumps(worker.calls)
+    assert worker.calls[0][1] == {"role": "user", "content": "check notes"}
 
 
 @pytest.mark.anyio
@@ -224,3 +301,134 @@ async def test_consumer_marks_failed_on_error(tmp_path: Path, bus: EventBus) -> 
         await _wait_status(tmp_path / "bus.db", event.event_id, "failed")
     finally:
         await session.stop()
+
+
+def _approval_batch() -> LLMResponse:
+    return LLMResponse(
+        content="",
+        tool_calls=(
+            ToolCall("ask", "request_approval", {"action": "Run command", "detail": "echo ok"}),
+            ToolCall("bash", "execute_bash", {"command": "echo ok", "timeout_sec": 5}),
+        ),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("approved", [True, False])
+async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: EventBus, approved: bool) -> None:
+    requested = asyncio.Event()
+
+    async def notify(event):
+        requested.set()
+
+    gate = ApprovalGate(bus, on_request=notify)
+    llm = ScriptedLLM([_approval_batch(), LLMResponse("first", ()), LLMResponse("second", ())])
+    sandbox = FakeSandbox()
+    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
+    first, second = [], []
+    async with asyncio.timeout(3):
+        active = asyncio.create_task(session.run_turn("one", on_message=first.append))
+        await requested.wait()
+        queued = asyncio.create_task(session.run_turn("two", on_message=second.append))
+        await asyncio.sleep(0)
+        assert not queued.done()
+        assert not sandbox.commands
+        assert len(first) == 1
+        [request] = gate.pending_requests()
+        assert (request.action_summary, request.reason) == ("Run command", "echo ok")
+        assert gate.resolve(request.request_id, approved)
+        assert await active == "first"
+        assert await queued == "second"
+    assert sandbox.commands == (["echo ok"] if approved else [])
+    history = session.history.load()
+    assert first == history[1:5]
+    assert json.loads(first[1]["content"]) == {"approved": approved}
+    assert second == [{"role": "assistant", "content": "second"}]
+    assert llm.calls[-1][1:] == history[:-1]
+
+
+@pytest.mark.anyio
+async def test_cancel_approval_releases_gate_and_turn(tmp_path: Path, bus: EventBus) -> None:
+    gate = ApprovalGate(bus)
+    sandbox = FakeSandbox()
+    llm = ScriptedLLM([_approval_batch(), LLMResponse("ok", ())])
+    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
+    started = asyncio.Event()
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(session.run_turn("ask", on_message=lambda _: started.set()))
+        await started.wait()
+        assert gate.pending_requests()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert gate.pending_requests() == []
+        assert not sandbox.commands
+        assert await session.run_turn("next") == "ok"
+
+
+@pytest.mark.anyio
+async def test_failed_listener_leaves_valid_history(tmp_path: Path, bus: EventBus) -> None:
+    def disconnect(message):
+        raise ConnectionError("closed")
+
+    session = _session(tmp_path, bus, ScriptedLLM([_approval_batch(), LLMResponse("ok", ())]))
+    with pytest.raises(ConnectionError, match="closed"):
+        await session.run_turn("ask", on_message=disconnect)
+    assert await session.run_turn("next") == "ok"
+
+
+@pytest.mark.anyio
+async def test_malformed_approval_blocks_earlier_action_and_retry(tmp_path: Path, bus: EventBus) -> None:
+    _, bash = _approval_batch().tool_calls
+    invalid = ToolCall("ask", "request_approval", {"action": ""})
+    llm = ScriptedLLM([LLMResponse("", (bash, invalid)), LLMResponse("", (bash,)), LLMResponse("ok", ())])
+    sandbox = FakeSandbox()
+    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=ApprovalGate(bus))
+    with pytest.raises(PermissionError):
+        await session.run_turn("ask")
+    assert not sandbox.commands
+    assert await session.run_turn("next") == "ok"
+
+
+@pytest.mark.anyio
+async def test_multimodal_input_and_transient_deltas(tmp_path: Path, bus: EventBus) -> None:
+    content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    received = []
+    snapshots = []
+
+    class StreamingLLM:
+        async def chat(self, messages, tools=None, *, on_delta):
+            assert messages[-1] == {"role": "user", "content": content}
+            on_delta("this ")
+            on_delta("image")
+            assert len(session.history.load()) == 1
+            return LLMResponse("this image", ())
+
+    session = _session(tmp_path, bus, StreamingLLM())
+    session.on_change = lambda: snapshots.append((session.turn_lock.locked(), len(session.history.load())))
+    await session.run_turn(content, on_delta=received.append, on_message=received.append)
+    assert received == ["this ", "image", {"role": "assistant", "content": "this image"}]
+    assert snapshots == [(True, 1), (True, 2), (False, 2)]
+    assert session.history.load()[0]["content"] == content
+
+
+@pytest.mark.anyio
+async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, bus: EventBus) -> None:
+    started = asyncio.Event()
+
+    class BlockingLLM:
+        async def chat(self, messages, tools=None, *, on_delta):
+            on_delta("partial")
+            started.set()
+            await asyncio.Event().wait()
+
+    session = _session(tmp_path, bus, BlockingLLM())
+    deltas: list[str] = []
+    task = asyncio.create_task(session.run_turn("question", on_delta=deltas.append))
+    await asyncio.wait_for(started.wait(), 1)
+    session.interrupt_turn()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert deltas == ["partial"]
+    assert session.history.load() == [{"role": "user", "content": "question"}]
+    assert not session.turn_lock.locked()

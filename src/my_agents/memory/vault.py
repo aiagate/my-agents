@@ -17,13 +17,27 @@ INBOX_DIR = "00_inbox"
 HANDOFF_DIR = "01_handoffs"
 MEMORY_DIR = "10_memory"
 ARCHIVE_DIR = "99_archive"
-MEMORY_SUBDIRS = ("decisions", "rules", "mistakes")
+MEMORY_SUBDIRS = ("decisions", "rules", "mistakes", "daily", "people", "groups")
 LAYOUT_DIRS = (
     INBOX_DIR,
     HANDOFF_DIR,
+    MEMORY_DIR,
     *(f"{MEMORY_DIR}/{name}" for name in MEMORY_SUBDIRS),
     ARCHIVE_DIR,
 )
+
+_FOREGROUND_NOTES = ("SOUL.md", "IDENTITY.md", "AGENTS.md", "USER.md", MEMORY_INDEX_NAME)
+# MEMORY.md remains owned by consolidation.
+_PROMPT_TEMPLATES = {
+    "SOUL.md": "# Personality\n\n## Values\n\n## Tone\n",
+    "IDENTITY.md": "# Identity\n\n## Name\n\n## Character\n",
+    "USER.md": "# User\n\n## Preferred name\n\n## Time zone\n\n## Preferences\n",
+    "AGENTS.md": "# Working conventions\n",
+    "TOOLS.md": "# Local tool notes\n",
+    "PROACTIVE_PREFERENCES.md": (
+        "# Proactive preferences\n\n## Tell me about\n\n## Never tell me about\n\n## When\n\n## How\n"
+    ),
+}
 
 _SESSION_WRITE_DIRS = (INBOX_DIR, HANDOFF_DIR)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -38,7 +52,14 @@ __all__ = [
     "MEMORY_SUBDIRS",
     "Vault",
     "VaultRole",
+    "prompt_note_names",
 ]
+
+
+def prompt_note_names(*, foreground: bool, proactive: bool = False) -> tuple[str, ...]:
+    if not foreground:
+        return ("AGENTS.md", "TOOLS.md")
+    return (*_FOREGROUND_NOTES, "PROACTIVE_PREFERENCES.md") if proactive else _FOREGROUND_NOTES
 
 
 class VaultRole(StrEnum):
@@ -63,15 +84,33 @@ class Vault:
     def role(self) -> VaultRole:
         return self._role
 
-    def ensure_initialized(self) -> Path:
-        """Create the root and its layout directories, then return the root."""
+    def ensure_initialized(self, *, create_prompt_notes: bool = False) -> Path:
+        """Initialize the layout, optionally adding editable templates on application startup."""
         self._root.mkdir(parents=True, exist_ok=True)
         for name in LAYOUT_DIRS:
             directory = self._root / name
             if directory.is_symlink():
                 raise ValueError(f"symbolic links are not allowed in the vault: {name}")
             directory.mkdir(parents=True, exist_ok=True)
+        if create_prompt_notes:
+            for name, template in _PROMPT_TEMPLATES.items():
+                path = self._root / name
+                try:
+                    self._create_new(path, template)
+                except FileExistsError:
+                    self._require_regular_file(path)
         return self._root
+
+    def read_prompt_notes(self, *, foreground: bool, proactive: bool = False) -> dict[str, str]:
+        notes = {}
+        for name in prompt_note_names(foreground=foreground, proactive=proactive):
+            try:
+                content = self.read_note(name)
+            except FileNotFoundError:
+                continue
+            if content.strip() and content.strip() != _PROMPT_TEMPLATES.get(name, "").strip():
+                notes[name] = content
+        return notes
 
     def read_memory_index(self) -> str:
         """Return ``MEMORY.md``, or ``""`` when it does not exist yet."""

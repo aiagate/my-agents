@@ -136,6 +136,31 @@ def test_apple_container_bounds_vault_mounts(tmp_workspace: Path, tmp_vault: Pat
     assert sandbox.agent_vault_path == Path("/vault")
 
 
+@pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
+def test_vault_note_mounts_are_allowlisted_and_read_only(
+    tmp_workspace: Path, tmp_vault: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
+) -> None:
+    allowed = ("MEMORY.md", "TOOLS.md", "USER.md")
+    for name in (*allowed, "SOUL.md", "AGENTS.md", "IDENTITY.md", "PROACTIVE_PREFERENCES.md"):
+        (tmp_vault / name).touch()
+    sandbox = runtime(tmp_workspace, vault_path=tmp_vault)
+
+    def mounts() -> list[str]:
+        if isinstance(sandbox, DockerGVisorSandbox):
+            return _mounts(sandbox.build_docker_command("true", "c"))
+        return _mounts(sandbox.build_container_command("true", "c"))
+
+    workspace = f"{tmp_workspace.resolve()}:/workspace:rw"
+    assert mounts() == [workspace, *(f"{tmp_vault.resolve()}/{name}:/vault/{name}:ro" for name in allowed)]
+
+    for name in allowed:
+        (tmp_vault / name).unlink()
+    (tmp_vault / "TOOLS.md").symlink_to(tmp_vault / "SOUL.md")
+    (tmp_vault / "USER.md").mkdir()
+    os.mkfifo(tmp_vault / "MEMORY.md")
+    assert mounts() == [workspace]
+
+
 def test_symlinked_handoffs_dir_is_never_mounted(tmp_workspace: Path, tmp_vault: Path) -> None:
     target = tmp_vault / "10_memory"
     target.mkdir()
