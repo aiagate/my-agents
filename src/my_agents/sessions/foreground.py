@@ -1,7 +1,9 @@
 import asyncio
 import inspect
 import json
+from collections.abc import Sequence
 from dataclasses import asdict
+from typing import Any
 
 from my_agents.bus import (
     ApprovalResponseEvent,
@@ -13,7 +15,16 @@ from my_agents.bus import (
     VoiceUtteranceEvent,
     WorkerCompletedEvent,
 )
-from my_agents.harness import ToolRegistry, bash_tool_spec, build_system_prompt, parse_bash_arguments
+from my_agents.harness import (
+    HistoryError,
+    ToolRegistry,
+    bash_tool_spec,
+    build_system_prompt,
+    parse_bash_arguments,
+    validate_chat_history,
+)
+from my_agents.harness.prompt import resolve_agent_paths
+from my_agents.llm import ToolCall
 
 
 def _bash_registry(sandbox):
@@ -64,34 +75,179 @@ class ForegroundSession:
         approval_gate=None,
         meter=None,
         on_response=None,
+        on_error=None,
     ):
         self.settings, self.bus, self.llm = settings, bus, llm
+        self.bash_sandbox = bash_sandbox
         self.vault, self.history = vault, history
         self.tool_registry = _bash_registry(bash_sandbox) if tool_registry is None else tool_registry
         if worker_manager is not None:
             worker_manager.register_tools(self.tool_registry)
         self.approval_gate, self.meter, self.on_response = approval_gate, meter, on_response
+        self.on_error = on_error
         self._lock = asyncio.Lock()
         self._consumer = None
         self._handlers = set()
+        # Text and voice turns share one history.json; serialize both paths.
+        self._turn_lock = asyncio.Lock()
+        self._turn_task: asyncio.Task[str] | None = None
+
+    @property
+    def turn_lock(self) -> asyncio.Lock:
+        """The lock a voice turn holds for its load -> LLM -> save cycle."""
+        return self._turn_lock
 
     async def run_turn(self, user_text: str) -> str:
-        async with self._lock:
-            prompt = build_system_prompt(
-                self.settings.workspace_path, self.settings.obsidian_vault_path, self.vault.read_memory_index()
-            )
-            messages = [
-                {"role": "system", "content": prompt},
-                *self.history.load(),
-                {"role": "user", "content": user_text},
-            ]
-            text = await _chat(self.llm, messages, self.tool_registry, self.meter)
-            self.history.save(messages[1:])
-            if self.on_response is not None:
-                pending = self.on_response(text)
-                if inspect.isawaitable(pending):
-                    await pending
-            return text
+        async with self._turn_lock:
+            # Track only the executing turn: a queued turn is not in progress.
+            task = asyncio.create_task(self._execute_turn(user_text))
+            self._turn_task = task
+            try:
+                return await task
+            finally:
+                if self._turn_task is task:
+                    self._turn_task = None
+
+    def interrupt_turn(self) -> None:
+        """Barge-in: stop the in-flight turn; the next one still runs."""
+        task = self._turn_task
+        # A second cancel would abort the cleanup running in the finally.
+        if task is not None and not task.done() and not task.cancelling():
+            task.cancel()
+
+    async def _notify_error(self, code: str, message: str) -> None:
+        if self.on_error is None:
+            return
+        pending = self.on_error(code, message)
+        if inspect.isawaitable(pending):
+            await pending
+
+    async def _history_messages(self, *, report_errors: bool = True) -> list[dict[str, Any]]:
+        """Read history; corruption is reported, never repaired behind the user."""
+        try:
+            history = self.history.load()
+            validate_chat_history(history)
+        except HistoryError as exc:
+            if report_errors:
+                await self._notify_error(exc.code, str(exc))
+            raise
+        return history
+
+    async def _append_history(self, *messages: dict[str, Any]) -> None:
+        try:
+            self.history.append(*messages)
+        except HistoryError as exc:
+            await self._notify_error(exc.code, str(exc))
+            raise
+
+    async def _execute_turn(self, user_text: str) -> str:
+        # Re-read every turn so model or batch edits reach this live session.
+        # The live sandbox decides which paths the model sees, not settings alone.
+        workspace_path, vault_path = resolve_agent_paths(self.bash_sandbox, self.settings)
+        system_prompt = build_system_prompt(
+            workspace_path,
+            vault_path,
+            self.vault.read_memory_index(),
+            can_dispatch=self.tool_registry.has("dispatch_worker"),
+        )
+        await self._history_messages()
+        await self._append_history({"role": "user", "content": user_text})
+
+        while True:
+            # Reload before every request so the model's own pruning is sent.
+            history = await self._history_messages()
+            messages = [{"role": "system", "content": system_prompt}, *history]
+            reply = await self.llm.chat(messages, tools=self.tool_registry.get_tool_specs())
+            if self.meter is not None:
+                self.meter.record_usage(reply.prompt_tokens, reply.completion_tokens, reply.total_tokens)
+
+            assistant_message: dict[str, Any] = {"role": "assistant", "content": reply.content}
+            if reply.tool_calls:
+                assistant_message["tool_calls"] = [
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": json.dumps(call.arguments, ensure_ascii=False)},
+                    }
+                    for call in reply.tool_calls
+                ]
+            await self._append_history(assistant_message)
+
+            if not reply.tool_calls:
+                if self.on_response is not None:
+                    pending = self.on_response(reply.content)
+                    if inspect.isawaitable(pending):
+                        await pending
+                return reply.content
+
+            # Results this group already wrote, so a barge-in never invents them.
+            written: set[str] = set()
+            for call in reply.tool_calls:
+                try:
+                    value = await self.tool_registry.execute(call.name, call.arguments)
+                except asyncio.CancelledError:
+                    # Nothing else in a turn can leave a group unanswered.
+                    self._complete_interrupted_tool_calls(reply.tool_calls, written)
+                    raise
+                except Exception as exc:
+                    text = f"{type(exc).__name__}: {exc}"
+                else:
+                    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                await self._append_history({"role": "tool", "tool_call_id": call.id, "content": text})
+                written.add(call.id)
+
+    def _complete_interrupted_tool_calls(self, calls: Sequence[ToolCall], written: set[str]) -> None:
+        """Answer only the calls of the group this turn was running.
+
+        The group is matched to the assistant message by ids and order, so an
+        external edit is left alone. Nothing is restored from the backup: a
+        broken history keeps its bytes and fails the next turn, and results
+        already recorded stay put.
+        """
+        try:
+            messages = self.history.load()
+        except HistoryError:
+            return
+        group = len(messages) - 1
+        while group >= 0 and messages[group].get("role") == "tool":
+            group -= 1
+        if group < 0 or messages[group].get("role") != "assistant":
+            return
+        stored = messages[group].get("tool_calls")
+        ids = [call.id for call in calls]
+        if (
+            not isinstance(stored, list)
+            or [call.get("id") if isinstance(call, dict) else None for call in stored] != ids
+        ):
+            return
+        answered = [message.get("tool_call_id") for message in messages[group + 1 :]]
+        if answered != ids[: len(answered)]:
+            return
+        missing = ids[len(answered) :]
+        # A finished result vanished from the file: that edit is the user's to
+        # fix, not something to paper over with an invented result.
+        if not missing or any(call_id in written for call_id in missing):
+            return
+        completed = [
+            *messages,
+            *(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": "interrupted: the turn was cancelled before this tool finished",
+                }
+                for call_id in missing
+            ),
+        ]
+        # Only a history that is whole again is worth keeping.
+        try:
+            validate_chat_history(completed)
+        except HistoryError:
+            return
+        try:
+            self.history.save(completed)
+        except HistoryError:
+            return
 
     async def handle_event(self, event: Event) -> str | None:
         match event:

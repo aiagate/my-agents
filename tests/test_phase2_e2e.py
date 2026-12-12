@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from my_agents.config import Settings
 from my_agents.llm import LLMResponse, ToolCall
@@ -32,7 +33,6 @@ def _settings(tmp_path: Path) -> Settings:
         obsidian_vault_path=tmp_path / "vault",
         workspace_path=tmp_path / "workspace",
         db_path=tmp_path / "db" / "events.db",
-        cua_auto_approve=True,
     )
 
 
@@ -73,18 +73,42 @@ def test_health_and_index(client) -> None:
     assert "my-agents" in index.text
 
 
-def test_unknown_host_and_origin_are_allowed(client) -> None:
+def test_unknown_host_and_origin_are_rejected(client) -> None:
     test_client, _, _ = client
     response = test_client.get(
         "/health",
         headers={"host": "unexpected.example", "origin": "https://unexpected.example"},
     )
+    assert response.status_code == 403
+    assert response.json() == {"code": "forbidden", "message": "host or origin is not allowed"}
+
+    # Requests from the loopback UI keep working.
+    assert test_client.get("/health", headers={"host": "127.0.0.1:8000"}).status_code == 200
+
+
+def test_insecure_host_origin_flag_only_relaxes_that_check(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings = settings.model_copy(update={"dev_allow_insecure_host_origin": True})
+    app = create_app(settings, llm=FakeLLM(), bash_sandbox=BashSandbox(settings.workspace_path))
+
+    with TestClient(app) as test_client:
+        response = test_client.get("/health", headers={"host": "unexpected.example"})
+
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+
+
+def test_ws_rejects_unknown_host(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings, llm=FakeLLM(), bash_sandbox=BashSandbox(settings.workspace_path))
+
+    with TestClient(app) as test_client:
+        with pytest.raises(WebSocketDisconnect):
+            with test_client.websocket_connect("/ws", headers={"host": "unexpected.example"}) as ws:
+                ws.receive_json()
 
 
 def test_ws_chat_runs_a_bash_tool(tmp_path: Path) -> None:
-    tool_call = ToolCall("call-1", "execute_bash", {"command": "echo hi > marker.txt"})
+    tool_call = ToolCall("call-1", "execute_bash", {"command": "echo hi > marker.txt", "timeout_sec": 30})
     llm = FakeLLM([LLMResponse("", (tool_call,)), LLMResponse("tool finished", ())])
     test_client, _, settings = _make_client(tmp_path, llm)
     with test_client, test_client.websocket_connect("/ws") as ws:
@@ -125,47 +149,133 @@ def test_job_validation_and_lookup(client) -> None:
     assert test_client.get("/api/jobs/missing").status_code == 404
 
 
+def test_job_timeout_has_no_fixed_ceiling(client) -> None:
+    test_client, _, _ = client
+    # Any positive integer is accepted: no per-job upper bound.
+    accepted = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "long", "timeout_sec": 86_400 * 30})
+    assert accepted.status_code == 202
+    assert accepted.json()["payload"]["timeout_sec"] == 86_400 * 30
+
+    for bad in (0, -1, True, "60"):
+        rejected = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "x", "timeout_sec": bad})
+        assert rejected.status_code == 400
+        assert rejected.json()["code"] == "invalid_job"
+
+    # CUA jobs must carry their per-call timeout.
+    assert test_client.post("/api/jobs", json={"kind": "cua", "prompt": "click"}).status_code == 400
+
+
+def test_user_schedules_survive_a_restart_with_builtins(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+
+    def open_client() -> TestClient:
+        app = create_app(
+            settings,
+            llm=FakeLLM(),
+            bash_sandbox=BashSandbox(settings.workspace_path),
+        )
+        return TestClient(app)
+
+    with open_client() as first:
+        for job_id, minute in (("daily_consolidation", 30), ("heartbeat", 15)):
+            assert first.post(
+                "/api/schedules",
+                json={"job_id": job_id, "hour": 6, "minute": minute, "prompt": "mine"},
+            ).json() == {"job_id": job_id}
+        before = {
+            job["job_id"]: job["trigger"] for job in first.get("/api/schedules").json() if not job["builtin"]
+        }
+    assert set(before) == {"daily_consolidation", "heartbeat"}
+
+    # Startup re-registers the built-ins; stored user jobs keep their triggers.
+    with open_client() as second:
+        schedules = second.get("/api/schedules").json()
+        assert {job["job_id"] for job in schedules if job["builtin"]} == {
+            "daily_consolidation",
+            "heartbeat",
+        }
+        after = {job["job_id"]: job["trigger"] for job in schedules if not job["builtin"]}
+        assert after == before
+
+
 def test_schedules_register_overwrite_and_delete(client) -> None:
     test_client, _, _ = client
+    created = test_client.post(
+        "/api/schedules",
+        json={"job_id": "custom", "hour": 7, "minute": 15, "prompt": "poll"},
+    )
+    assert created.status_code == 201
+    assert created.json() == {"job_id": "custom"}
+    assert "custom" in {job["job_id"] for job in test_client.get("/api/schedules").json()}
+
+    # Registering the same id replaces the existing job instead of failing.
+    overwritten = test_client.post(
+        "/api/schedules",
+        json={"job_id": "custom", "hour": 8, "minute": 0, "prompt": "poll again"},
+    )
+    assert overwritten.status_code == 201
+    schedules = {job["job_id"]: job for job in test_client.get("/api/schedules").json()}
+    assert "hour='8'" in schedules["custom"]["trigger"]
+    assert schedules["custom"]["builtin"] is False
+
+    removed = test_client.delete("/api/schedules/custom")
+    assert removed.status_code == 200
+    assert removed.json() == {"job_id": "custom", "removed": True}
+    assert test_client.delete("/api/schedules/custom").status_code == 404
+
+
+def test_schedules_cannot_replace_or_delete_built_in_jobs(client) -> None:
+    test_client, app, _ = client
+    before = test_client.get("/api/schedules").json()
+    builtin_before = {job["job_id"]: job for job in before if job["builtin"]}
+    assert set(builtin_before) == {"daily_consolidation", "heartbeat"}
+
+    # A user job may keep the name and its plain id; it lands in the user store.
     created = test_client.post(
         "/api/schedules",
         json={"job_id": "daily_consolidation", "hour": 3, "minute": 30, "prompt": "consolidate"},
     )
     assert created.status_code == 201
     assert created.json() == {"job_id": "daily_consolidation"}
-    assert "daily_consolidation" in {job["job_id"] for job in test_client.get("/api/schedules").json()}
-
-    # Registering the same id replaces the existing job instead of failing.
-    overwritten = test_client.post(
-        "/api/schedules",
-        json={"job_id": "daily_consolidation", "hour": 4, "minute": 0, "prompt": "consolidate again"},
-    )
-    assert overwritten.status_code == 201
-    schedules = {job["job_id"]: job for job in test_client.get("/api/schedules").json()}
-    assert len([key for key in schedules if key == "daily_consolidation"]) == 1
-    assert "hour='4'" in schedules["daily_consolidation"]["trigger"]
-
-    # Reserved ids are valid identifiers for custom schedules.
     assert test_client.post(
         "/api/schedules", json={"job_id": "heartbeat", "hour": 5, "minute": 0, "prompt": "beat"}
-    ).status_code == 201
-    assert "heartbeat" in {job["job_id"] for job in test_client.get("/api/schedules").json()}
+    ).json() == {"job_id": "heartbeat"}
 
-    removed = test_client.delete("/api/schedules/daily_consolidation")
-    assert removed.status_code == 200
-    assert removed.json() == {"job_id": "daily_consolidation", "removed": True}
+    schedules = test_client.get("/api/schedules").json()
+    builtin_after = {job["job_id"]: job for job in schedules if job["builtin"]}
+    assert {job_id: job["trigger"] for job_id, job in builtin_after.items()} == {
+        job_id: job["trigger"] for job_id, job in builtin_before.items()
+    }
+    user_jobs = {job["job_id"]: job for job in schedules if not job["builtin"]}
+    assert set(user_jobs) == {"daily_consolidation", "heartbeat"}
+    assert "hour='3'" in user_jobs["daily_consolidation"]["trigger"]
+
+    # Deleting by the plain name drops the user job only.
+    assert test_client.delete("/api/schedules/daily_consolidation").json() == {
+        "job_id": "daily_consolidation",
+        "removed": True,
+    }
     assert test_client.delete("/api/schedules/daily_consolidation").status_code == 404
+    assert test_client.delete("/api/schedules/heartbeat").status_code == 200
+    remaining = test_client.get("/api/schedules").json()
+    assert {job["job_id"] for job in remaining} == {"daily_consolidation", "heartbeat"}
+    assert all(job["builtin"] for job in remaining)
+    # The built-in jobs are still wired to their callbacks, not to a prompt.
+    for job in app.state.scheduler.list_jobs(builtin=True):
+        assert job.args[4] is True
 
 
 def test_schedule_validation(client) -> None:
     test_client, _, _ = client
     assert test_client.post("/api/schedules", json={"hour": 1, "prompt": "x"}).status_code == 400
-    assert test_client.post(
-        "/api/schedules", json={"job_id": "a", "hour": 24, "prompt": "x"}
-    ).status_code == 400
-    assert test_client.post(
-        "/api/schedules", json={"job_id": "b", "run_at": "not-a-date", "prompt": "x"}
-    ).status_code == 400
-    assert test_client.post(
-        "/api/schedules", json={"job_id": "c", "run_at": "2030-01-01T00:00:00Z", "prompt": "x"}
-    ).status_code == 201
+    assert test_client.post("/api/schedules", json={"job_id": "a", "hour": 24, "prompt": "x"}).status_code == 400
+    assert (
+        test_client.post("/api/schedules", json={"job_id": "b", "run_at": "not-a-date", "prompt": "x"}).status_code
+        == 400
+    )
+    assert (
+        test_client.post(
+            "/api/schedules", json={"job_id": "c", "run_at": "2030-01-01T00:00:00Z", "prompt": "x"}
+        ).status_code
+        == 201
+    )

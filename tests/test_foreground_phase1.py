@@ -190,11 +190,11 @@ async def test_handle_event_dispatches_by_type(tmp_path: Path, bus: EventBus) ->
 
     worker_event = WorkerCompletedEvent(task_id="t-1", kind="bash", status="completed", summary="ok")
     assert await session.handle_event(worker_event) == "worker reply"
-    assert worker_event.model_dump_json(exclude={"event_id", "created_at"}) in llm.calls[-1][-2]["content"]
+    assert worker_event.model_dump_json(exclude={"event_id", "created_at"}) in llm.calls[-1][-1]["content"]
 
     mcp_event = McpNotificationEvent(source="fs", event_name="changed", summary="note updated")
     assert await session.handle_event(mcp_event) == "mcp reply"
-    assert "note updated" in llm.calls[-1][-2]["content"]
+    assert "note updated" in llm.calls[-1][-1]["content"]
 
 
 @pytest.mark.anyio

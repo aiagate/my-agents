@@ -5,13 +5,29 @@ from uuid import uuid4
 
 from my_agents.bus import JobRecord, WorkerCompletedEvent
 from my_agents.harness import ToolRegistry, build_system_prompt
+from my_agents.harness.prompt import resolve_agent_paths
+from my_agents.sandbox.cua import parse_cua_timeout_sec
 from my_agents.sessions.foreground import _bash_registry, _chat
+
+_WORKER_KINDS = ("cua", "research", "bash")
+
+
+def _job_timeout_sec(kind: str, timeout_sec: int | None) -> int | None:
+    """No fixed ceiling: only positivity is enforced, per call."""
+    if timeout_sec is None:
+        if kind == "cua":
+            raise ValueError("timeout_sec is required for cua jobs")
+        return None
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec <= 0:
+        raise ValueError("timeout_sec must be a positive integer")
+    return timeout_sec
 
 
 class BackgroundWorkerManager:
     def __init__(self, bus, settings, llm, bash_sandbox, cua_runner=None, vault=None):
         self.bus, self.settings, self.llm = bus, settings, llm
         self.registry = _bash_registry(bash_sandbox)
+        self.bash_sandbox = bash_sandbox
         self.cua_runner, self.vault = cua_runner, vault
         self._tasks = set()
 
@@ -33,8 +49,9 @@ class BackgroundWorkerManager:
         metadata: dict[str, Any] | None = None,
         timeout_sec: int | None = None,
     ) -> JobRecord:
-        if kind not in ("cua", "research", "bash"):
+        if kind not in _WORKER_KINDS:
             raise ValueError(f"unknown worker kind: {kind}")
+        timeout_sec = _job_timeout_sec(kind, timeout_sec)
         job = await self.bus.create_job(
             task_id or uuid4().hex[:12], kind, dict(prompt=prompt, metadata=metadata or {}, timeout_sec=timeout_sec)
         )
@@ -51,12 +68,23 @@ class BackgroundWorkerManager:
                 if job.kind == "cua":
                     if self.cua_runner is None:
                         raise RuntimeError("CUA is not configured")
-                    summary = (await self.cua_runner.run(job.job_id, **args)).output
+                    summary = (
+                        await self.cua_runner.run(
+                            job.job_id,
+                            args["prompt"],
+                            args["metadata"],
+                            timeout_sec=parse_cua_timeout_sec(args["timeout_sec"]),
+                        )
+                    ).output
                 else:
+                    # Same resolution as the foreground: the sandbox, not settings alone.
+                    workspace_path, vault_path = resolve_agent_paths(self.bash_sandbox, self.settings)
                     system = build_system_prompt(
-                        self.settings.workspace_path,
-                        self.settings.obsidian_vault_path,
+                        workspace_path,
+                        vault_path,
                         self.vault.read_memory_index() if self.vault else "",
+                        foreground=False,
+                        can_dispatch=False,
                     )
                     summary = await _chat(
                         self.llm,
@@ -106,13 +134,21 @@ class BackgroundWorkerManager:
             dispatch,
         )
         if self.cua_runner is not None:
+            runner = self.cua_runner
 
             async def cua(args):
-                return (await self.cua_runner.run(uuid4().hex[:12], **args)).output
+                return (
+                    await runner.run(
+                        uuid4().hex[:12],
+                        args["prompt"],
+                        args.get("metadata"),
+                        timeout_sec=parse_cua_timeout_sec(args.get("timeout_sec")),
+                    )
+                ).output
 
             registry.register(
                 "run_cua",
                 "Run a computer-use action.",
-                {"type": "object", "properties": props, "required": ["prompt"]},
+                {"type": "object", "properties": props, "required": ["prompt", "timeout_sec"]},
                 cua,
             )

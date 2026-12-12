@@ -56,23 +56,40 @@ async def _stub(action: CuaAction) -> CuaResult:
     return CuaResult(output=f"CUA stub (no action executed): {action.prompt}")
 
 
+def parse_cua_timeout_sec(value: Any) -> int:
+    """Validate a per-call timeout: any positive integer, no fixed ceiling."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("timeout_sec must be a positive integer")
+    return value
+
+
 class CuaRunner:
-    def __init__(self, gate: ApprovalGate | None = None,
-                 backend: Callable[[CuaAction], Awaitable[CuaResult]] | None = None,
-                 auto_approve: bool = True, timeout_sec: int = 600) -> None:
+    def __init__(
+        self,
+        gate: ApprovalGate | None = None,
+        backend: Callable[[CuaAction], Awaitable[CuaResult]] | None = None,
+        *,
+        auto_approve: bool = False,
+    ) -> None:
         self.gate = gate
         self.backend = _stub if backend is None else backend
         self.auto_approve = auto_approve
-        self.timeout_sec = timeout_sec
 
-    async def run(self, task_id: str, prompt: str, metadata: dict[str, Any] | None = None,
-                  timeout_sec: int | None = None) -> CuaResult:
+    async def run(
+        self,
+        task_id: str,
+        prompt: str,
+        metadata: dict[str, Any] | None = None,
+        *,
+        timeout_sec: int,
+    ) -> CuaResult:
+        timeout_sec = parse_cua_timeout_sec(timeout_sec)
         action = CuaAction(task_id, prompt, dict(metadata or {}))
-        policy = action.metadata.get("approval")
-        if policy == "block":
+        # Metadata can only tighten the policy; it can never skip or weaken it.
+        if action.metadata.get("approval") == "block":
             raise PermissionError("CUA action blocked")
-        async with asyncio.timeout(self.timeout_sec if timeout_sec is None else timeout_sec):
-            if policy == "require" or (policy != "allow" and not self.auto_approve):
+        async with asyncio.timeout(timeout_sec):
+            if not self.auto_approve:
                 if self.gate is None:
                     raise RuntimeError("CUA approval required but no gate configured")
                 if not await self.gate.request(action):

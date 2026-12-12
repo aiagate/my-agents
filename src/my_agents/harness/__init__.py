@@ -1,6 +1,6 @@
 """Thin harness: system prompt, resource meter, history file, tool registry."""
 
-from my_agents.harness.history import HistoryStore
+from my_agents.harness.history import HistoryError, HistoryStore, validate_chat_history
 from my_agents.harness.meter import ResourceMeter
 from my_agents.harness.prompt import build_system_prompt
 from my_agents.harness.tool import (
@@ -14,6 +14,7 @@ from my_agents.harness.tool import (
 
 __all__ = [
     "BASH_TOOL_NAME",
+    "HistoryError",
     "HistoryStore",
     "RegisteredTool",
     "ResourceMeter",
@@ -22,4 +23,5 @@ __all__ = [
     "bash_tool_spec",
     "build_system_prompt",
     "parse_bash_arguments",
+    "validate_chat_history",
 ]

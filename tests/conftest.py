@@ -1,6 +1,21 @@
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from my_agents.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep the developer shell from changing settings-dependent test behavior."""
+    for key in Settings.model_fields:
+        monkeypatch.delenv(key.upper(), raising=False)
+    snapshot = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(snapshot)
 
 
 @pytest.fixture

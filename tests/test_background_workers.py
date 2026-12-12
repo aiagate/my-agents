@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 
 from my_agents.bus import EventBus, WorkerCompletedEvent
-from my_agents.config import Settings
+from my_agents.config import SandboxMode, Settings
 from my_agents.harness import ToolRegistry
 from my_agents.llm import LLMResponse
-from my_agents.sandbox import BashResult, CuaRunner
+from my_agents.sandbox import BashResult, CuaResult, CuaRunner
 from my_agents.sessions import BackgroundWorkerManager
 
 
@@ -23,11 +23,12 @@ async def bus(tmp_path: Path) -> AsyncIterator[EventBus]:
     await instance.close()
 
 
-def _settings(tmp_path: Path) -> Settings:
+def _settings(tmp_path: Path, sandbox_mode: SandboxMode = "gvisor") -> Settings:
     return Settings(
         workspace_path=tmp_path / "workspace",
         obsidian_vault_path=tmp_path / "vault",
         db_path=tmp_path / "bus.db",
+        sandbox_mode=sandbox_mode,
     )
 
 
@@ -38,6 +39,13 @@ class FakeSandbox:
     async def execute(self, command: str, timeout_sec: int) -> BashResult:
         self.commands.append(command)
         return BashResult(stdout=f"ran: {command}", stderr="", exit_code=0, timed_out=False, duration_ms=1)
+
+
+class MountSandbox(FakeSandbox):
+    """Container-like sandbox: it reports mounts instead of host paths."""
+
+    agent_workspace_path = Path("/workspace")
+    agent_vault_path = Path("/vault")
 
 
 class FinalLLM:
@@ -64,12 +72,14 @@ async def _wait_job(manager: BackgroundWorkerManager, job_id: str, status: str =
     raise AssertionError(f"job {job_id} did not reach {status}")
 
 
-async def _start_manager(tmp_path: Path, bus: EventBus, llm=None, cua_runner=None):
+async def _start_manager(
+    tmp_path: Path, bus: EventBus, llm=None, cua_runner=None, sandbox=None, sandbox_mode: SandboxMode = "gvisor"
+):
     manager = BackgroundWorkerManager(
         bus,
-        _settings(tmp_path),
+        _settings(tmp_path, sandbox_mode),
         llm or FinalLLM(),
-        FakeSandbox(),
+        sandbox or FakeSandbox(),
         cua_runner=cua_runner,
     )
     await manager.start()
@@ -98,13 +108,48 @@ async def test_submit_chat_kinds_complete_without_inbox(tmp_path: Path, bus: Eve
 
 @pytest.mark.anyio
 async def test_submit_cua_uses_runner(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner())
+    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(auto_approve=True))
     try:
-        job = await manager.submit("cua", "open browser")
+        job = await manager.submit("cua", "open browser", timeout_sec=30)
         done = await _wait_job(manager, job.job_id)
 
         assert done.status == "completed"
         assert "CUA stub" in done.result_summary
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_submit_validates_timeout_per_call(tmp_path: Path, bus: EventBus) -> None:
+    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(auto_approve=True))
+    try:
+        # No fixed ceiling: any positive integer is accepted.
+        job = await manager.submit("cua", "open browser", timeout_sec=86_400 * 7)
+        assert (await _wait_job(manager, job.job_id)).status == "completed"
+
+        with pytest.raises(ValueError):
+            await manager.submit("cua", "open browser")
+        for bad in (0, -5, True):
+            with pytest.raises(ValueError):
+                await manager.submit("cua", "open browser", timeout_sec=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            await manager.submit("bash", "hi", timeout_sec=0)
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_cua_job_timeout_is_applied_per_call(tmp_path: Path, bus: EventBus) -> None:
+    async def slow(action):
+        await asyncio.sleep(30)
+        return CuaResult(output="too late")
+
+    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(backend=slow, auto_approve=True))
+    try:
+        job = await manager.submit("cua", "click", timeout_sec=1)
+        done = await _wait_job(manager, job.job_id, status="failed")
+
+        assert "TimeoutError" in done.result_summary
     finally:
         await manager.stop()
 
@@ -121,6 +166,40 @@ async def test_failed_worker_sets_failed_status_and_event(tmp_path: Path, bus: E
         assert isinstance(event, WorkerCompletedEvent)
         assert event.status == "failed"
         assert event.task_id == job.job_id
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_worker_prompt_uses_sandbox_paths_over_sandbox_mode(tmp_path: Path, bus: EventBus) -> None:
+    llm = FinalLLM()
+    # settings say local_dev, the injected sandbox reports mounts: the sandbox wins.
+    manager = await _start_manager(tmp_path, bus, llm=llm, sandbox=MountSandbox(), sandbox_mode="local_dev")
+    try:
+        job = await manager.submit("bash", "do work")
+        await _wait_job(manager, job.job_id)
+
+        system = llm.calls[0][0]["content"]
+        assert "Workspace: /workspace" in system
+        assert "Obsidian Vault: /vault" in system
+        assert str(tmp_path / "workspace") not in system
+        assert "dispatch_worker" not in system
+        assert "history.json" not in system
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_worker_prompt_falls_back_to_settings_without_sandbox_paths(tmp_path: Path, bus: EventBus) -> None:
+    llm = FinalLLM()
+    manager = await _start_manager(tmp_path, bus, llm=llm, sandbox_mode="local_dev")
+    try:
+        job = await manager.submit("bash", "do work")
+        await _wait_job(manager, job.job_id)
+
+        system = llm.calls[0][0]["content"]
+        assert f"Workspace: {tmp_path / 'workspace'}" in system
+        assert "dispatch_worker" not in system
     finally:
         await manager.stop()
 
@@ -148,7 +227,7 @@ async def test_get_and_list_jobs(tmp_path: Path, bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner())
+    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(auto_approve=True))
     try:
         registry = ToolRegistry()
         manager.register_tools(registry)
@@ -160,7 +239,7 @@ async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: Eve
         assert payload["status"] == "queued"
         await _wait_job(manager, payload["job_id"])
 
-        output = await registry.execute("run_cua", {"prompt": "click"})
+        output = await registry.execute("run_cua", {"prompt": "click", "timeout_sec": 30})
         assert "CUA stub" in output
     finally:
         await manager.stop()

@@ -1,17 +1,18 @@
 ---
 name: apple-container-verify
 description: >-
-  Use this skill when verifying my-agents sandboxes or Phase 1-3 DoDs with Apple Container
-  microVMs on macOS instead of Docker/gVisor. Covers daemon readiness, cached image checks,
-  static analysis with UV_CACHE_DIR, live microVM tests, and leftover container leak checks.
+  Use this skill when verifying my-agents sandboxes with Apple Container microVMs
+  on macOS instead of Docker/gVisor. Covers daemon readiness, cached image checks,
+  static analysis with UV_CACHE_DIR, optional live microVM tests, and leftover
+  container leak checks.
 description-ja: >-
   macOS 環境で Docker/gVisor の代わりに Apple Container（container CLI / マイクロVM）を使って
-  my-agents の隔離検証・Phase 1〜3 DoD・リーク確認を行う際に使用する。
+  my-agents の隔離検証・リーク確認を行う際に使用する。
 ---
 
 # Apple Container Verify
 
-macOS ホスト上の Apple Container ランタイム（`container` CLI）を用いて、実マイクロVM隔離と全テストスイートを安全・再現可能に検証する手順。
+macOS ホスト上の Apple Container ランタイム（`container` CLI）を用いて、実マイクロVM隔離とテストスイートを安全・再現可能に検証する手順。実マイクロVM検証は任意で、通常は静的解析とテストで足りる。
 
 ## 前提チェック
 
@@ -32,11 +33,11 @@ macOS ホスト上の Apple Container ランタイム（`container` CLI）を用
    UV_CACHE_DIR=.uv-cache uv run ruff format --check .
    UV_CACHE_DIR=.uv-cache uv run ty check
    ```
-2. 実マイクロVMライブ検証（0 skipped を確認）:
+2. 実マイクロVMライブ検証（任意。実行する場合は 0 skipped を確認。現行 tests にライブテストが無ければこの手順は省略する）:
    ```sh
    UV_CACHE_DIR=.uv-cache uv run pytest tests/test_apple_container_live.py -v
    ```
-3. 全スイート実行（2本並列実行は避け、直列で実行する）:
+3. テスト実行（統合前などは全件を直列で実行する）:
    ```sh
    UV_CACHE_DIR=.uv-cache uv run pytest -v
    ```

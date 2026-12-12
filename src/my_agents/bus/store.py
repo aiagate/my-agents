@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 """
 _JOB_COLUMNS = "job_id, kind, status, payload_json, result_summary, inbox_path, created_at, updated_at"
+_ORPHANED_SUMMARY = "interrupted: the process restarted before this job finished"
 
 
 def _utc_now() -> str:
@@ -60,6 +61,8 @@ class EventBus:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        # Jobs this instance is running right now, so a repeated start() leaves them alone.
+        self._running_jobs: set[str] = set()
 
     async def start(self) -> None:
         with self._lock:
@@ -69,6 +72,23 @@ class EventBus:
                 if event_id not in self._enqueued_ids:
                     self._queue.put_nowait(deserialize_event(raw))
                     self._enqueued_ids.add(event_id)
+            self._fail_orphaned_jobs()
+
+    def _fail_orphaned_jobs(self) -> None:
+        """Record jobs left 'running' by a dead process as interrupted.
+
+        Their worker task died with the process, so they are never resumed; the job
+        keeps the failure instead of looking busy forever. Jobs this instance running
+        (a second start() in the same process) are not touched.
+        """
+        with self._conn:
+            for (job_id,) in self._conn.execute("SELECT job_id FROM jobs WHERE status='running'"):
+                if job_id in self._running_jobs:
+                    continue
+                self._conn.execute(
+                    "UPDATE jobs SET status='failed', result_summary=?, updated_at=? WHERE job_id=?",
+                    (_ORPHANED_SUMMARY, _utc_now(), job_id),
+                )
 
     async def publish(self, event: Event) -> None:
         with self._lock:
@@ -118,6 +138,7 @@ class EventBus:
                 f"INSERT INTO jobs ({_JOB_COLUMNS}) VALUES (?, ?, ?, ?, '', '', ?, ?)",
                 (job_id, kind, status, json.dumps(payload, ensure_ascii=False), now, now),
             )
+            self._track_running(job_id, status)
         return JobRecord(job_id, kind, status, payload, "", "", now, now)
 
     def _get_job(self, job_id: str) -> JobRecord:
@@ -125,6 +146,12 @@ class EventBus:
         if row is None:
             raise KeyError(job_id)
         return _job(row)
+
+    def _track_running(self, job_id: str, status: str) -> None:
+        if status == "running":
+            self._running_jobs.add(job_id)
+        else:
+            self._running_jobs.discard(job_id)
 
     async def update_job(
         self, job_id: str, *, status: JobStatus, result_summary: str = "", inbox_path: str = ""
@@ -134,6 +161,7 @@ class EventBus:
                 "UPDATE jobs SET status=?, result_summary=?, inbox_path=?, updated_at=? WHERE job_id=?",
                 (status, result_summary, inbox_path, _utc_now(), job_id),
             )
+            self._track_running(job_id, status)
             return self._get_job(job_id)
 
     async def get_job(self, job_id: str) -> JobRecord:

@@ -10,6 +10,7 @@ import pytest
 from my_agents.bus import EventBus, HeartbeatEvent, ScheduledTaskEvent
 from my_agents.llm import LLMResponse
 from my_agents.sessions import AgentScheduler, HeartbeatMonitor
+from my_agents.sessions.scheduler import _fire as fire
 
 
 @pytest.fixture
@@ -131,6 +132,93 @@ async def test_multiple_instances_do_not_collide(tmp_path: Path, bus: EventBus) 
     finally:
         memory_a.stop()
         memory_b.stop()
+
+
+@pytest.mark.anyio
+async def test_cron_job_rejects_invalid_arguments(scheduler: AgentScheduler) -> None:
+    with pytest.raises(ValueError):
+        scheduler.add_cron_job("bad-hour", hour=24)
+    with pytest.raises(ValueError):
+        scheduler.add_cron_job("bad-minute", hour=3, minute=60)
+    with pytest.raises(ValueError):
+        scheduler.add_cron_job("  ", hour=3)
+
+
+@pytest.mark.anyio
+async def test_fire_skips_missing_service_and_callback(scheduler: AgentScheduler) -> None:
+    # A job can fire after a restart, before its service or callback is back.
+    await fire("unregistered", "job", "prompt", {}, True)
+    await fire("unregistered", "job", "prompt", {}, False)
+    await fire(scheduler._key, "missing-callback", "prompt", {}, True)
+
+    assert [job.id for job in scheduler.list_jobs()] == []
+
+
+@pytest.mark.anyio
+async def test_restart_keeps_user_jobs_while_builtins_are_transient(tmp_path: Path, bus: EventBus) -> None:
+    db_path = tmp_path / "scheduler.db"
+    first = AgentScheduler(bus, db_path=db_path)
+    first.start()
+    try:
+        # The user owns these ids in the persistent store.
+        first.add_cron_job("daily_consolidation", hour=1, prompt="mine")
+        first.add_interval_job("heartbeat", seconds=120, prompt="mine")
+    finally:
+        first.stop()
+
+    second = AgentScheduler(bus, db_path=db_path)
+    second.start()
+    try:
+        second.add_cron_job("daily_consolidation", hour=3, callback=lambda: None, builtin=True)
+        second.add_interval_job("heartbeat", seconds=30, callback=lambda: None, builtin=True)
+
+        user = {job.id: job for job in second.list_jobs(builtin=False)}
+        assert set(user) == {"daily_consolidation", "heartbeat"}
+        assert "hour='1'" in str(user["daily_consolidation"].trigger)
+        assert user["heartbeat"].trigger.interval.total_seconds() == 120
+        assert all(job.args[2] == "mine" and job.args[4] is False for job in user.values())
+
+        builtin = {job.id: job for job in second.list_jobs(builtin=True)}
+        assert set(builtin) == {"daily_consolidation", "heartbeat"}
+        assert "hour='3'" in str(builtin["daily_consolidation"].trigger)
+        assert builtin["heartbeat"].trigger.interval.total_seconds() == 30
+    finally:
+        second.stop()
+
+
+@pytest.mark.anyio
+async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_path: Path, bus: EventBus) -> None:
+    db_path = tmp_path / "scheduler.db"
+    old_calls: list[str] = []
+    first = AgentScheduler(bus, db_path=db_path)
+    first.start()
+    try:
+        # Older versions persisted harness callbacks in the user store.
+        first.add_interval_job("heartbeat", seconds=60, callback=lambda: old_calls.append("old"))
+        legacy = first.list_jobs()[0]
+        legacy.modify(args=legacy.args[:5])
+        first.add_interval_job("custom", seconds=120, callback=lambda: None)
+        first.add_cron_job("daily_consolidation", hour=3, prompt="old prompt")
+    finally:
+        first.stop()
+
+    new_calls: list[str] = []
+    second = AgentScheduler(bus, db_path=db_path)
+    second.start()
+    try:
+        second.add_interval_job("heartbeat", seconds=60, callback=lambda: new_calls.append("new"), builtin=True)
+
+        # The legacy callback row is gone; the prompt-based user row survives.
+        assert {job.id for job in second.list_jobs(builtin=False)} == {"daily_consolidation", "custom"}
+
+        # A default-store fire cannot reach the built-in callback, so it cannot
+        # double-fire next to the memory-store job.
+        await fire(second._key, "heartbeat", "", {}, True)
+        assert new_calls == [] and old_calls == []
+        await fire(second._key, "heartbeat", "", {}, True, "builtin")
+        assert new_calls == ["new"]
+    finally:
+        second.stop()
 
 
 class FakeLLM:

@@ -102,7 +102,8 @@ class CascadeVoicePipeline:
         """Barge-in: abandon the in-flight turn; the awaiting caller sees cancel."""
         task = self._task
         self._task = None
-        if task is not None and not task.done():
+        # A second cancel would abort the turn's own cleanup (container teardown).
+        if task is not None and not task.done() and not task.cancelling():
             task.cancel()
         self.reset_buffer()
 

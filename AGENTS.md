@@ -3,15 +3,50 @@
 ## プロジェクトの目的
 `my-agents` は、単一セッション（スレッド分割なし）で動作する個人向け自律AIエージェント。
 開発初期は機能の実装スピードを優先し、シンプルさを保つ。過剰な抽象化や自前インフラは作らない。
+仕様はコードを正本とし、docs は参照しない。
 
 ## 技術スタックと規約
 - **言語・ランタイム:** Python 3.13+
 - **パッケージ管理:** `uv` のみを使用（`pip` は使用禁止）
-- **テスト:** `pytest`
+- **静的解析・フォーマット:** `ruff`（行長120文字）、`ty`
+- **テスト:** `pytest`（`anyio`, `pytest-mock`）
 - **Web / 非同期:** `FastAPI`, `uvicorn`, `asyncio`
+- **ディレクトリ構成:** Package-by-Component（機能単位のモジュール分割）
 - **エラーハンドリング:** 通常の Python 例外を使う。
 - **キャッシュ回避:** `uv` が `~/.cache/uv` 権限エラーになる場合は `UV_CACHE_DIR=.uv-cache` を前置して実行する。
 - **シークレット保護:** `.env`（`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` 等）の値を読み取り・出力しない。
 
-# Ponytail, lazy senior dev mode
+## 実装上のルール
+1. **ツールは最小限:**
+   - エージェントに公開する基本ツールは `execute_bash(command: str, timeout_sec: int)` のみとする。
+   - Bash で扱うのが不自然な操作に限り、専用ツールの追加を許可する。新規追加は都度判断する。
+   - `timeout_sec` は呼び出しごとにモデル自身が正の整数で指定する。Bash 実行にハーネス側の固定上限を設けず、コマンドが終了するか指定時間に達するまで同じ呼び出しで待機する。
+2. **ハーネスは薄く保つ:**
+   - メイン対話（Foreground）のシステムプロンプトに語数・内容の固定制約を設けない。プロンプト内容は機能ごとに判断する。
+   - 固定閾値での自動要約（Auto-compaction）は実装しない。代わりに、モデル自身による履歴ファイル編集（剪定）を提供する。
+   - 長い調査や作業はバックエンドワーカーに委譲する。
+3. **記憶DBをリポジトリ内に作らない:**
+   - 記憶の正本は外部の Obsidian Vault（Markdown + YAML Front Matter + Git）とする。
+   - Vault から再構築可能な索引はリポジトリ内に置いてよい。Vault 本体はリポジトリ内に置かず、テスト用のダミー Vault のみ許可する。
+   - ベクトル索引を含む検索索引は必要になった時点で追加してよい（現状は `MEMORY.md` の常時注入 + `ripgrep` 検索で足りる）。
+4. **権限境界はコードで強制する:**（プロンプトの指示だけに頼らない）
+   - 通常セッション・バックグラウンドワーカーが書き込めるのは Vault 内の `00_inbox/`（既存ノートの編集も可）と `01_handoffs/`（行数上限なし）のみ。
+   - `10_memory/` の更新は日次集約バッチ（Consolidation、手動実行も可）のみに限定する。
+5. **過剰なミドルウェアを導入しない:**
+   - Python 単一プロセス（`asyncio.Queue` + SQLite 永続化）を維持する。Redis やメッセージブローカーは導入しない。
+6. **実行環境と通信:**
+   - 外部通信は原則許可する。
+   - 実行隔離を導入する場合の既定は `gvisor`（Docker+gVisor）。`local_dev` は非隔離（ホスト上で直接実行）なので使い捨て環境専用。
+   - 開発用フラグ `DEV_*` は真偽値（`1/true/yes/on`）で、通常既定はすべて偽。
+     - `DEV_DISPOSABLE`: 使い捨て環境。`SANDBOX_MODE` 未指定時の既定が `local_dev` になる。
+     - `DEV_NO_EXTERNAL_ACCOUNTS`: 外部アカウントを使わない前提。`DEV_DISPOSABLE` と両方真のときだけ CUA の確認を省略する。
+     - `DEV_ALLOW_INSECURE_HOST_ORIGIN`: 開発時に HTTP と WebSocket の Host/Origin 検査を無効化する。
+     - `DEV_DUMMY_VAULT`: リポジトリ内のダミー Vault を許可する（テスト用）。
 
+## 開発の進め方
+- Phase 順や完了ゲートは設けない。ユーザー価値に直結する機能から実装する（機能優先）。
+- テスト追加を必須とするのは失敗時の影響が大きい処理（データ破壊・権限・課金・外部送信など）のみ。それ以外は変更ごとに判断する。
+- 通常の変更は関連する検証を行い、統合前にテスト全件を実行する。実 VM 検証は任意。
+- **macOS 検証時の実行ランタイム（実 VM 検証を行う場合のみ）:** デフォルトの `SANDBOX_MODE=gvisor`（Docker+gVisor）は維持しつつ、Docker 未導入の macOS 環境では `SANDBOX_MODE=apple_container`（`container` CLI）で実マイクロVM検証を行う（既定イメージ `python:3.13-slim` が未取得の場合はキャッシュ済み `DOCKER_IMAGE` を指定する）。
+
+# Ponytail, lazy senior dev mode

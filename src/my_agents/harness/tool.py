@@ -91,23 +91,24 @@ def bash_tool_spec() -> dict[str, Any]:
                     "timeout_sec": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional timeout in seconds.",
+                        "description": "Positive timeout in seconds; there is no upper limit.",
                     },
                 },
-                "required": ["command"],
+                "required": ["command", "timeout_sec"],
             },
         },
     }
 
 
-def parse_bash_arguments(
-    args: dict[str, Any] | str, default_timeout_sec: int = 120
-) -> tuple[str, int]:
+def parse_bash_arguments(args: dict[str, Any] | str) -> tuple[str, int]:
+    """Parse ``execute_bash`` arguments; ``timeout_sec`` is required."""
     values = _parse_arguments(args)
     command = values.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ValueError("command must be a non-empty string")
-    timeout_sec = values.get("timeout_sec", default_timeout_sec)
+    timeout_sec = values.get("timeout_sec")
+    if timeout_sec is None:
+        raise ValueError("timeout_sec is required")
     if (
         not isinstance(timeout_sec, int)
         or isinstance(timeout_sec, bool)

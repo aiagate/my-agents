@@ -6,14 +6,17 @@ Run it with ``python -m my_agents.main`` or, without import side effects,
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import logging
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeGuard
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -26,16 +29,17 @@ from my_agents.bus import (
     UserMessageEvent,
 )
 from my_agents.config import Settings, load_settings
-from my_agents.harness import HistoryStore, ResourceMeter
+from my_agents.harness import HistoryError, HistoryStore, ResourceMeter, validate_chat_history
 from my_agents.llm import LLMClient, OpenAICompatibleLLMClient
 from my_agents.mcp import MCPEventsReceiver
-from my_agents.memory import Vault
+from my_agents.memory import DailyConsolidation, Vault, VaultRole
 from my_agents.sandbox import ApprovalGate, BashSandbox, CuaRunner, create_bash_sandbox
 from my_agents.sessions import (
     AgentScheduler,
     BackgroundWorkerManager,
     ForegroundSession,
     HeartbeatMonitor,
+    is_builtin_job,
 )
 from my_agents.voice import (
     AvatarController,
@@ -47,6 +51,7 @@ from my_agents.voice import (
     OpenAICompatibleTTS,
     VADProvider,
     VoiceProviderRegistry,
+    VoiceTurnResult,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -343,6 +348,23 @@ function base64FromBytes(bytes) {
   return btoa(binary);
 }
 
+// uvicorn drops a WebSocket frame over 16 MiB, so a long utterance goes up in
+// chunks that the server concatenates before STT.
+const VOICE_CHUNK_BYTES = 512 * 1024;
+
+function sendVoiceAudio(pcm) {
+  for (let offset = 0; offset < pcm.length; offset += VOICE_CHUNK_BYTES) {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const end = Math.min(offset + VOICE_CHUNK_BYTES, pcm.length);
+    ws.send(JSON.stringify({
+      type: "voice_audio",
+      audio_b64: base64FromBytes(pcm.subarray(offset, end)),
+      sample_rate: 16000,
+      end_of_speech: end === pcm.length,
+    }));
+  }
+}
+
 async function startRecording(token) {
   if (recorder) return;
   let stream;
@@ -385,12 +407,7 @@ async function stopRecording(sendAudio) {
   suppressPlayback = false;
   activeTurnSeq = Math.max(activeTurnSeq, minAllowedTurnSeq - 1);
   minAllowedTurnSeq = Math.max(minAllowedTurnSeq, activeTurnSeq + 1);
-  ws.send(JSON.stringify({
-    type: "voice_audio",
-    audio_b64: base64FromBytes(pcm),
-    sample_rate: 16000,
-    end_of_speech: true,
-  }));
+  sendVoiceAudio(pcm);
 }
 
 let playbackContext = null;
@@ -701,7 +718,6 @@ loadVoiceProviders();
 """
 
 
-
 class ConnectionManager:
     def __init__(self, send_timeout_sec: float = 5.0) -> None:
         self._connections: set[WebSocket] = set()
@@ -718,10 +734,7 @@ class ConnectionManager:
         # Send concurrently so one slow client cannot stall the session.
         snapshot = list(self._connections)
         results = await asyncio.gather(
-            *(
-                asyncio.wait_for(websocket.send_json(payload), timeout=self._send_timeout_sec)
-                for websocket in snapshot
-            ),
+            *(asyncio.wait_for(websocket.send_json(payload), timeout=self._send_timeout_sec) for websocket in snapshot),
             return_exceptions=True,
         )
         for websocket, result in zip(snapshot, results, strict=True):
@@ -749,9 +762,7 @@ class VoiceConfigCommand:
     options: dict[str, str]
 
 
-ClientMessage = (
-    UserMessageEvent | ApprovalResponseEvent | VoiceAudioCommand | VoiceCancelCommand | VoiceConfigCommand
-)
+ClientMessage = UserMessageEvent | ApprovalResponseEvent | VoiceAudioCommand | VoiceCancelCommand | VoiceConfigCommand
 
 
 def _parse_client_message(raw: str) -> ClientMessage:
@@ -815,6 +826,7 @@ def _schedule_payload(job: Any) -> dict[str, Any]:
         "job_id": job.id,
         "trigger": str(job.trigger),
         "next_run_time": next_run.isoformat() if next_run is not None else None,
+        "builtin": is_builtin_job(job),
     }
 
 
@@ -822,10 +834,58 @@ def _is_int_in_range(value: Any, low: int, high: int) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
 
+_DEFAULT_TRUSTED_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
+
+# The harness keeps these schedule ids in its own transient job store, so user
+# schedules may reuse the same ids without replacing or deleting them.
+_CONSOLIDATION_SCHEDULE_ID = "daily_consolidation"
+_HEARTBEAT_SCHEDULE_ID = "heartbeat"
+
+_ORIGIN_SCHEME = {"ws": "http", "wss": "https"}
+
+
+def _is_allowed_host_origin(headers: Mapping[str, str], scheme: str, allowed_hosts: set[str]) -> bool:
+    """Reject DNS rebinding and cross-site hijacking before serving."""
+    host_header = headers.get("host")
+    if not host_header:
+        return False
+    try:
+        hostname = urlsplit(f"http://{host_header}").hostname
+    except ValueError:
+        return False
+    if hostname is None or hostname.lower() not in allowed_hosts:
+        return False
+    origin = headers.get("origin")
+    if origin is None:
+        return True  # non-browser clients do not send Origin
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    expected_scheme = _ORIGIN_SCHEME.get(scheme, scheme)
+    return parts.scheme == expected_scheme and parts.netloc.lower() == host_header.lower()
+
+
+def _signature_matches(secret: str, raw_body: bytes, signature: str | None) -> bool:
+    if not signature:
+        return False
+    provided = signature.strip()
+    if provided.lower().startswith("sha256="):
+        provided = provided[7:]
+    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, provided.lower())
+
+
 def _parse_run_at(raw: Any) -> datetime:
     if not isinstance(raw, str):
         raise ValueError("run_at must be an ISO 8601 string")
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+
+def _cancel_once(task: asyncio.Task[Any] | None) -> None:
+    """Cancel at most once: a repeat lands inside the task's own cleanup."""
+    if task is not None and not task.done() and not task.cancelling():
+        task.cancel()
 
 
 def _first_provider(names: list[str], kind: str) -> str:
@@ -865,19 +925,18 @@ def create_app(
     avatar_controller: AvatarController | None = None,
     heartbeat_check_fn: Callable[[], Any] | None = None,
     worker_llm: LLMClient | None = None,
+    allowed_hosts: set[str] | None = None,
     enable_scheduler: bool = True,
 ) -> FastAPI:
     app_settings = load_settings() if settings is None else settings
     _validate_no_overlap(app_settings.workspace_path, app_settings.obsidian_vault_path)
+    trusted_hosts = {host.lower() for host in _DEFAULT_TRUSTED_HOSTS | (allowed_hosts or set())}
 
     event_bus = EventBus(app_settings.db_path) if bus is None else bus
-    chat_llm = (
-        OpenAICompatibleLLMClient(app_settings, timeout_sec=app_settings.llm_timeout_sec)
-        if llm is None
-        else llm
-    )
+    chat_llm = OpenAICompatibleLLMClient(app_settings, timeout_sec=app_settings.llm_timeout_sec) if llm is None else llm
     bash = create_bash_sandbox(app_settings) if bash_sandbox is None else bash_sandbox
     vault = Vault(app_settings.obsidian_vault_path)
+    consolidation = DailyConsolidation(Vault(app_settings.obsidian_vault_path, VaultRole.CONSOLIDATION))
     store = HistoryStore(app_settings.workspace_path / "history.json") if history is None else history
     meter = ResourceMeter(
         app_settings.max_context_tokens,
@@ -910,11 +969,7 @@ def create_app(
             tts=registry.get_tts(active_providers["tts"]),
         )
     )
-    avatar = (
-        avatar_controller
-        if avatar_controller is not None
-        else AvatarController(app_settings.voice_avatar_format)
-    )
+    avatar = avatar_controller if avatar_controller is not None else AvatarController(app_settings.voice_avatar_format)
 
     async def broadcast_approval(event: ApprovalRequestEvent) -> None:
         # Push straight to the socket: the foreground may be busy in a turn.
@@ -926,8 +981,7 @@ def create_app(
         if cua_runner is not None
         else CuaRunner(
             gate=gate,
-            auto_approve=app_settings.cua_auto_approve,
-            timeout_sec=app_settings.cua_timeout_sec,
+            auto_approve=app_settings.cua_skip_confirmation,
         )
     )
     workers = BackgroundWorkerManager(
@@ -935,9 +989,10 @@ def create_app(
     )
 
     async def send_assistant(text: str) -> None:
-        await ws_manager.broadcast(
-            {"type": "assistant_message", "text": text, "meter": meter.format()}
-        )
+        await ws_manager.broadcast({"type": "assistant_message", "text": text, "meter": meter.format()})
+
+    async def send_error(code: str, message: str) -> None:
+        await ws_manager.broadcast({"type": "error", "code": code, "message": message})
 
     session = ForegroundSession(
         app_settings,
@@ -950,14 +1005,11 @@ def create_app(
         approval_gate=gate,
         meter=meter,
         on_response=send_assistant,
+        on_error=send_error,
     )
     mcp_receiver = MCPEventsReceiver(event_bus)
-    scheduler = AgentScheduler(
-        event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db")
-    )
-    monitor = HeartbeatMonitor(
-        event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault))
-    )
+    scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
+    monitor = HeartbeatMonitor(event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault)))
 
     voice_tasks: set[asyncio.Task[None]] = set()
     voice_turn_seq = 0
@@ -998,13 +1050,31 @@ def create_app(
         nonlocal voice_turn_seq
         voice_turn_seq += 1
         for task in tuple(voice_tasks):
-            task.cancel()
+            _cancel_once(task)
         pipeline.cancel_current()
+        # A voice barge-in also stops the text turn that is still running.
+        session.interrupt_turn()
 
     async def send_avatar_state(expression: AvatarExpression, *, turn_seq: int = 0) -> None:
         payload = avatar.build_state_frame(expression).to_ws_payload()
         payload["turn_seq"] = turn_seq
         await ws_manager.broadcast(payload)
+
+    def voice_history() -> list[dict[str, Any]]:
+        """History for a voice turn; a broken pair is reported, never rewritten."""
+        history = store.load()
+        validate_chat_history(history)
+        return history
+
+    def record_voice_exchange(history: list[dict[str, Any]], turn: VoiceTurnResult) -> None:
+        messages = [
+            *history,
+            {"role": "user", "content": turn.transcript},
+            {"role": "assistant", "content": turn.reply_text},
+        ]
+        # Only a whole history reaches the file; save() mirrors the rule for the backup.
+        validate_chat_history(messages)
+        store.save(messages)
 
     async def run_voice_turn(
         pcm_bytes: bytes,
@@ -1022,9 +1092,18 @@ def create_app(
                 )
                 return
             await send_avatar_state("thinking", turn_seq=seq)
-            turn = await pipeline.process_utterance(
-                pcm_bytes, sample_rate=sample_rate, history=store.load()
-            )
+            # History is shared with text turns, so both take the same lock. The
+            # running text turn is cancelled first, and its Bash cleanup and tool
+            # results settle before this turn reads a pair from the file.
+            async with session.turn_lock:
+                if seq != voice_turn_seq:
+                    return
+                history = voice_history()
+                turn = await pipeline.process_utterance(pcm_bytes, sample_rate=sample_rate, history=history)
+                if seq != voice_turn_seq:
+                    return
+                # Bash or a user may edit the file while the voice providers run.
+                record_voice_exchange(voice_history(), turn)
             if seq != voice_turn_seq:
                 return
             await ws_manager.broadcast({"type": "voice_transcript", "text": turn.transcript})
@@ -1047,14 +1126,6 @@ def create_app(
                     "turn_seq": seq,
                 }
             )
-            messages = store.load()
-            messages.extend(
-                [
-                    {"role": "user", "content": turn.transcript},
-                    {"role": "assistant", "content": turn.reply_text},
-                ]
-            )
-            store.save(messages)
             for frame in avatar.build_lipsync_frames(
                 turn.audio.audio_bytes,
                 sample_rate=turn.audio.sample_rate,
@@ -1072,12 +1143,16 @@ def create_app(
                 with suppress(Exception):
                     await asyncio.shield(send_avatar_state("idle", turn_seq=seq))
             raise
+        except HistoryError as exc:
+            # A corrupt original stays byte-for-byte as the user left it.
+            _LOG.warning("voice turn refused history: %s", exc)
+            with suppress(Exception):
+                await ws_manager.broadcast({"type": "error", "code": exc.code, "message": str(exc)})
+                await send_avatar_state("idle", turn_seq=seq)
         except Exception as exc:
             _LOG.warning("voice turn failed: %s", exc)
             with suppress(Exception):
-                await ws_manager.broadcast(
-                    {"type": "error", "code": "voice_turn_failed", "message": str(exc)}
-                )
+                await ws_manager.broadcast({"type": "error", "code": "voice_turn_failed", "message": str(exc)})
                 await send_avatar_state("idle", turn_seq=seq)
 
     def start_voice_turn(pcm_bytes: bytes, sample_rate: int) -> None:
@@ -1085,8 +1160,9 @@ def create_app(
         voice_turn_seq += 1
         seq = voice_turn_seq
         for task in tuple(voice_tasks):
-            task.cancel()
+            _cancel_once(task)
         pipeline.cancel_current()
+        session.interrupt_turn()
         task = asyncio.create_task(
             run_voice_turn(
                 pcm_bytes,
@@ -1110,10 +1186,17 @@ def create_app(
         vault.ensure_initialized()
         await event_bus.start()
         if enable_scheduler:
+            scheduler.add_cron_job(
+                _CONSOLIDATION_SCHEDULE_ID,
+                hour=getattr(app_settings, "consolidation_hour", 3),
+                callback=consolidation.run,
+                builtin=True,
+            )
             scheduler.add_interval_job(
-                "heartbeat",
+                _HEARTBEAT_SCHEDULE_ID,
                 seconds=app_settings.heartbeat_interval_sec,
                 callback=monitor.check_once,
+                builtin=True,
             )
             scheduler.start()
         try:
@@ -1138,6 +1221,7 @@ def create_app(
     app.state.bus = event_bus
     app.state.scheduler = scheduler
     app.state.scheduler_enabled = enable_scheduler
+    app.state.consolidation = consolidation
     app.state.workers = workers
     app.state.session = session
     app.state.approvals = gate
@@ -1150,6 +1234,17 @@ def create_app(
     app.state.active_voice_providers = active_providers
     app.state.history = store
     app.state.meter = meter
+
+    @app.middleware("http")
+    async def guard_host_origin(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        if app_settings.dev_allow_insecure_host_origin:
+            return await call_next(request)
+        if not _is_allowed_host_origin(request.headers, request.url.scheme, trusted_hosts):
+            return JSONResponse(
+                {"code": "forbidden", "message": "host or origin is not allowed"},
+                status_code=403,
+            )
+        return await call_next(request)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -1174,9 +1269,7 @@ def create_app(
         try:
             return apply_voice_config(options)
         except KeyError as exc:
-            return JSONResponse(
-                {"code": "unknown_provider", "message": str(exc)}, status_code=404
-            )
+            return JSONResponse({"code": "unknown_provider", "message": str(exc)}, status_code=404)
 
     @app.get("/api/jobs")
     async def list_jobs(status: str | None = None) -> list[dict[str, Any]]:
@@ -1186,9 +1279,7 @@ def create_app(
     async def get_job(job_id: str) -> Any:
         job = await workers.get_job(job_id)
         if job is None:
-            return JSONResponse(
-                {"code": "job_not_found", "message": f"no job: {job_id}"}, status_code=404
-            )
+            return JSONResponse({"code": "job_not_found", "message": f"no job: {job_id}"}, status_code=404)
         return asdict(job)
 
     @app.post("/api/jobs", status_code=202)
@@ -1202,7 +1293,9 @@ def create_app(
                 {"code": "invalid_job", "message": "kind and prompt are required"},
                 status_code=400,
             )
-        if timeout_sec is not None and not _is_int_in_range(timeout_sec, 1, 86_400):
+        if timeout_sec is not None and not (
+            isinstance(timeout_sec, int) and not isinstance(timeout_sec, bool) and timeout_sec > 0
+        ):
             return JSONResponse(
                 {"code": "invalid_job", "message": "timeout_sec must be a positive integer"},
                 status_code=400,
@@ -1237,11 +1330,17 @@ def create_app(
                 {"code": "invalid_approval", "message": "approved must be a boolean"},
                 status_code=400,
             )
-        await event_bus.publish(
-            ApprovalResponseEvent(request_id=request_id, approved=approved)
-        )
+        await event_bus.publish(ApprovalResponseEvent(request_id=request_id, approved=approved))
         resolved = gate.resolve(request_id, approved)
         return {"request_id": request_id, "approved": approved, "resolved": resolved}
+
+    @app.post("/api/consolidation/run")
+    async def run_consolidation() -> Any:
+        try:
+            report = await consolidation.run()
+        except (OSError, ValueError) as exc:
+            return JSONResponse({"code": "consolidation_failed", "message": str(exc)}, status_code=500)
+        return asdict(report)
 
     @app.get("/api/schedules")
     async def list_schedules() -> list[dict[str, Any]]:
@@ -1259,17 +1358,16 @@ def create_app(
         job_id = payload.get("job_id")
         prompt = payload.get("prompt")
         if not isinstance(job_id, str) or not job_id.strip():
-            return JSONResponse(
-                {"code": "invalid_schedule", "message": "job_id is required"}, status_code=400
-            )
+            return JSONResponse({"code": "invalid_schedule", "message": "job_id is required"}, status_code=400)
         if not isinstance(prompt, str) or not prompt.strip():
-            return JSONResponse(
-                {"code": "invalid_schedule", "message": "prompt is required"}, status_code=400
-            )
+            return JSONResponse({"code": "invalid_schedule", "message": "prompt is required"}, status_code=400)
+        # A built-in id is kept by the harness in another store, so the user job
+        # can keep the requested id without replacing or deleting it.
+        job_id = job_id.strip()
         try:
             if "run_at" in payload:
                 run_at = _parse_run_at(payload["run_at"])
-                created = scheduler.add_once_job(job_id.strip(), run_at, prompt)
+                created = scheduler.add_once_job(job_id, run_at, prompt)
             else:
                 hour = payload.get("hour")
                 minute = payload.get("minute", 0)
@@ -1281,9 +1379,7 @@ def create_app(
                         },
                         status_code=400,
                     )
-                created = scheduler.add_cron_job(
-                    job_id.strip(), hour=hour, minute=minute, prompt=prompt
-                )
+                created = scheduler.add_cron_job(job_id, hour=hour, minute=minute, prompt=prompt)
         except (TypeError, ValueError) as exc:
             return JSONResponse({"code": "invalid_schedule", "message": str(exc)}, status_code=400)
         return {"job_id": created}
@@ -1295,33 +1391,45 @@ def create_app(
                 {"code": "scheduler_not_running", "message": "scheduler is disabled"},
                 status_code=503,
             )
-        if job_id not in {job.id for job in scheduler.list_jobs()}:
+        requested = job_id.strip()
+        if requested not in {job.id for job in scheduler.list_jobs(builtin=False)}:
             return JSONResponse(
                 {"code": "schedule_not_found", "message": f"no schedule: {job_id}"},
                 status_code=404,
             )
-        scheduler.remove_job(job_id)
+        # Built-in jobs live in another store, so only the user copy is removed.
+        scheduler.remove_job(requested)
         return {"job_id": job_id, "removed": True}
 
     @app.post("/api/mcp/webhook")
     @app.post("/mcp/events", include_in_schema=False)
     async def receive_mcp_webhook(request: Request) -> Any:
-        try:
-            payload = await request.json()
-        except ValueError:
+        raw_body = await request.body()
+        # Signature verification is opt-in: only when a secret is configured.
+        if app_settings.mcp_webhook_secret and not _signature_matches(
+            app_settings.mcp_webhook_secret, raw_body, request.headers.get("x-mcp-signature")
+        ):
             return JSONResponse(
-                {"code": "invalid_json", "message": "body must be JSON"}, status_code=400
+                {"code": "invalid_signature", "message": "MCP webhook signature is missing or invalid"},
+                status_code=401,
             )
+        try:
+            payload = json.loads(raw_body)
+        except (TypeError, ValueError):
+            return JSONResponse({"code": "invalid_json", "message": "body must be JSON"}, status_code=400)
         try:
             event = await mcp_receiver.receive_webhook(payload)
         except ValueError as exc:
-            return JSONResponse(
-                {"code": "invalid_payload", "message": str(exc)}, status_code=400
-            )
+            return JSONResponse({"code": "invalid_payload", "message": str(exc)}, status_code=400)
         return JSONResponse({"status": "accepted", "event_id": event.event_id}, status_code=202)
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
+        if not app_settings.dev_allow_insecure_host_origin and not _is_allowed_host_origin(
+            websocket.headers, websocket.url.scheme, trusted_hosts
+        ):
+            await websocket.close(code=1008)
+            return
         await ws_manager.connect(websocket)
         # A reloaded or restarted client must still see approvals already waiting.
         for event in gate.pending_requests():
@@ -1339,9 +1447,7 @@ def create_app(
                 try:
                     command = _parse_client_message(text)
                 except ValueError as exc:
-                    await websocket.send_json(
-                        {"type": "error", "code": "invalid_payload", "message": str(exc)}
-                    )
+                    await websocket.send_json({"type": "error", "code": "invalid_payload", "message": str(exc)})
                     continue
                 if isinstance(command, VoiceAudioCommand):
                     voice_chunks.extend(command.pcm_bytes)
@@ -1350,32 +1456,22 @@ def create_app(
                         voice_chunks.clear()
                         start_voice_turn(full_pcm, command.sample_rate)
                     else:
-                        await websocket.send_json(
-                            {"type": "voice_chunk_ack", "buffered_bytes": len(voice_chunks)}
-                        )
+                        await websocket.send_json({"type": "voice_chunk_ack", "buffered_bytes": len(voice_chunks)})
                     continue
                 if isinstance(command, VoiceCancelCommand):
                     voice_chunks.clear()
                     cancel_voice_turn()
-                    await ws_manager.broadcast(
-                        avatar.build_state_frame("idle").to_ws_payload()
-                    )
-                    await websocket.send_json(
-                        {"type": "voice_cancelled", "turn_seq": voice_turn_seq}
-                    )
+                    await ws_manager.broadcast(avatar.build_state_frame("idle").to_ws_payload())
+                    await websocket.send_json({"type": "voice_cancelled", "turn_seq": voice_turn_seq})
                     continue
                 if isinstance(command, VoiceConfigCommand):
                     try:
                         applied = apply_voice_config(command.options)
                     except KeyError as exc:
-                        await websocket.send_json(
-                            {"type": "error", "code": "unknown_provider", "message": str(exc)}
-                        )
+                        await websocket.send_json({"type": "error", "code": "unknown_provider", "message": str(exc)})
                         continue
                     await websocket.send_json({"type": "voice_config_ack", **applied})
-                    await ws_manager.broadcast(
-                        avatar.build_state_frame("idle").to_ws_payload()
-                    )
+                    await ws_manager.broadcast(avatar.build_state_frame("idle").to_ws_payload())
                     continue
                 if isinstance(command, ApprovalResponseEvent):
                     await event_bus.publish(command)
