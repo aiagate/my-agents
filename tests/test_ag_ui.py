@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
+from my_agents.bus import HeartbeatEvent, ScheduledTaskEvent
 from my_agents.config import Settings, load_settings
 from my_agents.llm import LLMResponse, ToolCall
 from my_agents.main import create_app
@@ -348,9 +349,13 @@ async def _next_event(stream, event_type: str) -> dict[str, Any]:
 
 
 @pytest.mark.anyio
-async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(tmp_path: Path) -> None:
-    from my_agents.bus import HeartbeatEvent
-
+@pytest.mark.parametrize(
+    "event",
+    [HeartbeatEvent(summary="internal prompt"), ScheduledTaskEvent(job_id="morning", prompt="internal prompt")],
+)
+async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(
+    tmp_path: Path, event: HeartbeatEvent | ScheduledTaskEvent
+) -> None:
     llm = AsyncMock()
     llm.chat.return_value = LLMResponse("A new reminder", ())
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
@@ -365,7 +370,7 @@ async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(tmp_p
             "subagents": [],
         }
         assert (await _next_event(stream, "MESSAGES_SNAPSHOT"))["messages"] == []
-        await app.state.bus.publish(HeartbeatEvent(summary="internal prompt"))
+        await app.state.bus.publish(event)
         new = await _next_event(stream, "MESSAGES_SNAPSHOT")
         assert [(m["role"], m["content"]) for m in new["messages"]] == [("assistant", "A new reminder")]
         await stream.aclose()

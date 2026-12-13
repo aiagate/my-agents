@@ -154,9 +154,7 @@ def test_user_schedules_survive_a_restart_with_builtins(tmp_path: Path) -> None:
                 "/api/schedules",
                 json={"job_id": job_id, "hour": 6, "minute": minute, "prompt": "mine"},
             ).json() == {"job_id": job_id}
-        before = {
-            job["job_id"]: job["trigger"] for job in first.get("/api/schedules").json() if not job["builtin"]
-        }
+        before = {job["job_id"]: job["trigger"] for job in first.get("/api/schedules").json() if not job["builtin"]}
     assert set(before) == {"daily_consolidation", "heartbeat"}
 
     # Startup re-registers the built-ins; stored user jobs keep their triggers.
@@ -194,6 +192,19 @@ def test_schedules_register_overwrite_and_delete(client) -> None:
     assert removed.status_code == 200
     assert removed.json() == {"job_id": "custom", "removed": True}
     assert test_client.delete("/api/schedules/custom").status_code == 404
+
+
+@pytest.mark.parametrize("job_id", ["12/15 朝 ?#%", ".", "..", "heartbeat"])
+def test_delete_schedule_by_query_preserves_the_exact_id_and_builtins(client, job_id: str) -> None:
+    test_client, _, _ = client
+    path = "/api/schedules"
+    before = {job["job_id"] for job in test_client.get(path).json() if job["builtin"]}
+    assert test_client.post(path, json={"job_id": job_id, "hour": 7, "prompt": "test"}).status_code == 201
+    assert test_client.delete(path, params={"job_id": job_id}).json() == {"job_id": job_id, "removed": True}
+    assert test_client.delete(path, params={"job_id": job_id}).status_code == 404
+    remaining = test_client.get(path).json()
+    assert all(job["builtin"] for job in remaining)
+    assert {job["job_id"] for job in remaining} == before
 
 
 def test_schedules_cannot_replace_or_delete_built_in_jobs(client) -> None:

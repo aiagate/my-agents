@@ -1,5 +1,6 @@
 <script lang="ts">
   import PushSettings from "./PushSettings.svelte";
+  import ScheduleSettings from "./ScheduleSettings.svelte";
   import AssistantMarkdown from "./AssistantMarkdown.svelte";
   import MessageFeed from "./MessageFeed.svelte";
   import { onMount } from "svelte";
@@ -366,6 +367,7 @@
       {#if !connected}
         <button type="button" class="btn" onclick={reconnect}>再接続</button>
       {/if}
+      <ScheduleSettings />
       <PushSettings />
       {#if installPrompt}
         <button type="button" class="btn btn-primary" onclick={handleInstall}>インストール</button>

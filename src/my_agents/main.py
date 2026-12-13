@@ -432,6 +432,8 @@ def create_app(
             return JSONResponse({"code": "invalid_schedule", "message": str(exc)}, status_code=400)
         return {"job_id": created}
 
+    # A job ID can contain "/" or be a dot segment, neither of which survives URL path handling.
+    @app.delete("/api/schedules")
     @app.delete("/api/schedules/{job_id}")
     async def delete_schedule(job_id: str) -> Any:
         if not enable_scheduler:

@@ -8,12 +8,14 @@ export default defineConfig({
   plugins: [svelte(), tailwindcss()],
   server: {
     proxy: {
-      "^/ag-ui": {
+      "^/(ag-ui|api/schedules)(?:[/?]|$)": {
         target: "http://127.0.0.1:8000",
         changeOrigin: true,
         configure: (proxy) => {
-          proxy.on("proxyReq", (proxyReq) => {
-            proxyReq.removeHeader("origin");
+          proxy.on("proxyReq", (proxyReq, req) => {
+            if (req.headers.origin === `http://${req.headers.host}`) {
+              proxyReq.removeHeader("origin");
+            }
           });
         },
       },
