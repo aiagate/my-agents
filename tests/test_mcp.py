@@ -34,7 +34,9 @@ async def _open_bus(tmp_path: Path) -> EventBus:
 
 
 async def _next_event(bus: EventBus) -> McpNotificationEvent:
-    return await asyncio.wait_for(bus.next_event(), 1.0)
+    event = await asyncio.wait_for(bus.next_event(), 1.0)
+    assert isinstance(event, McpNotificationEvent)
+    return event
 
 
 async def test_http_client_round_trip() -> None:
@@ -179,7 +181,7 @@ async def test_call_tool_validates_arguments() -> None:
         with pytest.raises(ValueError):
             await client.call_tool("")
         with pytest.raises(ValueError):
-            await client.call_tool("echo", ["not", "an", "object"])  # type: ignore[arg-type]
+            await client.call_tool("echo", ["not", "an", "object"])  # ty: ignore[invalid-argument-type]
         await client.close()
 
 
@@ -245,7 +247,7 @@ async def test_webhook_fills_in_defaults(tmp_path: Path) -> None:
         assert sparse.payload == {}
 
         with pytest.raises(ValueError):
-            await receiver.receive_webhook(["not", "an", "object"])  # type: ignore[arg-type]
+            await receiver.receive_webhook(["not", "an", "object"])  # ty: ignore[invalid-argument-type]
     finally:
         await bus.close()
 

@@ -71,7 +71,7 @@ def test_deserialize_fills_defaults_and_allows_unknown_fields() -> None:
         ("cua_approval_response", ApprovalResponseEvent),
     ],
 )
-def test_deserialize_aliases(raw_type: str, expected: type) -> None:
+def test_deserialize_aliases(raw_type: str, expected: type[Event]) -> None:
     payload = {
         "event_type": raw_type,
         "source": "s",
