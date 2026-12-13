@@ -9,6 +9,8 @@ import pytest
 
 from my_agents.bus import EventBus, HeartbeatEvent, ScheduledTaskEvent
 from my_agents.llm import LLMResponse
+from my_agents.main import _vault_snapshot
+from my_agents.memory import Vault
 from my_agents.sessions import AgentScheduler, HeartbeatMonitor
 from my_agents.sessions.scheduler import _fire as fire
 
@@ -278,3 +280,32 @@ async def test_heartbeat_supports_async_check(bus: EventBus) -> None:
     event = await monitor.check_once()
     assert event is not None
     assert event.summary == "after"
+
+
+@pytest.mark.anyio
+async def test_heartbeat_tracks_only_mounted_notes(tmp_path: Path, bus: EventBus) -> None:
+    vault = Vault(tmp_path / "vault")
+    vault.ensure_initialized(create_prompt_notes=True)
+    monitor = HeartbeatMonitor(bus, lambda: _vault_snapshot(vault))
+    assert await monitor.check_once() is None
+
+    for name in ("PROACTIVE_PREFERENCES.md", "90_templates/a.md", "99_archive/a.md", "00_inbox/sub/a.md"):
+        path = vault.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("hidden")
+    assert await monitor.check_once() is None
+
+    for name in ("00_inbox/a.md", "01_handoffs/b.md", "10_memory/daily/c.md", "MEMORY.md"):
+        (vault.root / name).write_text("abc")
+    event = await monitor.check_once()
+    assert event is not None
+    assert event.added == ["00_inbox/a.md", "01_handoffs/b.md", "10_memory/daily/c.md", "MEMORY.md"]
+    assert not event.summary and not event.diff
+
+    (vault.root / "00_inbox/a.md").write_text("edited")
+    (vault.root / "01_handoffs/b.md").unlink()
+    event = await monitor.check_once()
+    assert event is not None
+    assert event.modified == ["00_inbox/a.md"]
+    assert event.removed == ["01_handoffs/b.md"]
+    assert not event.added

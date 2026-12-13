@@ -172,6 +172,11 @@ class HeartbeatMonitor:
         self.bus, self.check_fn, self.llm, self.model = bus, check_fn, llm, model
         self._previous = None
 
+    def record_write(self, name: str, before: tuple[int, int, int] | None, after: tuple[int, int, int]) -> None:
+        """Advance only the committed note, preserving unrelated changes between checks."""
+        if isinstance(self._previous, dict) and self._previous.get(name) == before:
+            self._previous[name] = after
+
     async def check_once(self) -> HeartbeatEvent | None:
         current = self.check_fn()
         if inspect.isawaitable(current):
@@ -180,6 +185,19 @@ class HeartbeatMonitor:
         if previous is None or current == previous:
             self._previous = current
             return None
+        if isinstance(current, dict):
+            event = HeartbeatEvent(
+                added=sorted(current.keys() - previous.keys()),
+                modified=sorted(key for key in current.keys() & previous.keys() if current[key] != previous[key]),
+                removed=sorted(previous.keys() - current.keys()),
+            )
+        else:
+            event = await self._text_event(previous, current)
+        await self.bus.publish(event)
+        self._previous = current
+        return event
+
+    async def _text_event(self, previous: str, current: str) -> HeartbeatEvent:
         diff = "\n".join(unified_diff(previous.splitlines(), current.splitlines(), lineterm=""))
         summary = current
         if self.llm is not None:
@@ -188,7 +206,4 @@ class HeartbeatMonitor:
                 model=self.model or None,
             )
             summary = reply.content
-        event = HeartbeatEvent(summary=summary, diff=diff)
-        await self.bus.publish(event)
-        self._previous = current
-        return event
+        return HeartbeatEvent(summary=summary, diff=diff)

@@ -9,6 +9,7 @@ import pytest
 
 import my_agents.sandbox.bash as bash_module
 from my_agents.config import Settings
+from my_agents.main import create_app
 from my_agents.sandbox import (
     AppleContainerSandbox,
     BashSandbox,
@@ -1097,3 +1098,41 @@ def test_agent_paths_gvisor_vs_local(tmp_workspace: Path, tmp_vault: Path) -> No
     assert local.agent_workspace_path == tmp_workspace.resolve()
     assert local.agent_vault_path == tmp_vault.resolve()
     assert local_no_vault.agent_vault_path is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["gvisor", "apple_container"])
+async def test_heartbeat_ignores_only_committed_sandbox_writes(tmp_path: Path, monkeypatch, mode) -> None:
+    vault = tmp_path / "vault"
+    app = create_app(
+        Settings(
+            sandbox_mode=mode,
+            workspace_path=tmp_path / "workspace",
+            obsidian_vault_path=vault,
+            db_path=tmp_path / "db",
+        )
+    )
+
+    async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        for directory in ("00_inbox", "01_handoffs"):
+            source = _mount_source(list(argv), f"/vault/{directory}:rw")
+            (source / "mine.md").write_text("mine")
+        _mount_source(list(argv), "/vault/USER.md:rw").write_text("mine")
+        external = vault / "00_inbox" / "external.md"
+        if not external.exists():
+            external.write_text("outside")
+        return _FakeProc()
+
+    monkeypatch.setattr("my_agents.sandbox.bash.shutil.which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    async with app.router.lifespan_context(app):
+        await app.state.session.stop()
+        check = app.state.scheduler._callbacks[("builtin", "heartbeat")]
+        assert await check() is None
+        await app.state.session.bash_sandbox.execute("true", 5)
+        event = await check()
+        assert event.added == ["00_inbox/external.md"]
+        assert not event.modified and not event.removed
+        (vault / "USER.md").write_text("external update")
+        await app.state.session.bash_sandbox.execute("true", 5)
+        assert (await check()).modified == ["USER.md"]

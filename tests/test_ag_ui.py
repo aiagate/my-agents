@@ -297,14 +297,14 @@ async def test_subscription_reports_worker_lifecycle_and_result(tmp_path: Path) 
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         stream = app.state.ag_ui.live.subscribe()
         await _next_event(stream, "MESSAGES_SNAPSHOT")
-        job = await app.state.workers.submit("research", "investigate")
+        job = await app.state.workers.submit("general", "investigate")
         events = []
         async for frame in stream:
             events.extend(_events(frame))
             if any(e["type"] == "SUBAGENT_FINISHED" for e in events) and any(e.get("messages") for e in events):
                 break
         started, finished = [event for event in events if event["type"].startswith("SUBAGENT_")]
-        assert started["name"] == "research"
+        assert started["name"] == "general"
         assert started["subagentRunId"] == finished["subagentRunId"] == job.job_id
         assert "private summary" not in str(events)
         assert "Finished" in str(events)

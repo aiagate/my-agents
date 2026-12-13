@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
+from os import stat_result
 from pathlib import Path
 from socket import socket
 from typing import Any, TypeGuard
@@ -37,6 +38,7 @@ from my_agents.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
 from my_agents.push import Push
 from my_agents.sandbox import ApprovalGate, BashSandbox, CuaRunner, create_bash_sandbox
+from my_agents.sandbox.bash import AppleContainerSandbox, DockerGVisorSandbox, mounted_vault_notes
 from my_agents.sessions import (
     AgentScheduler,
     BackgroundWorkerManager,
@@ -117,15 +119,18 @@ def _parse_run_at(raw: Any) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
 
-def _vault_snapshot(vault: Vault) -> str:
-    lines: list[str] = []
-    for rel_path in vault.list_notes():
+def _note_version(info: stat_result) -> tuple[int, int, int]:
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
+def _vault_snapshot(vault: Vault) -> dict[str, tuple[int, int, int]]:
+    notes = {}
+    for path in mounted_vault_notes(vault.root):
         try:
-            size = (vault.root / rel_path).stat().st_size
+            notes[path.relative_to(vault.root).as_posix()] = _note_version(path.lstat())
         except OSError:
             continue
-        lines.append(f"{rel_path.as_posix()}\t{size}")
-    return "\n".join(lines)
+    return notes
 
 
 def _validate_no_overlap(workspace_path: Path, vault_path: Path) -> None:
@@ -206,6 +211,18 @@ def create_app(
     mcp_receiver = MCPEventsReceiver(event_bus)
     scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
     monitor = HeartbeatMonitor(event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault)))
+
+    if heartbeat_check_fn is None and isinstance(bash, (AppleContainerSandbox, DockerGVisorSandbox)):
+
+        def record_write(path: Path, before: stat_result | None, after: stat_result) -> None:
+            if path.suffix == ".md" and path.is_relative_to(vault.root):
+                monitor.record_write(
+                    path.relative_to(vault.root).as_posix(),
+                    _note_version(before) if before else None,
+                    _note_version(after),
+                )
+
+        bash.on_vault_write = record_write
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
@@ -329,7 +346,7 @@ def create_app(
             )
         try:
             job = await workers.submit(
-                kind,
+                "general" if kind in ("bash", "research") else kind,
                 prompt,
                 task_id=payload.get("task_id"),
                 metadata=metadata if isinstance(metadata, dict) else None,

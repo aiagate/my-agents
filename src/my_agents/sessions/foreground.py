@@ -305,7 +305,10 @@ class ForegroundSession:
                 return await self.run_turn(event.text)
             case ScheduledTaskEvent():
                 text = event.prompt
-            case WorkerCompletedEvent() | McpNotificationEvent() | HeartbeatEvent():
+            case HeartbeatEvent():
+                changes = event.model_dump(exclude={"event_id", "created_at"}, exclude_defaults=True)
+                text = json.dumps({"event_type": event.event_type, **changes}, ensure_ascii=False)
+            case WorkerCompletedEvent() | McpNotificationEvent():
                 text = event.model_dump_json(exclude={"event_id", "created_at"})
             case _:
                 return None

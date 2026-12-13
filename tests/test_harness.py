@@ -217,3 +217,17 @@ def test_history_store_lifecycle(tmp_path: Path) -> None:
     store.clear()
     assert store.load() == []
     assert store.path.exists()
+
+
+def test_prompt_labels_preferences_without_exposing_note_names(tmp_path: Path) -> None:
+    prompt = build_system_prompt(
+        tmp_path,
+        proactive=True,
+        notes={
+            "SOUL.md": "# Personality\nFriendly",
+            "PROACTIVE_PREFERENCES.md": "Only urgent updates",
+        },
+    )
+    assert "## Personality\nFriendly" in prompt
+    assert "## Proactive preferences\nOnly urgent updates" in prompt
+    assert "SOUL.md" not in prompt and "PROACTIVE_PREFERENCES.md" not in prompt

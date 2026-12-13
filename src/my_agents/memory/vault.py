@@ -53,7 +53,14 @@ __all__ = [
     "Vault",
     "VaultRole",
     "prompt_note_names",
+    "prompt_note_title",
 ]
+
+
+def prompt_note_title(name: str) -> str:
+    if name == MEMORY_INDEX_NAME:
+        return "Long-Term Memory Index"
+    return _PROMPT_TEMPLATES[name].splitlines()[0].removeprefix("# ")
 
 
 def prompt_note_names(*, foreground: bool, proactive: bool = False) -> tuple[str, ...]:
@@ -108,7 +115,7 @@ class Vault:
                 content = self.read_note(name)
             except FileNotFoundError:
                 continue
-            if content.strip() and content.strip() != _PROMPT_TEMPLATES.get(name, "").strip():
+            if content.strip() and content.split() != _PROMPT_TEMPLATES.get(name, "").split():
                 notes[name] = content
         return notes
 

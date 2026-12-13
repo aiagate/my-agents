@@ -260,3 +260,12 @@ def test_archive_note_moves_and_never_overwrites(consolidation: Vault, session: 
 
     with pytest.raises(PermissionError):
         session.archive_note("00_inbox/note.md")
+
+
+def test_blank_template_spacing_does_not_add_prompt_content(session: Vault) -> None:
+    session.ensure_initialized(create_prompt_notes=True)
+    path = session.root / "SOUL.md"
+    path.write_text("# Personality\n\n\n## Values  \n## Tone\n")
+    assert session.read_prompt_notes(foreground=True) == {}
+    path.write_text(path.read_text() + "Friendly")
+    assert session.read_prompt_notes(foreground=True) == {"SOUL.md": path.read_text()}

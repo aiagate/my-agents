@@ -175,7 +175,7 @@ async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_pat
     _seed_prompt_notes(vault)
     worker = WorkerLLM([LLMResponse("found", ())])
     manager = BackgroundWorkerManager(bus, _settings(tmp_path), worker, FakeSandbox(), vault=vault)
-    dispatch = ToolCall("lookup", "dispatch_worker", {"kind": "research", "prompt": "check notes"})
+    dispatch = ToolCall("lookup", "dispatch_worker", {"kind": "general", "prompt": "check notes"})
     llm = ScriptedLLM([LLMResponse("", (dispatch,)), LLMResponse("checking", ()), LLMResponse("still here", ())])
     session = _session(tmp_path, bus, llm, worker_manager=manager)
     try:
@@ -215,9 +215,7 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
 
     registry.register("custom", "custom tool", {"type": "object"}, custom)
 
-    worker_manager = BackgroundWorkerManager(
-        bus, _settings(tmp_path), FinalLLM(), FakeSandbox(), cua_runner=None
-    )
+    worker_manager = BackgroundWorkerManager(bus, _settings(tmp_path), FinalLLM(), FakeSandbox(), cua_runner=None)
     llm = ScriptedLLM(
         [
             LLMResponse(
@@ -225,15 +223,13 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
                 tool_calls=(
                     ToolCall("1", "execute_bash", {"command": "echo hi", "timeout_sec": 5}),
                     ToolCall("2", "custom", {"value": 7}),
-                    ToolCall("3", "dispatch_worker", {"kind": "bash", "prompt": "background work"}),
+                    ToolCall("3", "dispatch_worker", {"kind": "general", "prompt": "background work"}),
                 ),
             ),
             LLMResponse(content="all done", tool_calls=()),
         ]
     )
-    session = _session(
-        tmp_path, bus, llm, sandbox=sandbox, registry=registry, worker_manager=worker_manager
-    )
+    session = _session(tmp_path, bus, llm, sandbox=sandbox, registry=registry, worker_manager=worker_manager)
 
     assert await session.run_turn("use tools") == "all done"
     assert sandbox.commands == ["echo hi"]
@@ -432,3 +428,10 @@ async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, b
     assert deltas == ["partial"]
     assert session.history.load() == [{"role": "user", "content": "question"}]
     assert not session.turn_lock.locked()
+
+
+@pytest.mark.anyio
+async def test_heartbeat_history_contains_only_changes(tmp_path: Path, bus: EventBus) -> None:
+    session = _session(tmp_path, bus, FinalLLM())
+    await session.handle_event(HeartbeatEvent(modified=["USER.md"]))
+    assert json.loads(session.history.load()[0]["content"]) == {"event_type": "heartbeat", "modified": ["USER.md"]}

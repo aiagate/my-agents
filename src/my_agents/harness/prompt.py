@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from my_agents.config import SandboxMode
-from my_agents.memory.vault import MEMORY_INDEX_NAME, prompt_note_names
+from my_agents.memory.vault import MEMORY_INDEX_NAME, prompt_note_names, prompt_note_title
 
 _ISOLATED_MODES: tuple[str, ...] = ("gvisor", "apple_container")
 _PROMPTS = Path(__file__).with_name("prompts")
@@ -81,7 +81,9 @@ def build_system_prompt(
         is_memory = name == MEMORY_INDEX_NAME
         content = notes.get(name, memory_index if is_memory else "").strip()
         if content:
-            title = "Long-Term Memory Index" if is_memory else name
+            title = prompt_note_title(name)
+            if content.splitlines()[0] == f"# {title}":
+                content = content.partition("\n")[2].strip()
             sections.append(f"## {title}\n{content}")
 
     return "\n\n".join(sections)

@@ -15,6 +15,7 @@ import signal
 import stat
 import tempfile
 import uuid
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -33,6 +34,19 @@ _VAULT_MOUNTS: tuple[tuple[str, str, str], ...] = (
     ("TOOLS.md", "/vault/TOOLS.md", "ro"),
     ("USER.md", "/vault/USER.md", "rw"),
 )
+
+
+def mounted_vault_notes(root: Path) -> Iterator[Path]:
+    """Yield Markdown files in the shared sandbox view used by heartbeat."""
+    for name, _, mode in _VAULT_MOUNTS:
+        source = root / name
+        if name.endswith(".md"):
+            if source.is_file(follow_symlinks=False):
+                yield source
+        elif _is_mountable_dir(source):
+            # Writable directories are staged one level deep. Read-only mounts expose the tree.
+            paths = source.glob("*.md") if mode == "rw" else source.rglob("*.md")
+            yield from (path for path in paths if path.is_file(follow_symlinks=False))
 
 
 def validate_timeout_sec(timeout_sec: Any) -> int:
@@ -323,11 +337,15 @@ def _stage_regular_files(source: Path, prefix: str) -> tuple[Path, dict[str, byt
     return staging, originals
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> bool:
+type VaultWriteCallback = Callable[[Path, os.stat_result | None, os.stat_result], None]
+
+
+def _atomic_write_bytes(path: Path, data: bytes, on_write: VaultWriteCallback) -> bool:
     """Replace a regular file atomically; refuse to write through a symlink."""
-    if path.is_symlink():
-        return False
     try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return False
         fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     except OSError:
         return False
@@ -336,6 +354,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> bool:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+            after = os.fstat(handle.fileno())
         os.chmod(temp_name, 0o644)
         os.replace(temp_name, path)
     except OSError:
@@ -344,10 +363,11 @@ def _atomic_write_bytes(path: Path, data: bytes) -> bool:
         except OSError:
             pass
         return False
+    on_write(path, before, after)
     return True
 
 
-def _create_exclusive(path: Path, data: bytes) -> bool:
+def _create_exclusive(path: Path, data: bytes, on_write: VaultWriteCallback) -> bool:
     """Create a new file only if it does not exist yet."""
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -357,12 +377,15 @@ def _create_exclusive(path: Path, data: bytes) -> bool:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            after = os.fstat(handle.fileno())
     except OSError:
         return False
+    on_write(path, None, after)
     return True
 
 
-def _commit_inbox_files(staging: Path, inbox: Path, originals: dict[str, bytes]) -> str:
+def _commit_inbox_files(staging: Path, inbox: Path, originals: dict[str, bytes], on_write: VaultWriteCallback) -> str:
     """Import new or edited inbox files; deletions never propagate."""
     if inbox.is_symlink() or not inbox.is_dir():
         return "\ninbox: skipped (unsafe directory)"
@@ -385,7 +408,7 @@ def _commit_inbox_files(staging: Path, inbox: Path, originals: dict[str, bytes])
                 continue
             target = inbox / entry.name
             if original is None:
-                if _create_exclusive(target, data):
+                if _create_exclusive(target, data, on_write):
                     imported += 1
                 else:
                     skipped += 1
@@ -394,7 +417,7 @@ def _commit_inbox_files(staging: Path, inbox: Path, originals: dict[str, bytes])
             if _read_staged_file(str(target)) != original:
                 skipped += 1
                 continue
-            if _atomic_write_bytes(target, data):
+            if _atomic_write_bytes(target, data, on_write):
                 updated += 1
             else:
                 skipped += 1
@@ -403,7 +426,7 @@ def _commit_inbox_files(staging: Path, inbox: Path, originals: dict[str, bytes])
     return f"\ninbox: imported {imported}, updated {updated}, skipped {skipped}"
 
 
-def _commit_handoffs(staging: Path, handoffs: Path, originals: dict[str, bytes]) -> str:
+def _commit_handoffs(staging: Path, handoffs: Path, originals: dict[str, bytes], on_write: VaultWriteCallback) -> str:
     """Copy new or changed staged handoffs back; deletions never propagate."""
     if handoffs.is_symlink() or not handoffs.is_dir():
         return "\nhandoffs: skipped (unsafe directory)"
@@ -425,7 +448,7 @@ def _commit_handoffs(staging: Path, handoffs: Path, originals: dict[str, bytes])
                 continue
             target = handoffs / entry.name
             if original is None:
-                if _create_exclusive(target, data):
+                if _create_exclusive(target, data, on_write):
                     committed += 1
                 else:
                     skipped += 1
@@ -433,7 +456,7 @@ def _commit_handoffs(staging: Path, handoffs: Path, originals: dict[str, bytes])
             if _read_staged_file(str(target)) != original:
                 skipped += 1
                 continue
-            if _atomic_write_bytes(target, data):
+            if _atomic_write_bytes(target, data, on_write):
                 committed += 1
             else:
                 skipped += 1
@@ -452,12 +475,13 @@ def _commit_staged(
     user_staging: Path | None,
     user: Path | None,
     user_original: bytes | None,
+    on_write: VaultWriteCallback,
 ) -> str:
     summary = ""
     if inbox_staging is not None and inbox is not None:
-        summary += _commit_inbox_files(inbox_staging, inbox, inbox_originals)
+        summary += _commit_inbox_files(inbox_staging, inbox, inbox_originals, on_write)
     if handoffs_staging is not None and handoffs is not None:
-        summary += _commit_handoffs(handoffs_staging, handoffs, handoffs_originals)
+        summary += _commit_handoffs(handoffs_staging, handoffs, handoffs_originals, on_write)
     if user_staging is not None and user is not None and user_original is not None:
         data = _read_staged_file(str(user_staging))
         if data is not None and data != user_original:
@@ -465,7 +489,7 @@ def _commit_staged(
                 data.decode("utf-8")
             except UnicodeDecodeError:
                 return summary + "\nUSER.md: skipped (invalid UTF-8)"
-            if _read_staged_file(str(user)) != user_original or not _atomic_write_bytes(user, data):
+            if _read_staged_file(str(user)) != user_original or not _atomic_write_bytes(user, data, on_write):
                 summary += "\nUSER.md: skipped (host file changed or unavailable)"
     return summary
 
@@ -490,6 +514,7 @@ class _ContainerSandbox:
     ) -> None:
         self.workspace_path = workspace_path
         self.vault_path = vault_path
+        self.on_vault_write: VaultWriteCallback = lambda path, before, after: None
         self.docker_image = docker_image
         self.default_timeout_sec = default_timeout_sec
 
@@ -630,6 +655,7 @@ class _ContainerSandbox:
                     user_staging,
                     user,
                     user_original,
+                    self.on_vault_write,
                 )
                 return BashResult(
                     stdout=_decode(stdout),
@@ -672,6 +698,7 @@ class _ContainerSandbox:
                 user_staging,
                 user,
                 user_original,
+                self.on_vault_write,
             )
             return BashResult(
                 stdout=_decode(stdout),

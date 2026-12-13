@@ -10,8 +10,8 @@ import pytest
 from my_agents.bus import EventBus, WorkerCompletedEvent
 from my_agents.config import SandboxMode, Settings
 from my_agents.harness import ToolRegistry
-from my_agents.llm import LLMResponse
-from my_agents.sandbox import BashResult, CuaResult, CuaRunner
+from my_agents.llm import LLMResponse, ToolCall
+from my_agents.sandbox import ApprovalGate, BashResult, CuaResult, CuaRunner
 from my_agents.sessions import BackgroundWorkerManager
 
 
@@ -87,11 +87,10 @@ async def _start_manager(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("kind", ["bash", "research"])
-async def test_submit_chat_kinds_complete_without_inbox(tmp_path: Path, bus: EventBus, kind: str) -> None:
+async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: EventBus) -> None:
     manager = await _start_manager(tmp_path, bus)
     try:
-        job = await manager.submit(kind, "do work")
+        job = await manager.submit("general", "do work")
         done = await _wait_job(manager, job.job_id)
 
         assert done.status == "completed"
@@ -101,7 +100,7 @@ async def test_submit_chat_kinds_complete_without_inbox(tmp_path: Path, bus: Eve
 
         event = await asyncio.wait_for(bus.next_event(), timeout=2)
         assert isinstance(event, WorkerCompletedEvent)
-        assert (event.task_id, event.kind, event.status) == (job.job_id, kind, "completed")
+        assert (event.task_id, event.kind, event.status) == (job.job_id, "general", "completed")
     finally:
         await manager.stop()
 
@@ -133,7 +132,7 @@ async def test_submit_validates_timeout_per_call(tmp_path: Path, bus: EventBus) 
             with pytest.raises(ValueError):
                 await manager.submit("cua", "open browser", timeout_sec=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
-            await manager.submit("bash", "hi", timeout_sec=0)
+            await manager.submit("general", "hi", timeout_sec=0)
     finally:
         await manager.stop()
 
@@ -158,7 +157,7 @@ async def test_cua_job_timeout_is_applied_per_call(tmp_path: Path, bus: EventBus
 async def test_failed_worker_sets_failed_status_and_event(tmp_path: Path, bus: EventBus) -> None:
     manager = await _start_manager(tmp_path, bus, llm=FailingLLM())
     try:
-        job = await manager.submit("bash", "boom")
+        job = await manager.submit("general", "boom")
         done = await _wait_job(manager, job.job_id, status="failed")
 
         assert done.result_summary.startswith("RuntimeError: llm broke")
@@ -176,7 +175,7 @@ async def test_worker_prompt_uses_sandbox_paths_over_sandbox_mode(tmp_path: Path
     # settings say local_dev, the injected sandbox reports mounts: the sandbox wins.
     manager = await _start_manager(tmp_path, bus, llm=llm, sandbox=MountSandbox(), sandbox_mode="local_dev")
     try:
-        job = await manager.submit("bash", "do work")
+        job = await manager.submit("general", "do work")
         await _wait_job(manager, job.job_id)
 
         system = llm.calls[0][0]["content"]
@@ -194,7 +193,7 @@ async def test_worker_prompt_falls_back_to_settings_without_sandbox_paths(tmp_pa
     llm = FinalLLM()
     manager = await _start_manager(tmp_path, bus, llm=llm, sandbox_mode="local_dev")
     try:
-        job = await manager.submit("bash", "do work")
+        job = await manager.submit("general", "do work")
         await _wait_job(manager, job.job_id)
 
         system = llm.calls[0][0]["content"]
@@ -208,7 +207,7 @@ async def test_worker_prompt_falls_back_to_settings_without_sandbox_paths(tmp_pa
 async def test_get_and_list_jobs(tmp_path: Path, bus: EventBus) -> None:
     manager = await _start_manager(tmp_path, bus)
     try:
-        job = await manager.submit("bash", "one", task_id="job-1")
+        job = await manager.submit("general", "one", task_id="job-1")
         assert job.job_id == "job-1"
         await _wait_job(manager, "job-1")
 
@@ -234,8 +233,17 @@ async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: Eve
 
         assert registry.has("dispatch_worker")
         assert registry.has("run_cua")
+        spec = next(t["function"] for t in registry.get_tool_specs() if t["function"]["name"] == "dispatch_worker")
+        assert "task_id" not in spec["parameters"]["properties"]
+        assert spec["parameters"]["properties"]["kind"]["enum"] == ["general", "cua"]
+        with pytest.raises(ValueError, match="automatically"):
+            await registry.execute("dispatch_worker", {"kind": "general", "prompt": "hi", "task_id": "chosen"})
+        with pytest.raises(ValueError, match="metadata"):
+            await registry.execute("dispatch_worker", {"kind": "general", "prompt": "hi", "metadata": {}})
+        cua_job = await manager.submit("cua", "click", timeout_sec=30, metadata={"approval": "block"})
+        await _wait_job(manager, cua_job.job_id, status="failed")
 
-        payload = json.loads(await registry.execute("dispatch_worker", {"kind": "bash", "prompt": "hi"}))
+        payload = json.loads(await registry.execute("dispatch_worker", {"kind": "general", "prompt": "hi"}))
         assert payload["status"] == "queued"
         await _wait_job(manager, payload["job_id"])
 
@@ -261,7 +269,59 @@ async def test_worker_status_observer_is_isolated(tmp_path: Path, bus: EventBus,
         raise RuntimeError("lost client")
 
     manager.on_status = observe
-    job = await manager.submit("research", "test")
+    job = await manager.submit("general", "test")
     await manager.stop()
     assert seen == [(job.job_id, "running", "running"), (job.job_id, status, status)]
     assert (await _wait_job(manager, job.job_id, status)).status == status
+
+
+class ComputerWorker:
+    async def chat(self, messages, tools=None):
+        assert tools is not None
+        assert {tool["function"]["name"] for tool in tools} == {"execute_bash", "run_cua"}
+        if messages[-1]["role"] == "tool":
+            return LLMResponse(messages[-1]["content"], ())
+        return LLMResponse("", (ToolCall("screen", "run_cua", {"prompt": messages[-1]["content"], "timeout_sec": 30}),))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("approved", [True, False])
+async def test_parent_can_stop_one_worker_during_approval(tmp_path: Path, bus: EventBus, monkeypatch, approved: bool):
+    gate = ApprovalGate(bus)
+    actions = []
+
+    async def backend(action):
+        actions.append(action.task_id)
+        return CuaResult(output="done")
+
+    now = 50.0
+    monkeypatch.setattr("my_agents.sessions.background.monotonic", lambda: now)
+    manager = await _start_manager(tmp_path, bus, llm=ComputerWorker(), cua_runner=CuaRunner(gate, backend))
+    parent = ToolRegistry()
+    manager.register_tools(parent)
+    try:
+        first = json.loads(await parent.execute("dispatch_worker", {"prompt": "first"}))["job_id"]
+        now += 3
+        second = json.loads(await parent.execute("dispatch_worker", {"prompt": "second"}))["job_id"]
+        now += 2
+        running = await parent.execute("list_workers", {})
+        assert {job["job_id"]: job["elapsed_sec"] for job in running} == {first: 5, second: 2}
+        assert all(job["kind"] == "general" for job in running)
+        assert (await bus.get_job(first)).payload["timeout_sec"] is None
+        requests = {request.task_id: request.request_id for request in gate.pending_requests()}
+        assert set(requests) == {first, second}
+        assert actions == []
+
+        assert await parent.execute("stop_worker", {"job_id": first}) == {"job_id": first, "status": "cancelled"}
+        assert (await bus.get_job(first)).status == "cancelled"
+        assert not gate.resolve(requests[first], True)
+        assert [job["job_id"] for job in await parent.execute("list_workers", {})] == [second]
+        assert gate.resolve(requests[second], approved)
+        result = await _wait_job(manager, second)
+        assert actions == ([second] if approved else [])
+        assert result.result_summary == ("done" if approved else "PermissionError: CUA action denied")
+        assert await parent.execute("list_workers", {}) == []
+        assert (await parent.execute("stop_worker", {"job_id": second}))["status"] == "not_running"
+        assert (await bus.get_job(second)).status == "completed"
+    finally:
+        await manager.stop()

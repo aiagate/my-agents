@@ -98,10 +98,13 @@ def test_insecure_host_origin_flag_only_relaxes_that_check(tmp_path: Path) -> No
 
 def test_background_worker_is_submitted_and_listed(client) -> None:
     test_client, _, _ = client
-    response = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "say hello"})
+    response = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "say hello", "task_id": "chosen"})
     assert response.status_code == 202
     job_id = response.json()["job_id"]
 
+    assert job_id == "chosen"
+    assert response.json()["kind"] == "general"
+    assert "metadata" not in response.json()["payload"]
     job = _wait_for_job(test_client, job_id)
     assert job["status"] == "completed"
     assert job["result_summary"] == "acknowledged"
@@ -114,6 +117,8 @@ def test_job_validation_and_lookup(client) -> None:
     assert test_client.post("/api/jobs", json={"kind": "bash"}).status_code == 400
     assert test_client.post("/api/jobs", json={"kind": "nope", "prompt": "x"}).status_code == 400
     assert test_client.get("/api/jobs/missing").status_code == 404
+    invalid = test_client.post("/api/jobs", json={"kind": "research", "prompt": "x", "metadata": {"x": 1}})
+    assert invalid.status_code == 400
 
 
 def test_job_timeout_has_no_fixed_ceiling(client) -> None:
