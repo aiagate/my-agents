@@ -49,4 +49,9 @@
 - 通常の変更は関連する検証を行い、統合前にテスト全件を実行する。実 VM 検証は任意。
 - **macOS 検証時の実行ランタイム（実 VM 検証を行う場合のみ）:** デフォルトの `SANDBOX_MODE=gvisor`（Docker+gVisor）は維持しつつ、Docker 未導入の macOS 環境では `SANDBOX_MODE=apple_container`（`container` CLI）で実マイクロVM検証を行う（既定イメージ `python:3.13-slim` が未取得の場合はキャッシュ済み `DOCKER_IMAGE` を指定する）。
 
+## Git の統合方針
+- 作業ブランチや worktree での並列開発は自由とし、`main` に追加する履歴は線形に保つ。
+- 「マージして」は、作業内容を `main` に取り込み、`origin/main` への push まで完了することを指す。
+- 統合時は最新の `origin/main` を取得し、必要に応じて作業ブランチを最新の `main` に rebase する。追加する履歴にマージコミットがないことを確認し、`git merge --ff-only` で取り込む。
+
 # Ponytail, lazy senior dev mode
