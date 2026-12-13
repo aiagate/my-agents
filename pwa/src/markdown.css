@@ -23,6 +23,10 @@
   margin: 0;
 }
 
+.bubble-assistant :where(p, blockquote, ol, ul, h1, h2, h3, h4, h5, h6):not(:first-child) {
+  margin-block-start: 0.65em;
+}
+
 .bubble-assistant :where(pre, .katex-display) {
   overflow-x: auto;
 }

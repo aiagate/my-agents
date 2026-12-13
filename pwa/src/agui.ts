@@ -39,8 +39,19 @@ export function extractToolResults(messages: readonly Message[]): Map<string, To
 
 export interface SessionState {
   busy: boolean;
+  activeTurnId: string | null;
+  lastOutcome: "failed" | "cancelled" | null;
   interrupts: Interrupt[];
   subagents: { id: string; name: string }[];
+}
+
+export async function stopTurn(url: string, id: string) {
+  const response = await fetch(`${url.replace(/\/+$/, "")}/turns/${encodeURIComponent(id)}/stop`, {
+    method: "POST",
+    redirect: "error",
+  });
+  // The selected turn may have finished while the stop request was in flight.
+  if (response.status !== 204 && response.status !== 409) throw new Error("停止できませんでした");
 }
 
 export function resumeApproval(id: string, approved: boolean): RunAgentParameters {
@@ -56,15 +67,25 @@ export function subscribeSession(url: string, agent: ServerHistoryHttpAgent, han
 }) {
   let source: EventSource;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  let streaming = false;
+  let run: "sending" | "receiving" | "recovering" | undefined;
   let closed = false;
+  function disconnected() {
+    handlers.connected(false);
+    if (run === "receiving") run = "recovering";
+  }
+  function reconnect() {
+    if (closed) return;
+    disconnected();
+    source.close();
+    connect();
+  }
   function connect() {
     clearTimeout(retry);
     const current = new EventSource(url.replace(/\/+$/, "") + "/connect");
     source = current;
     current.onerror = () => {
       if (current !== source || closed) return;
-      handlers.connected(false);
+      disconnected();
       // Network interruptions reconnect natively. A proxy returning HTTP 503
       // instead leaves EventSource permanently CLOSED.
       if (current.readyState === EventSource.CLOSED) retry = setTimeout(connect, 3000);
@@ -75,14 +96,21 @@ export function subscribeSession(url: string, agent: ServerHistoryHttpAgent, han
         const event: AGUIEvent = JSON.parse(data);
         switch (event.type) {
           case "MESSAGES_SNAPSHOT":
-            if (!streaming) agent.setMessages(event.messages);
+            if (!run) agent.setMessages(event.messages);
             handlers.connected(true);
             break;
           case "STATE_SNAPSHOT": {
             const state = event.snapshot as SessionState;
             handlers.state(state);
+            // iOS can leave a suspended POST reader open even after the turn
+            // has finished. Only detach that reader, never repeat the POST.
+            const paused = state.interrupts.some((item) => item.metadata?.taskId === "foreground");
+            if (run === "recovering" && (!state.activeTurnId || paused)) {
+              run = "receiving";
+              agent.abortRun();
+            }
             // Another device can have answered an interrupt.
-            if (!streaming) agent.pendingInterrupts = agent.pendingInterrupts.filter(
+            if (!run) agent.pendingInterrupts = agent.pendingInterrupts.filter(
               (item) => state.interrupts.some((pending) => pending.id === item.id),
             );
             break;
@@ -101,13 +129,12 @@ export function subscribeSession(url: string, agent: ServerHistoryHttpAgent, han
   }
   connect();
   return {
-    begin() { streaming = true; },
+    reconnect,
+    begin() { run = "sending"; },
+    accepted() { run = "receiving"; },
     finish() {
-      if (closed) return;
-      streaming = false;
-      handlers.connected(false);
-      source.close();
-      connect();
+      run = undefined;
+      reconnect();
     },
     close() {
       closed = true;

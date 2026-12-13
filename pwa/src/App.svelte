@@ -1,6 +1,7 @@
 <script lang="ts">
   import PushSettings from "./PushSettings.svelte";
   import AssistantMarkdown from "./AssistantMarkdown.svelte";
+  import MessageFeed from "./MessageFeed.svelte";
   import { onMount } from "svelte";
   import {
     randomUUID,
@@ -14,6 +15,7 @@
     type SessionState,
     subscribeSession,
     resumeApproval,
+    stopTurn,
     readAttachments,
     ACCEPTED_MEDIA,
     ServerHistoryHttpAgent,
@@ -21,6 +23,7 @@
   } from "./agui";
 
   const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
+  const DRAFT_KEY = "my-agents.draft";
 
   interface BeforeInstallPromptEvent extends Event {
     prompt(): Promise<void>;
@@ -89,10 +92,14 @@
     return text;
   }
 
-  let session = $state.raw<SessionState>({ busy: false, interrupts: [], subagents: [] });
+  let session = $state.raw<SessionState>({
+    busy: false, activeTurnId: null, lastOutcome: null, interrupts: [], subagents: [],
+  });
   const approvals = $derived(session.interrupts.filter((item) => item.reason === "approval"));
   let progress = $state("");
   let connected = $state(false);
+  let offline = $state(!navigator.onLine);
+  let stopping = $state(false);
   let attachments = $state.raw<Awaited<ReturnType<typeof readAttachments>>>([]);
   let reading = $state(false);
   let fileRef: HTMLInputElement;
@@ -107,8 +114,40 @@
   let installPrompt = $state<BeforeInstallPromptEvent | null>(null);
 
   const agent = new ServerHistoryHttpAgent({ url: AG_UI_URL, threadId: THREAD_ID });
-  const blocked = $derived(isRunning || isHydrating || !connected || session.busy || approvals.length > 0 || reading);
-  let bottomRef: HTMLDivElement;
+  const blocked = $derived(isRunning || !connected || session.busy || approvals.length > 0 || reading || stopping);
+  const status = $derived.by(() => {
+    if (stopping) return "停止中…";
+    if (approvals.length) return "";
+    if (progress) return progress;
+    if (session.busy) return "処理中…";
+    if (isRunning) return "送信中…";
+    if (session.lastOutcome === "failed") return "前の応答の生成に失敗しました";
+    if (session.lastOutcome === "cancelled") return "応答を停止しました";
+    return "";
+  });
+  let feed: ReturnType<typeof MessageFeed>;
+  let editor: HTMLTextAreaElement;
+
+  // On iOS the keyboard can shrink and pan the visual viewport without
+  // resizing the layout viewport. Leave pinch zoom under the user's control.
+  function fitViewport(node: HTMLElement) {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const fit = () => {
+      if (viewport.scale !== 1) return;
+      node.style.top = `${viewport.offsetTop}px`;
+      node.style.setProperty("--view-height", `${viewport.height}px`);
+    };
+    fit();
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+    return {
+      destroy() {
+        viewport.removeEventListener("resize", fit);
+        viewport.removeEventListener("scroll", fit);
+      },
+    };
+  }
 
   onMount(() => {
     const onBeforeInstallPrompt = (event: Event) => {
@@ -122,17 +161,18 @@
   });
 
   onMount(() => {
+    try {
+      input = sessionStorage.getItem(DRAFT_KEY) ?? "";
+    } catch {
+      // Drafting still works in memory when browser storage is unavailable.
+    }
     const subscriber: AgentSubscriber = {
       onMessagesChanged: ({ messages: nextMessages }) => {
         messages = [...nextMessages];
       },
       onRunErrorEvent: ({ event }) => {
+        if (agent.abortController.signal.aborted || event.code === "turn_failed") return;
         errorText = event.message || "エージェント実行エラーが発生しました";
-      },
-      onRunFailed: ({ error }) => {
-        if (error.name !== "AbortError") {
-          errorText = error.message || "通信エラーが発生しました";
-        }
       },
       onStepStartedEvent: ({ event }) => {
         progress = event.stepName === "foreground" ? "応答を準備中" : event.stepName;
@@ -159,7 +199,10 @@
       state: (state) => { session = state; },
       connected: (ready) => {
         connected = ready;
-        if (ready) isHydrating = false;
+        if (ready) {
+          isHydrating = false;
+          offline = false;
+        }
       },
       error: (message) => { errorText = message; },
     });
@@ -172,11 +215,39 @@
     };
   });
 
+  function reconnect() {
+    offline = !navigator.onLine;
+    subscription.reconnect();
+  }
+
+  async function stop() {
+    const id = session.activeTurnId;
+    if (!id || stopping) return;
+    stopping = true;
+    try {
+      await stopTurn(AG_UI_URL, id);
+    } catch {
+      errorText = "停止を確認できませんでした。接続を確認してもう一度お試しください。";
+    } finally {
+      stopping = false;
+      reconnect();
+    }
+  }
+
+  function resizeEditor() {
+    editor.style.height = "auto";
+    editor.style.height = `${editor.scrollHeight + editor.offsetHeight - editor.clientHeight}px`;
+  }
+
   $effect(() => {
-    messages;
-    isRunning;
-    approvals.length;
-    bottomRef.scrollIntoView({ behavior: "smooth" });
+    const draft = input;
+    resizeEditor();
+    try {
+      if (draft) sessionStorage.setItem(DRAFT_KEY, draft);
+      else sessionStorage.removeItem(DRAFT_KEY);
+    } catch {
+      // Keep the editor usable if the storage quota is exhausted.
+    }
   });
 
   const toolResults = $derived(extractToolResults(messages));
@@ -187,24 +258,32 @@
     live.begin();
     errorText = null;
     isRunning = true;
+    let accepted = false;
     try {
-      await agent.runAgent(parameters);
-    } catch (err: unknown) {
-      if (!(err instanceof DOMException && err.name === "AbortError")) {
-        errorText = err instanceof Error ? err.message : "リクエストに失敗しました";
-      }
+      await agent.runAgent(parameters, {
+        onRunStartedEvent: () => {
+          accepted = true;
+          live.accepted();
+        },
+      });
+    } catch {
+      // After acceptance the server continues independently, even if iOS
+      // drops this response. Reconcile with the shared session in finally.
+      if (!accepted) errorText = "送信を確認できませんでした。再送する前に履歴を確認してください。";
     } finally {
       progress = "";
       isRunning = false;
       streamingId = null;
       live.finish();
     }
+    return accepted;
   };
 
   const handleSubmit = async (event: SubmitEvent) => {
     event.preventDefault();
     const trimmed = input.trim();
     if ((!trimmed && !attachments.length) || blocked) return;
+    feed.showLatest();
     agent.addMessage({
       id: randomUUID(),
       role: "user",
@@ -212,10 +291,15 @@
         ? [...(trimmed ? [{ type: "text" as const, text: trimmed }] : []), ...attachments]
         : trimmed,
     });
+    const draft = input;
+    const files = attachments;
     input = "";
     attachments = [];
     messages = [...agent.messages];
-    await executeRun();
+    if (!(await executeRun()) && !input && !attachments.length) {
+      input = draft;
+      attachments = files;
+    }
   };
 
   const handleDecision = async (id: string, approved: boolean) => {
@@ -259,7 +343,15 @@
   };
 </script>
 
-<div class="app">
+<svelte:document onvisibilitychange={() => { if (document.visibilityState === "visible") reconnect(); }} />
+<svelte:window
+  onresize={resizeEditor}
+  onpageshow={(event) => { if (event.persisted) reconnect(); }}
+  ononline={reconnect}
+  onoffline={() => { offline = true; connected = false; }}
+/>
+
+<div class="app" use:fitViewport>
   <header class="header">
     <div class="header-title">
       <h1>my-agents</h1>
@@ -267,10 +359,13 @@
         <span class="status-dot" role="img" aria-label="実行中"></span>
       {/if}
       {#if !connected}
-        <span class="session-status" role="status">接続中…</span>
+        <span class="session-status" role="status">{offline ? "オフライン" : "接続中…"}</span>
       {/if}
     </div>
     <div class="header-actions">
+      {#if !connected}
+        <button type="button" class="btn" onclick={reconnect}>再接続</button>
+      {/if}
       <PushSettings />
       {#if installPrompt}
         <button type="button" class="btn btn-primary" onclick={handleInstall}>インストール</button>
@@ -285,9 +380,9 @@
     </div>
   {/if}
 
-  <main class="messages">
+  <MessageFeed bind:this={feed} awaitingApproval={approvals.length > 0}>
     {#if isHydrating}
-      <div class="empty-state">履歴を読み込んでいます…</div>
+      <div class="empty-state">{offline ? "接続が戻ると履歴を読み込みます。" : "履歴を読み込んでいます…"}</div>
     {:else if messages.length === 0}
       <div class="empty-state">メッセージを送って会話を開始してください。</div>
     {:else}
@@ -357,24 +452,27 @@
     {/if}
     {#each approvals as request (request.id)}
       <div class="approval-card">
-        <div class="approval-label">承認リクエスト {request.metadata?.taskId}</div>
+        <div class="approval-label">
+          承認リクエスト {request.metadata?.taskId === "foreground" ? "" : request.metadata?.taskId}
+        </div>
         <div class="approval-action">{request.message}</div>
         {#if request.metadata?.detail}<pre class="tool-pre">{request.metadata.detail}</pre>{/if}
-        <button type="button" class="btn btn-primary" disabled={responding || !connected}
+        <button type="button" class="btn btn-primary" disabled={responding || stopping || !connected}
           onclick={() => handleDecision(request.id, true)}>承認</button>
-        <button type="button" class="btn btn-danger" disabled={responding || !connected}
+        <button type="button" class="btn btn-danger" disabled={responding || stopping || !connected}
           onclick={() => handleDecision(request.id, false)}>拒否</button>
       </div>
     {/each}
-    <div bind:this={bottomRef}></div>
-  </main>
+  </MessageFeed>
 
-  <div class="session-status" role="status">
-    {progress || (session.busy && !approvals.length ? "処理中…" : "")}
-    {#if session.subagents.length}
-      <div>サブエージェント実行中 · {session.subagents.map((item) => item.name).join("、")}</div>
-    {/if}
-  </div>
+  {#if status || session.subagents.length}
+    <div class="session-status" role="status">
+      {status}
+      {#if session.subagents.length}
+        <div>サブエージェント実行中 · {session.subagents.map((item) => item.name).join("、")}</div>
+      {/if}
+    </div>
+  {/if}
   {#if attachments.length}
     <div class="attachments">
       {#each attachments as part, index}
@@ -390,19 +488,27 @@
         void selectAttachments(Array.from(event.currentTarget.files ?? []));
         event.currentTarget.value = "";
       }} />
-    <button class="btn" type="button" onclick={() => fileRef.click()} disabled={blocked}
+    <button class="btn attach" type="button" onclick={() => fileRef.click()} disabled={reading}
       aria-label="画像・音声ファイルを添付" title="画像・音声ファイルを添付">＋</button>
-    <input
+    <textarea
+      bind:this={editor}
       class="composer-input"
+      rows="1"
+      aria-label="メッセージ"
       bind:value={input}
-      disabled={blocked}
-      placeholder={approvals.length
-        ? "上のリクエストを承認または拒否してください"
-        : isRunning ? "応答を受信中…" : "メッセージを入力"}
+      placeholder={offline ? "オフライン・下書き" : isRunning || session.busy ? "次のメッセージを入力" : "メッセージを入力"}
       autocomplete="off"
-    />
-    {#if isRunning}
-      <button type="button" class="btn btn-danger" onclick={() => agent.abortRun()}>停止</button>
+      onkeydown={(event) => {
+        if (event.key === "Enter" && !event.isComposing && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          event.currentTarget.form?.requestSubmit();
+        }
+      }}
+    ></textarea>
+    {#if session.activeTurnId}
+      <button type="button" class="btn btn-danger" disabled={stopping || !connected} onclick={stop}>
+        {stopping ? "停止中…" : "停止"}
+      </button>
     {:else}
       <button type="submit" class="btn btn-primary" disabled={blocked || (!input.trim() && !attachments.length)}>
         送信

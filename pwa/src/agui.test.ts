@@ -141,8 +141,23 @@ describe("shared session", () => {
     agent.pendingInterrupts = snapshot.interrupts;
     sources[1].send({ type: "STATE_SNAPSHOT", snapshot: { ...snapshot, interrupts: [] } });
     expect(agent.pendingInterrupts).toEqual([]);
+    live.begin();
+    live.reconnect();
+    const idle = { type: "STATE_SNAPSHOT", snapshot: { busy: false, activeTurnId: null, interrupts: [], subagents: [] } };
+    sources[2].send(idle);
+    // A fresh connection must not abort a message that is still uploading.
+    expect(agent.abortController.signal.aborted).toBe(false);
+    live.accepted();
+    live.reconnect();
+    sources[3].send({ type: "STATE_SNAPSHOT", snapshot: { ...snapshot, activeTurnId: "active" } });
+    expect(agent.abortController.signal.aborted).toBe(false);
+    sources[3].send(idle);
+    expect(agent.abortController.signal.aborted).toBe(true);
+    live.finish();
+    sources[4].history("finished while suspended");
+    expect(agent.messages[0].content).toBe("finished while suspended");
     live.close();
-    expect(sources[1].close).toHaveBeenCalled();
+    expect(sources.every((source) => source.close.mock.calls.length === 1)).toBe(true);
   });
 
   it.each([true, false])("resumes an interrupted tool without replaying input (%s)", async (approved) => {

@@ -1,0 +1,87 @@
+// @vitest-environment jsdom
+import { flushSync, mount, unmount } from "svelte";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import App from "./App.svelte";
+
+class SessionSource {
+  static instances: SessionSource[] = [];
+  onmessage?: (event: { data: string }) => void;
+  close = vi.fn();
+  constructor(readonly url: string) {
+    SessionSource.instances.push(this);
+  }
+  sync(activeTurnId: string | null = null, lastOutcome: string | null = null) {
+    const snapshot = { busy: !!activeTurnId, activeTurnId, lastOutcome, interrupts: [], subagents: [] };
+    this.onmessage?.({ data: JSON.stringify({ type: "STATE_SNAPSHOT", snapshot }) });
+    this.onmessage?.({ data: JSON.stringify({ type: "MESSAGES_SNAPSHOT", messages: [] }) });
+    flushSync();
+  }
+}
+
+function render() {
+  vi.stubGlobal("EventSource", SessionSource);
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", fetch);
+  const target = document.createElement("div");
+  document.body.append(target);
+  const app = mount(App, { target });
+  flushSync();
+  onTestFinished(async () => {
+    await unmount(app);
+    target.remove();
+  });
+  return {
+    fetch,
+    target,
+    editor: target.querySelector("textarea")!,
+    button: (text: string) => [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === text),
+    source: () => SessionSource.instances.at(-1)!,
+  };
+}
+
+afterEach(() => {
+  SessionSource.instances = [];
+  sessionStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+it("refreshes on return, ignores old snapshots, and stops only the server turn shown", async () => {
+  const { fetch, button, source, target } = render();
+  const old = source();
+  old.sync("before-lock");
+  document.dispatchEvent(new Event("visibilitychange"));
+  flushSync();
+  expect(old.close).toHaveBeenCalledOnce();
+  expect(source().url).toBe("/ag-ui/connect");
+  expect(button("停止")?.disabled).toBe(true);
+  source().sync("after-lock");
+  old.sync("obsolete");
+  expect(fetch).not.toHaveBeenCalled();
+  button("停止")!.click();
+  await vi.waitFor(() => expect(SessionSource.instances).toHaveLength(3));
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/ag-ui/turns/after-lock/stop", { method: "POST", redirect: "error" });
+  source().sync(null, "cancelled");
+  expect(target.textContent).toContain("応答を停止しました");
+  expect(button("停止")).toBeUndefined();
+});
+
+it("keeps multiline drafts editable during a turn and offline without sending on IME confirmation or reconnection", () => {
+  sessionStorage.setItem("my-agents.draft", "前の下書き");
+  const { fetch, editor, button, source } = render();
+  source().sync("in-progress");
+  expect(editor.value).toBe("前の下書き");
+  expect(editor.disabled).toBe(false);
+  editor.value = "次の質問\n変換中";
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  window.dispatchEvent(new Event("offline"));
+  flushSync();
+  expect(sessionStorage.getItem("my-agents.draft")).toBe(editor.value);
+  expect(button("停止")?.disabled).toBe(true);
+  window.dispatchEvent(new Event("online"));
+  source().sync();
+  expect(button("送信")?.disabled).toBe(false);
+  editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, metaKey: true, isComposing: true }));
+  expect(editor.value).toBe("次の質問\n変換中");
+  expect(fetch).not.toHaveBeenCalled();
+});

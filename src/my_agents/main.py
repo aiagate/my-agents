@@ -311,6 +311,10 @@ def create_app(
     async def ag_ui_connect() -> Response:
         return ag_ui_service.connect()
 
+    @app.post("/ag-ui/turns/{turn_id}/stop")
+    async def ag_ui_stop(turn_id: str) -> Response:
+        return await ag_ui_service.stop(turn_id)
+
     @app.get("/ag-ui/threads/main/messages")
     async def ag_ui_thread_messages() -> Response:
         return ag_ui_service.messages()

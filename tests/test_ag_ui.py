@@ -165,19 +165,108 @@ def test_ag_ui_approval_uses_foreground_gate(tmp_path: Path, approved: bool) -> 
 
 
 @pytest.mark.anyio
-async def test_closing_stream_cancels_pending_approval_and_releases_session(tmp_path: Path) -> None:
+async def test_closing_stream_preserves_approval_for_reconnected_client(tmp_path: Path) -> None:
     llm = AsyncMock()
     approval = ToolCall("ask", "request_approval", {"action": "write marker"})
     llm.chat.side_effect = [LLMResponse("", (approval,)), LLMResponse("resumed", ())]
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
-        stream = app.state.ag_ui._stream("r1", "ask")
-        assert _events(await anext(stream))[0]["type"] == "RUN_STARTED"
-        while _events(await anext(stream))[0]["type"] != "TOOL_CALL_START":
-            pass
+        service = app.state.ag_ui
+        stream = service._stream("r1", "ask")
+        await _next_event(stream, "TOOL_CALL_START")
         await stream.aclose()
+        live = service.live.subscribe()
+        snapshot = (await _next_event(live, "STATE_SNAPSHOT"))["snapshot"]
+        [pending] = snapshot["interrupts"]
+        assert snapshot["activeTurnId"] in service.turns
+        entry = {"interruptId": pending["id"], "status": "resolved", "payload": {"approved": True}}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.post("/ag-ui", json={**_payload(""), "messages": [], "resume": [entry]})
+        assert _events(response.text)[-1]["outcome"]["type"] == "success"
         assert not app.state.approvals.pending_requests()
-        assert await app.state.session.run_turn("continue") == "resumed"
+        assert app.state.history.load()[-1]["content"] == "resumed"
+        await live.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("disconnect_after", ["RUN_STARTED", "TEXT_MESSAGE_CONTENT"])
+async def test_detached_turn_finishes_once_and_syncs_history(tmp_path: Path, disconnect_after: str) -> None:
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    class StreamingLLM:
+        async def chat(self, messages, tools=None, response_format=None, model=None, *, on_delta=None):
+            assert on_delta is not None
+            on_delta("first")
+            started.set()
+            await release.wait()
+            on_delta(" second")
+            return LLMResponse("first second", ())
+
+    app = create_app(_settings(tmp_path), llm=StreamingLLM(), enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        service = app.state.ag_ui
+        stream = service._stream("r", "ask")
+        await _next_event(stream, disconnect_after)
+        await stream.aclose()
+        await started.wait()
+        live = service.live.subscribe()
+        state = (await _next_event(live, "STATE_SNAPSHOT"))["snapshot"]
+        turn = service.turns[state["activeTurnId"]]
+        assert state["busy"] and turn.output is None
+        await _next_event(live, "MESSAGES_SNAPSHOT")
+        release.set()
+        assert await turn.task == "first second"
+        result = await _next_event(live, "MESSAGES_SNAPSHOT")
+        assert [m["content"] for m in result["messages"]] == ["ask", "first second"]
+        await live.aclose()
+        assert not service.turns
+        assert service.live.state().snapshot["activeTurnId"] is None
+
+
+@pytest.mark.anyio
+async def test_detached_failure_is_visible_on_return_until_next_success(tmp_path: Path) -> None:
+    llm = AsyncMock()
+    llm.chat.side_effect = [RuntimeError("private details"), LLMResponse("ok", ())]
+    app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        service = app.state.ag_ui
+        stream = service._stream("r", "ask")
+        await _next_event(stream, "RUN_STARTED")
+        await stream.aclose()
+        while service.turns:
+            await asyncio.sleep(0)
+        live = service.live.subscribe()
+        state = (await _next_event(live, "STATE_SNAPSHOT"))["snapshot"]
+        assert state["lastOutcome"] == "failed"
+        assert "private details" not in str(state)
+        await live.aclose()
+        await _next_event(service._stream("r2", "next"), "RUN_FINISHED")
+        assert service.live.state().snapshot["lastOutcome"] is None
+
+
+@pytest.mark.anyio
+async def test_stop_targets_only_the_selected_turn_even_after_disconnect(tmp_path: Path) -> None:
+    llm = AsyncMock()
+    llm.chat.return_value = LLMResponse("", (ToolCall("ask", "request_approval", {"action": "check"}),))
+    app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        service = app.state.ag_ui
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            previous = "stale"
+            for _ in range(2):
+                stream = service._stream("same-run-id", "ask")
+                await _next_event(stream, "RUN_FINISHED")
+                await stream.aclose()
+                turn_id = service.live.state().snapshot["activeTurnId"]
+                assert (await client.post(f"/ag-ui/turns/{previous}/stop")).status_code == 409
+                assert app.state.approvals.pending_requests()
+                assert (await client.post(f"/ag-ui/turns/{turn_id}/stop")).status_code == 204
+                assert not app.state.approvals.pending_requests()
+                assert not app.state.session.turn_lock.locked()
+                assert not service.turns and not service.paused
+                assert service.live.state().snapshot["lastOutcome"] == "cancelled"
+                previous = turn_id
 
 
 def test_ag_ui_rejects_untrusted_history_and_invalid_requests(tmp_path: Path) -> None:
@@ -270,6 +359,8 @@ async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(tmp_p
         stream = live.subscribe()
         assert (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"] == {
             "busy": False,
+            "activeTurnId": None,
+            "lastOutcome": None,
             "interrupts": [],
             "subagents": [],
         }

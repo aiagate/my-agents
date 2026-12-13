@@ -32,25 +32,32 @@ class _Turn:
     """A gate may pause one foreground turn across multiple AG-UI runs."""
 
     def __init__(self, session: ForegroundSession, content: Content) -> None:
-        self.output: Output = asyncio.Queue()
+        self.id = uuid4().hex
+        self.output: Output | None = None
         self.message_id: str | None = None
-        self.owner: asyncio.Task[Any] | None = None
-        self.task = asyncio.create_task(session.run_turn(content, on_message=self.message, on_delta=self.delta))
-        self.task.add_done_callback(lambda _: self.output.put_nowait(None))
+        self.task = asyncio.create_task(
+            session.run_turn(content, on_message=self.message, on_delta=self.delta, turn_id=self.id)
+        )
+        self.task.add_done_callback(lambda _: self.emit(None))
+
+    def emit(self, event: core.BaseEvent | core.Interrupt | None) -> None:
+        if self.output is not None:
+            self.output.put_nowait(event)
 
     def delta(self, text: str) -> None:
-        if not text:
+        if not text or self.output is None:
             return
         if self.message_id is None:
             self.message_id = uuid4().hex
-            self.output.put_nowait(core.TextMessageStartEvent(message_id=self.message_id, role="assistant"))
-        self.output.put_nowait(core.TextMessageContentEvent(message_id=self.message_id, delta=text))
+            self.emit(core.TextMessageStartEvent(message_id=self.message_id, role="assistant"))
+        self.emit(core.TextMessageContentEvent(message_id=self.message_id, delta=text))
 
     def message(self, message: dict[str, Any]) -> None:
-        # Match gate requests to the actual executing task, never a queued turn or a child worker.
-        self.owner = asyncio.current_task()
+        if self.output is None:
+            self.message_id = None
+            return
         if message["role"] == "tool":
-            self.output.put_nowait(
+            self.emit(
                 core.ToolCallResultEvent(
                     message_id=uuid4().hex,
                     tool_call_id=message["tool_call_id"],
@@ -63,17 +70,17 @@ class _Turn:
             self.delta(message.get("content") or "")
         parent = self.message_id or uuid4().hex
         if self.message_id is not None:
-            self.output.put_nowait(core.TextMessageEndEvent(message_id=self.message_id))
+            self.emit(core.TextMessageEndEvent(message_id=self.message_id))
             self.message_id = None
         for call in message.get("tool_calls", []):
             function = call["function"]
-            self.output.put_nowait(
+            self.emit(
                 core.ToolCallStartEvent(
                     tool_call_id=call["id"], tool_call_name=function["name"], parent_message_id=parent
                 )
             )
-            self.output.put_nowait(core.ToolCallArgsEvent(tool_call_id=call["id"], delta=function["arguments"]))
-            self.output.put_nowait(core.ToolCallEndEvent(tool_call_id=call["id"]))
+            self.emit(core.ToolCallArgsEvent(tool_call_id=call["id"], delta=function["arguments"]))
+            self.emit(core.ToolCallEndEvent(tool_call_id=call["id"]))
 
 
 class AgUIService:
@@ -81,7 +88,7 @@ class AgUIService:
         self.session = session
         self.configured = configured
         self.live = LiveSession(session)
-        self.turns: set[_Turn] = set()
+        self.turns: dict[str, _Turn] = {}
         self.paused: dict[str, _Turn] = {}
 
     def connect(self) -> StreamingResponse:
@@ -97,32 +104,45 @@ class AgUIService:
 
     def approval_requested(self, event: ApprovalRequestEvent) -> None:
         self.live.changed()
-        for turn in self.turns:
-            if turn.owner is asyncio.current_task():
-                self.paused[event.request_id] = turn
-                turn.output.put_nowait(interrupt(event))
-                # Only a new run may consume results after the interrupt.
-                turn.output = asyncio.Queue()
-                break
+        turn = self.turns.get(self.session.active_turn_id or "")
+        if turn is not None and turn.task is asyncio.current_task():
+            self.paused[event.request_id] = turn
+            turn.emit(interrupt(event))
+            # Only a new run may consume results after the interrupt.
+            turn.output = None
+
+    async def stop(self, turn_id: str) -> Response:
+        turn = self.turns.get(turn_id)
+        if turn is None or self.session.active_turn_id != turn_id:
+            return JSONResponse({"code": "stale_turn"}, status_code=409)
+        turn.task.cancel()
+        await asyncio.gather(turn.task, return_exceptions=True)
+        return Response(status_code=204)
 
     def _forget(self, turn: _Turn) -> None:
-        self.turns.discard(turn)
+        del self.turns[turn.id]
         for key in [key for key, value in self.paused.items() if value is turn]:
             del self.paused[key]
-        if not turn.task.cancelled():
-            turn.task.exception()  # Also retrieve failures after an decision from another client.
+        # A disconnected client won't receive RUN_ERROR or a cancelled outcome.
+        previous = self.live.last_outcome
+        if turn.task.cancelled():
+            self.live.last_outcome = "cancelled"
+        elif turn.task.exception() is not None:
+            self.live.last_outcome = "failed"
+        else:
+            self.live.last_outcome = None
+        if self.live.last_outcome != previous:
+            self.live.changed()
 
     async def close(self) -> None:
         self.live.closing = True
         self.live.changed()
-        tasks = [turn.task for turn in self.turns]
+        tasks = [turn.task for turn in self.turns.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def handle_request(self, request: Request) -> Response:
-        if self.live.closing:
-            return Response(status_code=503)
         if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             return Response(status_code=415)
         try:
@@ -130,6 +150,9 @@ class AgUIService:
         except ValidationError as exc:
             return Response(exc.json(include_input=False), media_type="application/json", status_code=422)
 
+        # Shutdown may have started while the request body was in flight.
+        if self.live.closing:
+            return Response(status_code=503)
         if run.thread_id != "main":
             return JSONResponse({"code": "unknown_thread", "message": "Use threadId main"}, status_code=422)
         if run.resume:
@@ -162,13 +185,21 @@ class AgUIService:
         if gate is None or not gate.resolve(entry.interrupt_id, approved):
             return JSONResponse({"code": "stale_interrupt"}, status_code=409)
         turn = self.paused.pop(entry.interrupt_id, None)
-        return _sse(self._stream(run.run_id, None, turn, turn.output if turn else None))
+        return _sse(self._stream(run.run_id, None, turn))
 
-    async def _stream(
-        self, run_id: str, content: Content | None, turn: _Turn | None = None, output: Output | None = None
-    ) -> AsyncIterator[str]:
+    def _stream(self, run_id: str, content: Content | None, turn: _Turn | None = None) -> AsyncIterator[str]:
+        # Accept the work before the first network write. The HTTP stream only observes it.
+        if content is not None:
+            turn = _Turn(self.session, content)
+            self.turns[turn.id] = turn
+            turn.task.add_done_callback(lambda _: self._forget(turn))
+        output: Output | None = None
+        if turn is not None:
+            output = turn.output = asyncio.Queue()
+        return self._events(run_id, turn, output)
+
+    async def _events(self, run_id: str, turn: _Turn | None, output: Output | None) -> AsyncIterator[str]:
         encode = EventEncoder().encode
-        paused = False
         activity_id = uuid4().hex
 
         def progress(status: str, **detail: str) -> str:
@@ -180,14 +211,6 @@ class AgUIService:
 
         try:
             yield encode(core.RunStartedEvent(thread_id="main", run_id=run_id, protocol_version="1.0"))
-            if content is not None and self.live.closing:
-                yield encode(core.RunErrorEvent(code="shutdown", message="Server is stopping"))
-                return
-            if content is not None:
-                turn = _Turn(self.session, content)
-                self.turns.add(turn)
-                turn.task.add_done_callback(lambda _: self._forget(turn))
-                output = turn.output
             outcome: core.RunFinishedOutcome = core.RunFinishedSuccessOutcome()
             if turn is not None and output is not None:
                 yield encode(core.StepStartedEvent(step_name="foreground"))
@@ -203,18 +226,18 @@ class AgUIService:
                         yield progress("thinking")
                 if not isinstance(outcome, core.RunFinishedInterruptOutcome):
                     if turn.task.cancelled():
+                        if turn.message_id is not None:
+                            yield encode(core.TextMessageEndEvent(message_id=turn.message_id))
                         outcome = core.RunFinishedCancelledOutcome()
                     else:
                         turn.task.result()
                 yield progress("done")
                 yield encode(core.StepFinishedEvent(step_name="foreground"))
-            paused = isinstance(outcome, core.RunFinishedInterruptOutcome)
             yield encode(core.RunFinishedEvent(thread_id="main", run_id=run_id, outcome=outcome))
         except HistoryError as exc:
             yield encode(core.RunErrorEvent(code=exc.code, message=exc.message))
         except Exception:
             yield encode(core.RunErrorEvent(code="turn_failed", message="Foreground turn failed"))
         finally:
-            if turn is not None and not paused and not turn.task.done():
-                turn.task.cancel()
-                await asyncio.gather(turn.task, return_exceptions=True)
+            if turn is not None and turn.output is output:
+                turn.output = None

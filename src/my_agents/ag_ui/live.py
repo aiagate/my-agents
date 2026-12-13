@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from ag_ui import core
@@ -52,6 +52,7 @@ class LiveSession:
     def __init__(self, session: ForegroundSession) -> None:
         self.session = session
         self.closing = False
+        self.last_outcome: Literal["failed", "cancelled"] | None = None
         self.workers: dict[str, str] = {}
         self.listeners: set[asyncio.Queue[core.BaseEvent | None]] = set()
         session.on_change = self.changed
@@ -86,6 +87,8 @@ class LiveSession:
         return core.StateSnapshotEvent(
             snapshot={
                 "busy": self.session.turn_lock.locked(),
+                "activeTurnId": self.session.active_turn_id,
+                "lastOutcome": self.last_outcome,
                 "interrupts": [
                     interrupt(event).model_dump(mode="json", by_alias=True, exclude_none=True)
                     for event in (gate.pending_requests() if gate is not None else [])

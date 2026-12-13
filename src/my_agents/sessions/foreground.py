@@ -111,6 +111,7 @@ class ForegroundSession:
         self._consumer = None
         self._handlers = set()
         self.turn_lock = asyncio.Lock()
+        self.active_turn_id: str | None = None
 
     def _notify_change(self) -> None:
         if self.on_change is not None:
@@ -126,15 +127,18 @@ class ForegroundSession:
         on_message: MessageListener | None = None,
         on_delta: Callable[[str], None] | None = None,
         synthetic: bool = False,
+        turn_id: str | None = None,
     ) -> str:
         """Deltas are transient. The message listener still sees each complete, persisted message."""
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
         if synthetic:
             user_message["name"] = "agent_event"
         await self.turn_lock.acquire()
+        self.active_turn_id = turn_id
         try:
             return await self._execute_turn(user_message, on_message, on_delta)
         finally:
+            self.active_turn_id = None
             self.turn_lock.release()
             self._notify_change()
 
