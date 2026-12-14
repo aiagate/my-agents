@@ -10,29 +10,17 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic_ai.models.test import TestModel as AgentTestModel
 
 from my_agents.bus import HeartbeatEvent
 from my_agents.config import Settings
-from my_agents.llm import LLMResponse
 from my_agents.main import create_app
 from my_agents.sandbox import BashSandbox
 
 _WEBHOOK_SECRET = "test-webhook-secret"
 
 
-class FakeLLM:
-    def __init__(self, reply: str = "handled") -> None:
-        self.reply = reply
-        self.calls: list[list[dict[str, Any]]] = []
-
-    async def chat(self, messages, tools=None, response_format=None, model=None):
-        self.calls.append(messages)
-        return LLMResponse(self.reply, ())
-
-
-def _settings(
-    tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: str = ""
-) -> Settings:
+def _settings(tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: str = "") -> Settings:
     return Settings(
         obsidian_vault_path=tmp_path / "vault",
         workspace_path=tmp_path / "workspace",
@@ -43,13 +31,13 @@ def _settings(
     )
 
 
-def _client(
-    tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: str = ""
-) -> tuple[TestClient, Any]:
-    settings = _settings(
-        tmp_path, skip_confirmation=skip_confirmation, webhook_secret=webhook_secret
+def _client(tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: str = "") -> tuple[TestClient, Any]:
+    settings = _settings(tmp_path, skip_confirmation=skip_confirmation, webhook_secret=webhook_secret)
+    app = create_app(
+        settings,
+        llm=AgentTestModel(custom_output_text="handled", call_tools=[]),
+        bash_sandbox=BashSandbox(settings.workspace_path),
     )
-    app = create_app(settings, llm=FakeLLM(), bash_sandbox=BashSandbox(settings.workspace_path))
     return TestClient(app), app
 
 
@@ -127,9 +115,11 @@ def test_approval_validation(client) -> None:
     test_client, _ = client
     assert test_client.post("/api/approvals", json={"approved": True}).status_code == 400
     assert test_client.post("/api/approvals", json={"request_id": "x"}).status_code == 400
-    assert test_client.post(
-        "/api/approvals", json={"request_id": "missing", "approved": True}
-    ).json() == {"request_id": "missing", "approved": True, "resolved": False}
+    assert test_client.post("/api/approvals", json={"request_id": "missing", "approved": True}).json() == {
+        "request_id": "missing",
+        "approved": True,
+        "resolved": False,
+    }
 
 
 def _wait_for_assistant(client: TestClient) -> str:
@@ -166,9 +156,7 @@ def test_mcp_webhook_validation(client) -> None:
 def test_mcp_webhook_signature_is_optional(tmp_path: Path) -> None:
     test_client, _ = _client(tmp_path)
     with test_client:
-        response = test_client.post(
-            "/api/mcp/webhook", json={"source": "github", "event": "push"}, timeout=5
-        )
+        response = test_client.post("/api/mcp/webhook", json={"source": "github", "event": "push"})
     assert response.status_code == 202
 
 
@@ -178,9 +166,7 @@ def test_mcp_webhook_signature_is_checked_when_secret_is_set(tmp_path: Path) -> 
     digest = hmac.new(_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
 
     with test_client:
-        unsigned = test_client.post(
-            "/api/mcp/webhook", content=body, headers={"content-type": "application/json"}
-        )
+        unsigned = test_client.post("/api/mcp/webhook", content=body, headers={"content-type": "application/json"})
         assert unsigned.status_code == 401
         assert unsigned.json()["code"] == "invalid_signature"
 

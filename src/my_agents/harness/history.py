@@ -7,7 +7,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-_VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
+from ag_ui import core
+from pydantic import TypeAdapter
+from pydantic_ai.ui.ag_ui import AGUIAdapter
+
+_messages = TypeAdapter(list[core.UserMessage | core.AssistantMessage | core.ToolMessage])
 
 
 class HistoryError(Exception):
@@ -26,63 +30,34 @@ def _is_valid_history(messages: Any) -> bool:
     )
 
 
-def _invalid_pairs(message: str) -> HistoryError:
-    return HistoryError("history_invalid_pairs", message)
-
-
-def validate_chat_history(messages: list[dict[str, Any]]) -> None:
-    """Check that every assistant tool_calls group has exactly its tool results."""
-    if not _is_valid_history(messages):
-        raise HistoryError(
-            "history_invalid_schema",
-            "history must be a list of objects with a string role",
-        )
-    if any(message.get("role") not in _VALID_ROLES for message in messages):
-        raise HistoryError(
-            "history_invalid_schema",
-            "history roles must be system, user, assistant or tool",
-        )
-    index = 0
-    while index < len(messages):
-        message = messages[index]
-        if message.get("role") == "tool":
-            raise _invalid_pairs("tool message without an assistant tool_calls")
-        if message.get("role") != "assistant" and "tool_calls" in message:
-            raise _invalid_pairs("non-assistant message cannot contain tool_calls")
-        index += 1
-        calls = message.get("tool_calls")
-        if message.get("role") != "assistant" or calls is None:
-            continue
-        if not isinstance(calls, list):
-            raise _invalid_pairs("assistant tool_calls must be a list")
-        if not calls:
-            continue
-        call_ids: list[str] = []
-        for call in calls:
-            call_id = call.get("id") if isinstance(call, dict) else None
-            if not isinstance(call_id, str) or not call_id:
-                raise _invalid_pairs("assistant tool_calls need non-empty ids")
-            function = call.get("function")
-            if (
-                call.get("type") != "function"
-                or not isinstance(function, dict)
-                or not isinstance(function.get("name"), str)
-                or not function["name"]
-                or not isinstance(function.get("arguments"), str)
-            ):
-                raise _invalid_pairs("assistant tool_calls need a function call")
-            call_ids.append(call_id)
-        if len(set(call_ids)) != len(call_ids):
-            raise _invalid_pairs("assistant tool_calls ids must be unique")
-        result_ids: list[str] = []
-        while index < len(messages) and messages[index].get("role") == "tool":
-            tool_id = messages[index].get("tool_call_id")
-            if not isinstance(tool_id, str) or not tool_id:
-                raise _invalid_pairs("tool message needs a non-empty tool_call_id")
-            result_ids.append(tool_id)
-            index += 1
-        if len(result_ids) != len(call_ids) or set(result_ids) != set(call_ids):
-            raise _invalid_pairs("tool results do not match the assistant tool_calls")
+def model_history(messages: list[dict[str, Any]]):
+    """Validate editable AG-UI history, including call pairs that span multiple entries."""
+    try:
+        entries = _messages.validate_python([dict(m, id=str(i)) for i, m in enumerate(messages)])
+        pending: set[str] = set()
+        for entry in entries:
+            if isinstance(entry, core.ToolMessage):
+                if entry.tool_call_id not in pending:
+                    raise ValueError("unmatched tool result")
+                pending.remove(entry.tool_call_id)
+            elif pending:
+                raise ValueError("missing tool result")
+            elif isinstance(entry, core.AssistantMessage):
+                for call in entry.tool_calls or ():
+                    if not call.id or call.id in pending:
+                        raise ValueError("invalid tool call id")
+                    pending.add(call.id)
+            elif isinstance(entry.content, list):
+                for part in entry.content:
+                    if not isinstance(part, core.TextPart) and not (
+                        isinstance(part, core.ImagePart | core.AudioPart) and isinstance(part.source, core.DataSource)
+                    ):
+                        raise ValueError("only inline attachments are permitted")
+        if pending:
+            raise ValueError("missing tool result")
+        return AGUIAdapter.load_messages(entries)
+    except ValueError as exc:
+        raise HistoryError("history_invalid_schema", "Invalid conversation history") from exc
 
 
 def _read_regular(path: Path) -> str:
@@ -162,7 +137,7 @@ class HistoryStore:
 
     def _is_sendable(self, messages: list[dict[str, Any]]) -> bool:
         try:
-            validate_chat_history(messages)
+            model_history(messages)
         except HistoryError:
             return False
         return True
@@ -171,6 +146,19 @@ class HistoryStore:
         messages = [*self.load(), *new_messages]
         self.save(messages)
         return messages
+
+    def interrupt(self, pending: list[str]) -> None:
+        """Close only the interrupted batch if the file still contains its calls."""
+        messages = self.load()
+        i = len(messages) - 1
+        while i >= 0 and messages[i]["role"] == "tool":
+            i -= 1
+        if i < 0 or messages[i]["role"] != "assistant":
+            return
+        answered = {item["tool_call_id"] for item in messages[i + 1 :]}
+        missing = [c["id"] for c in messages[i].get("tool_calls", []) if c["id"] not in answered]
+        if missing == pending:
+            self.append(*({"role": "tool", "tool_call_id": id_, "content": "interrupted"} for id_ in pending))
 
     def _atomic_write(self, text: str, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,10 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from models import ScriptedModel, reply
+from models import call as tool_call
+from pydantic_ai import FunctionToolset, ModelResponse
+from pydantic_ai.models.function import FunctionModel
 
 from my_agents.bus import (
     ApprovalResponseEvent,
@@ -18,8 +22,7 @@ from my_agents.bus import (
     WorkerCompletedEvent,
 )
 from my_agents.config import Settings
-from my_agents.harness import HistoryStore, ToolRegistry, bash_tool_spec
-from my_agents.llm import LLMResponse, ToolCall
+from my_agents.harness import HistoryStore
 from my_agents.memory import Vault
 from my_agents.sandbox import ApprovalGate, BashResult
 from my_agents.sessions import BackgroundWorkerManager, ForegroundSession
@@ -41,23 +44,6 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
-class ScriptedLLM:
-    def __init__(self, responses: list[LLMResponse]) -> None:
-        self._responses = list(responses)
-        self.calls: list[list[dict]] = []
-
-    async def chat(self, messages, tools=None, response_format=None, model=None) -> LLMResponse:
-        self.calls.append(messages)
-        if not self._responses:
-            raise AssertionError("LLM called more often than scripted")
-        return self._responses.pop(0)
-
-
-class RaisingLLM:
-    async def chat(self, messages, tools=None, response_format=None, model=None) -> LLMResponse:
-        raise RuntimeError("llm down")
-
-
 class FakeSandbox:
     def __init__(self) -> None:
         self.commands: list[str] = []
@@ -65,11 +51,6 @@ class FakeSandbox:
     async def execute(self, command: str, timeout_sec: int) -> BashResult:
         self.commands.append(command)
         return BashResult(stdout="bash-ok", stderr="", exit_code=0, timed_out=False, duration_ms=1)
-
-
-class FinalLLM:
-    async def chat(self, messages, tools=None, response_format=None, model=None) -> LLMResponse:
-        return LLMResponse(content="final", tool_calls=())
 
 
 class FakeGate:
@@ -90,7 +71,7 @@ def _session(tmp_path: Path, bus: EventBus, llm, *, sandbox=None, registry=None,
         sandbox or FakeSandbox(),
         Vault(tmp_path / "vault"),
         HistoryStore(tmp_path / "history.json"),
-        tool_registry=registry,
+        toolsets=(registry,) if registry else (),
         worker_manager=worker_manager,
         approval_gate=gate,
     )
@@ -112,7 +93,7 @@ async def _wait_status(db_path: Path, event_id: str, expected: str) -> None:
 
 @pytest.mark.anyio
 async def test_turn_succeeds_without_memory_index(tmp_path: Path, bus: EventBus) -> None:
-    session = _session(tmp_path, bus, ScriptedLLM([LLMResponse(content="hello", tool_calls=())]))
+    session = _session(tmp_path, bus, ScriptedModel([reply(content="hello", tool_calls=())]))
 
     assert not (tmp_path / "vault" / "MEMORY.md").exists()
     assert await session.run_turn("hi") == "hello"
@@ -139,7 +120,7 @@ def _seed_prompt_notes(vault: Vault) -> None:
     ],
 )
 async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_path: Path, bus: EventBus, event) -> None:
-    llm = ScriptedLLM([LLMResponse("ok", ())] * 3)
+    llm = ScriptedModel([reply("ok", ())] * 3)
     session = _session(tmp_path, bus, llm)
     _seed_prompt_notes(session.vault)
 
@@ -165,18 +146,18 @@ async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_pa
 async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_path: Path, bus: EventBus) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
-    class WorkerLLM(ScriptedLLM):
-        async def chat(self, messages, tools=None, response_format=None, model=None):
+    class WorkerLLM(ScriptedModel):
+        async def answer(self, messages, info):
             entered.set()
             await release.wait()
-            return await super().chat(messages, tools)
+            return await super().answer(messages, info)
 
     vault = Vault(tmp_path / "vault")
     _seed_prompt_notes(vault)
-    worker = WorkerLLM([LLMResponse("found", ())])
+    worker = WorkerLLM([reply("found", ())])
     manager = BackgroundWorkerManager(bus, _settings(tmp_path), worker, FakeSandbox(), vault=vault)
-    dispatch = ToolCall("lookup", "dispatch_worker", {"kind": "general", "prompt": "check notes"})
-    llm = ScriptedLLM([LLMResponse("", (dispatch,)), LLMResponse("checking", ()), LLMResponse("still here", ())])
+    dispatch = tool_call("lookup", "dispatch_worker", {"kind": "general", "prompt": "check notes"})
+    llm = ScriptedModel([reply("", (dispatch,)), reply("checking", ()), reply("still here", ())])
     session = _session(tmp_path, bus, llm, worker_manager=manager)
     try:
         async with asyncio.timeout(3):
@@ -200,33 +181,28 @@ async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_pat
 @pytest.mark.anyio
 async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: EventBus) -> None:
     sandbox = FakeSandbox()
-    registry = ToolRegistry()
-
-    async def execute_bash(args):
-        result = await sandbox.execute(args["command"], args["timeout_sec"])
-        return json.dumps({"stdout": result.stdout})
-
-    registry.register(**bash_tool_spec()["function"], handler=execute_bash)
+    registry = FunctionToolset()
     custom_calls = []
 
-    def custom(args):
-        custom_calls.append(args)
-        return {"echo": args["value"]}
+    @registry.tool_plain
+    def custom(value: int):
+        custom_calls.append({"value": value})
+        return {"echo": value}
 
-    registry.register("custom", "custom tool", {"type": "object"}, custom)
-
-    worker_manager = BackgroundWorkerManager(bus, _settings(tmp_path), FinalLLM(), FakeSandbox(), cua_runner=None)
-    llm = ScriptedLLM(
+    worker_manager = BackgroundWorkerManager(
+        bus, _settings(tmp_path), ScriptedModel([reply("final")]), FakeSandbox(), cua_runner=None
+    )
+    llm = ScriptedModel(
         [
-            LLMResponse(
+            reply(
                 content="",
                 tool_calls=(
-                    ToolCall("1", "execute_bash", {"command": "echo hi", "timeout_sec": 5}),
-                    ToolCall("2", "custom", {"value": 7}),
-                    ToolCall("3", "dispatch_worker", {"kind": "general", "prompt": "background work"}),
+                    tool_call("1", "execute_bash", {"command": "echo hi", "timeout_sec": 5}),
+                    tool_call("2", "custom", {"value": 7}),
+                    tool_call("3", "dispatch_worker", {"kind": "general", "prompt": "background work"}),
                 ),
             ),
-            LLMResponse(content="all done", tool_calls=()),
+            reply(content="all done", tool_calls=()),
         ]
     )
     session = _session(tmp_path, bus, llm, sandbox=sandbox, registry=registry, worker_manager=worker_manager)
@@ -237,7 +213,7 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
 
     tool_messages = [m for m in llm.calls[-1] if m.get("role") == "tool"]
     assert len(tool_messages) == 3
-    assert tool_messages[0]["content"] == '{"stdout": "bash-ok"}'
+    assert json.loads(tool_messages[0]["content"])["stdout"] == "bash-ok"
     assert json.loads(tool_messages[1]["content"]) == {"echo": 7}
     dispatched = json.loads(tool_messages[2]["content"])
     assert dispatched["status"] == "queued"
@@ -246,11 +222,11 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
 
 @pytest.mark.anyio
 async def test_handle_event_dispatches_by_type(tmp_path: Path, bus: EventBus) -> None:
-    llm = ScriptedLLM(
+    llm = ScriptedModel(
         [
-            LLMResponse(content="user reply", tool_calls=()),
-            LLMResponse(content="worker reply", tool_calls=()),
-            LLMResponse(content="mcp reply", tool_calls=()),
+            reply(content="user reply", tool_calls=()),
+            reply(content="worker reply", tool_calls=()),
+            reply(content="mcp reply", tool_calls=()),
         ]
     )
     gate = FakeGate()
@@ -272,7 +248,7 @@ async def test_handle_event_dispatches_by_type(tmp_path: Path, bus: EventBus) ->
 
 @pytest.mark.anyio
 async def test_consumer_marks_processed_on_success(tmp_path: Path, bus: EventBus) -> None:
-    llm = ScriptedLLM([LLMResponse(content="consumed", tool_calls=())])
+    llm = ScriptedModel([reply(content="consumed", tool_calls=())])
     session = _session(tmp_path, bus, llm)
 
     await session.start()
@@ -288,7 +264,7 @@ async def test_consumer_marks_processed_on_success(tmp_path: Path, bus: EventBus
 
 @pytest.mark.anyio
 async def test_consumer_marks_failed_on_error(tmp_path: Path, bus: EventBus) -> None:
-    session = _session(tmp_path, bus, RaisingLLM())
+    session = _session(tmp_path, bus, ScriptedModel([RuntimeError("llm down")]))
 
     await session.start()
     try:
@@ -299,12 +275,12 @@ async def test_consumer_marks_failed_on_error(tmp_path: Path, bus: EventBus) -> 
         await session.stop()
 
 
-def _approval_batch() -> LLMResponse:
-    return LLMResponse(
+def _approval_batch() -> ModelResponse:
+    return reply(
         content="",
         tool_calls=(
-            ToolCall("ask", "request_approval", {"action": "Run command", "detail": "echo ok"}),
-            ToolCall("bash", "execute_bash", {"command": "echo ok", "timeout_sec": 5}),
+            tool_call("ask", "request_approval", {"action": "Run command", "detail": "echo ok"}),
+            tool_call("bash", "execute_bash", {"command": "echo ok", "timeout_sec": 5}),
         ),
     )
 
@@ -318,7 +294,7 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
         requested.set()
 
     gate = ApprovalGate(bus, on_request=notify)
-    llm = ScriptedLLM([_approval_batch(), LLMResponse("first", ()), LLMResponse("second", ())])
+    llm = ScriptedModel([_approval_batch(), reply("first", ()), reply("second", ())])
     sandbox = FakeSandbox()
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
     first, second = [], []
@@ -347,12 +323,14 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
 async def test_cancel_approval_releases_gate_and_turn(tmp_path: Path, bus: EventBus) -> None:
     gate = ApprovalGate(bus)
     sandbox = FakeSandbox()
-    llm = ScriptedLLM([_approval_batch(), LLMResponse("ok", ())])
+    llm = ScriptedModel([_approval_batch(), reply("ok", ())])
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
     started = asyncio.Event()
     async with asyncio.timeout(3):
         task = asyncio.create_task(session.run_turn("ask", on_message=lambda _: started.set()))
         await started.wait()
+        while not gate.pending_requests():
+            await asyncio.sleep(0)
         assert gate.pending_requests()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -367,7 +345,7 @@ async def test_failed_listener_leaves_valid_history(tmp_path: Path, bus: EventBu
     def disconnect(message):
         raise ConnectionError("closed")
 
-    session = _session(tmp_path, bus, ScriptedLLM([_approval_batch(), LLMResponse("ok", ())]))
+    session = _session(tmp_path, bus, ScriptedModel([_approval_batch(), reply("ok", ())]))
     with pytest.raises(ConnectionError, match="closed"):
         await session.run_turn("ask", on_message=disconnect)
     assert await session.run_turn("next") == "ok"
@@ -376,8 +354,8 @@ async def test_failed_listener_leaves_valid_history(tmp_path: Path, bus: EventBu
 @pytest.mark.anyio
 async def test_malformed_approval_blocks_earlier_action_and_retry(tmp_path: Path, bus: EventBus) -> None:
     _, bash = _approval_batch().tool_calls
-    invalid = ToolCall("ask", "request_approval", {"action": ""})
-    llm = ScriptedLLM([LLMResponse("", (bash, invalid)), LLMResponse("", (bash,)), LLMResponse("ok", ())])
+    invalid = tool_call("ask", "request_approval", {"action": ""})
+    llm = ScriptedModel([reply("", (bash, invalid)), reply("", (bash,)), reply("ok", ())])
     sandbox = FakeSandbox()
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=ApprovalGate(bus))
     with pytest.raises(PermissionError):
@@ -388,19 +366,17 @@ async def test_malformed_approval_blocks_earlier_action_and_retry(tmp_path: Path
 
 @pytest.mark.anyio
 async def test_multimodal_input_and_transient_deltas(tmp_path: Path, bus: EventBus) -> None:
-    content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]
+    content = [{"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}}]
     received = []
     snapshots = []
 
-    class StreamingLLM:
-        async def chat(self, messages, tools=None, *, on_delta):
-            assert messages[-1] == {"role": "user", "content": content}
-            on_delta("this ")
-            on_delta("image")
-            assert len(session.history.load()) == 1
-            return LLMResponse("this image", ())
+    async def stream(messages, info):
+        assert messages[-1].parts[0].content[0].data == b"\0"
+        yield "this "
+        yield "image"
+        assert len(session.history.load()) == 1
 
-    session = _session(tmp_path, bus, StreamingLLM())
+    session = _session(tmp_path, bus, FunctionModel(stream_function=stream))
     session.on_change = lambda: snapshots.append((session.turn_lock.locked(), len(session.history.load())))
     await session.run_turn(content, on_delta=received.append, on_message=received.append)
     assert received == ["this ", "image", {"role": "assistant", "content": "this image"}]
@@ -412,13 +388,12 @@ async def test_multimodal_input_and_transient_deltas(tmp_path: Path, bus: EventB
 async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, bus: EventBus) -> None:
     started = asyncio.Event()
 
-    class BlockingLLM:
-        async def chat(self, messages, tools=None, *, on_delta):
-            on_delta("partial")
-            started.set()
-            await asyncio.Event().wait()
+    async def stream(messages, info):
+        yield "partial"
+        started.set()
+        await asyncio.Event().wait()
 
-    session = _session(tmp_path, bus, BlockingLLM())
+    session = _session(tmp_path, bus, FunctionModel(stream_function=stream))
     deltas: list[str] = []
     task = asyncio.create_task(session.run_turn("question", on_delta=deltas.append))
     await asyncio.wait_for(started.wait(), 1)
@@ -432,6 +407,36 @@ async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, b
 
 @pytest.mark.anyio
 async def test_heartbeat_history_contains_only_changes(tmp_path: Path, bus: EventBus) -> None:
-    session = _session(tmp_path, bus, FinalLLM())
+    session = _session(tmp_path, bus, ScriptedModel([reply("final")]))
     await session.handle_event(HeartbeatEvent(modified=["USER.md"]))
     assert json.loads(session.history.load()[0]["content"]) == {"event_type": "heartbeat", "modified": ["USER.md"]}
+
+
+@pytest.mark.anyio
+async def test_tool_can_prune_history_before_next_model_request(tmp_path: Path, bus: EventBus) -> None:
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def prune() -> str:
+        session.history.save(session.history.load()[2:])
+        return "pruned"
+
+    model = ScriptedModel([reply("old answer"), reply("", [tool_call("p", "prune", {})]), reply("done")])
+    session = _session(tmp_path, bus, model, registry=tools)
+    await session.run_turn("old question")
+    assert await session.run_turn("remove outdated messages") == "done"
+    assert "old question" not in json.dumps(model.calls[-1])
+    assert model.calls[-1][-1]["content"] == "pruned"
+    assert "## Runtime" in model.calls[-1][0]["content"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [True, 0, -1, "2", 1.2, None])
+async def test_invalid_bash_timeout_never_executes(tmp_path: Path, bus: EventBus, bad) -> None:
+    sandbox = FakeSandbox()
+    command = tool_call("cmd", "execute_bash", {"command": "echo bad", "timeout_sec": bad})
+    model = ScriptedModel([reply("", [command]), reply("invalid")])
+    session = _session(tmp_path, bus, model, sandbox=sandbox)
+    assert await session.run_turn("bad arguments") == "invalid"
+    assert not sandbox.commands
+    assert "timeout_sec" in model.calls[-1][-1]["content"]

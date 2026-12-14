@@ -1,16 +1,17 @@
 import asyncio
-import json
 import logging
 from collections.abc import Callable
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
+from pydantic_ai import Agent, FunctionToolset, ModelRetry, UsageLimits
+
 from my_agents.bus import JobRecord, WorkerCompletedEvent
-from my_agents.harness import ToolRegistry, build_system_prompt
+from my_agents.harness import build_system_prompt
 from my_agents.harness.prompt import resolve_agent_paths
+from my_agents.harness.tool import NonEmpty, Timeout, execution_tools
 from my_agents.sandbox.cua import parse_cua_timeout_sec
-from my_agents.sessions.foreground import _bash_registry, _chat
 
 _LOG = logging.getLogger(__name__)
 _WORKER_KINDS = ("general", "cua")
@@ -29,7 +30,8 @@ def _job_timeout_sec(kind: str, timeout_sec: int | None) -> int | None:
 
 class BackgroundWorkerManager:
     def __init__(self, bus, settings, llm, bash_sandbox, cua_runner=None, vault=None):
-        self.bus, self.settings, self.llm = bus, settings, llm
+        self.bus, self.settings = bus, settings
+        self.agent = Agent(llm, toolsets=[execution_tools(bash_sandbox, cua_runner)])
         self.bash_sandbox = bash_sandbox
         self.cua_runner, self.vault = cua_runner, vault
         self._tasks: dict[str, tuple[asyncio.Task, float]] = {}
@@ -102,13 +104,14 @@ class BackgroundWorkerManager:
                         foreground=False,
                         can_dispatch=False,
                     )
-                    registry = _bash_registry(self.bash_sandbox)
-                    self._register_cua(registry, job.job_id)
-                    summary = await _chat(
-                        self.llm,
-                        [{"role": "system", "content": system}, {"role": "user", "content": args["prompt"]}],
-                        registry,
-                    )
+                    with Agent.parallel_tool_call_execution_mode("sequential"):
+                        result = await self.agent.run(
+                            args["prompt"],
+                            instructions=system,
+                            run_id=job.job_id,
+                            usage_limits=UsageLimits(request_limit=None),
+                        )
+                    summary = result.output
             status = "completed"
         except asyncio.CancelledError:
             self._notify_status(await self.bus.update_job(job.job_id, status="cancelled"))
@@ -153,75 +156,25 @@ class BackgroundWorkerManager:
         await asyncio.gather(task, return_exceptions=True)
         return {"job_id": job_id, "status": (await self.bus.get_job(job_id)).status}
 
-    def register_tools(self, registry: ToolRegistry) -> None:
-        async def dispatch(args):
-            if "task_id" in args:
-                raise ValueError("job IDs are assigned automatically")
-            job = await self.submit(
-                args.get("kind", "general"),
-                args["prompt"],
-                timeout_sec=args.get("timeout_sec"),
-                metadata=args.get("metadata"),
-            )
-            return json.dumps({"job_id": job.job_id, "status": job.status})
+    def toolset(self) -> FunctionToolset:
+        tools = FunctionToolset()
 
-        registry.register(
-            "dispatch_worker",
-            "Start a background worker. Defaults to general with no overall deadline. "
-            "Use cua for a standalone computer action with a required timeout.",
-            {
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string"},
-                    "timeout_sec": {"type": "integer", "minimum": 1},
-                    "kind": {"type": "string", "enum": list(_WORKER_KINDS)},
-                },
-                "required": ["prompt"],
-                "if": {"required": ["kind"], "properties": {"kind": {"const": "cua"}}},
-                "then": {"properties": {"metadata": {"type": "object"}}, "required": ["timeout_sec"]},
-                "else": {"properties": {"metadata": False}},
-            },
-            dispatch,
-        )
-        registry.register(
-            "list_workers",
-            "List running jobs with their IDs, instructions and elapsed seconds.",
-            {"type": "object", "properties": {}},
-            lambda args: self.running_workers(),
-        )
-        registry.register(
-            "stop_worker",
-            "Cancel one running job by ID. Actions already performed cannot be undone.",
-            {"type": "object", "properties": {"job_id": {"type": "string"}}, "required": ["job_id"]},
-            lambda args: self.stop_worker(args["job_id"]),
-        )
-        self._register_cua(registry)
+        @tools.tool_plain
+        async def dispatch_worker(
+            prompt: NonEmpty,
+            kind: Literal["general", "cua"] = "general",
+            timeout_sec: Timeout | None = None,
+            metadata: dict | None = None,
+        ) -> dict:
+            """Start a worker. Only cua accepts metadata and requires a timeout. General defaults to no deadline."""
+            try:
+                job = await self.submit(kind, prompt, timeout_sec=timeout_sec, metadata=metadata)
+            except ValueError as exc:
+                raise ModelRetry(str(exc)) from exc
+            return {"job_id": job.job_id, "status": job.status}
 
-    def _register_cua(self, registry: ToolRegistry, job_id: str | None = None) -> None:
-        runner = self.cua_runner
-        if runner is None:
-            return
-
-        async def cua(args):
-            result = await runner.run(
-                job_id or uuid4().hex[:12],
-                args["prompt"],
-                args.get("metadata"),
-                timeout_sec=parse_cua_timeout_sec(args.get("timeout_sec")),
-            )
-            return result.output
-
-        registry.register(
-            "run_cua",
-            "Run a computer-use action through the approval gate.",
-            {
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string"},
-                    "timeout_sec": {"type": "integer", "minimum": 1},
-                    "metadata": {"type": "object"},
-                },
-                "required": ["prompt", "timeout_sec"],
-            },
-            cua,
+        tools.add_function(
+            self.running_workers, name="list_workers", description="List active workers and elapsed time."
         )
+        tools.add_function(self.stop_worker, description="Cancel one worker by ID. Completed actions cannot be undone.")
+        return tools

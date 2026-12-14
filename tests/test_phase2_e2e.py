@@ -7,24 +7,11 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic_ai.models.test import TestModel as AgentTestModel
 
 from my_agents.config import Settings
-from my_agents.llm import LLMResponse
 from my_agents.main import create_app
 from my_agents.sandbox import BashSandbox
-
-
-class FakeLLM:
-    def __init__(self, responses: list[Any] | None = None) -> None:
-        self._responses = list(responses or [])
-        self.calls: list[list[dict[str, Any]]] = []
-
-    async def chat(self, messages, tools=None, response_format=None, model=None):
-        self.calls.append(messages)
-        if self._responses:
-            item = self._responses.pop(0)
-            return item(messages) if callable(item) else item
-        return LLMResponse("acknowledged", ())
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -35,11 +22,11 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
-def _make_client(tmp_path: Path, llm: FakeLLM | None = None) -> tuple[TestClient, Any, Settings]:
+def _make_client(tmp_path: Path, llm: AgentTestModel | None = None) -> tuple[TestClient, Any, Settings]:
     settings = _settings(tmp_path)
     app = create_app(
         settings,
-        llm=llm or FakeLLM(),
+        llm=llm or AgentTestModel(custom_output_text="acknowledged", call_tools=[]),
         bash_sandbox=BashSandbox(settings.workspace_path),
     )
     return TestClient(app), app, settings
@@ -88,7 +75,11 @@ def test_unknown_host_and_origin_are_rejected(client) -> None:
 def test_insecure_host_origin_flag_only_relaxes_that_check(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     settings = settings.model_copy(update={"dev_allow_insecure_host_origin": True})
-    app = create_app(settings, llm=FakeLLM(), bash_sandbox=BashSandbox(settings.workspace_path))
+    app = create_app(
+        settings,
+        llm=AgentTestModel(custom_output_text="acknowledged", call_tools=[]),
+        bash_sandbox=BashSandbox(settings.workspace_path),
+    )
 
     with TestClient(app) as test_client:
         response = test_client.get("/health", headers={"host": "unexpected.example"})
@@ -143,7 +134,7 @@ def test_user_schedules_survive_a_restart_with_builtins(tmp_path: Path) -> None:
     def open_client() -> TestClient:
         app = create_app(
             settings,
-            llm=FakeLLM(),
+            llm=AgentTestModel(custom_output_text="acknowledged", call_tools=[]),
             bash_sandbox=BashSandbox(settings.workspace_path),
         )
         return TestClient(app)

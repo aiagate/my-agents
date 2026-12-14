@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic_ai.models.test import TestModel as AgentTestModel
 
 from my_agents.config import Settings
-from my_agents.llm import LLMResponse
 from my_agents.main import create_app
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
 from my_agents.sandbox import BashSandbox
@@ -31,11 +31,6 @@ Because.
 ## How to apply
 Always.
 """
-
-
-class FakeLLM:
-    async def chat(self, messages, tools=None, response_format=None, model=None):
-        return LLMResponse(content="ok", tool_calls=())
 
 
 @pytest.fixture
@@ -183,7 +178,11 @@ def test_manual_endpoint_and_daily_job(tmp_path: Path) -> None:
     inbox = settings.obsidian_vault_path / "00_inbox"
     inbox.mkdir(parents=True)
     (inbox / "note.md").write_text("# Filed\n\nbody\n", encoding="utf-8")
-    app = create_app(settings, llm=FakeLLM(), bash_sandbox=BashSandbox(settings.workspace_path))
+    app = create_app(
+        settings,
+        llm=AgentTestModel(custom_output_text="acknowledged", call_tools=[]),
+        bash_sandbox=BashSandbox(settings.workspace_path),
+    )
 
     with TestClient(app) as client:
         assert "daily_consolidation" in {job.id for job in app.state.scheduler.list_jobs()}

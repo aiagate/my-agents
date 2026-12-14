@@ -12,8 +12,6 @@ from my_agents.bus import ApprovalRequestEvent, JobRecord
 from my_agents.harness import HistoryError
 from my_agents.sessions import ForegroundSession
 
-from .media import to_ag_ui
-
 
 def interrupt(event: ApprovalRequestEvent) -> core.Interrupt:
     return core.Interrupt(
@@ -38,7 +36,7 @@ def messages(session: ForegroundSession) -> list[dict[str, Any]]:
         message = {
             "id": f"history-{index}",
             "role": entry["role"],
-            "content": to_ag_ui(content) if isinstance(content, list) else content,
+            "content": content,
         }
         if calls := entry.get("tool_calls"):
             message["toolCalls"] = calls

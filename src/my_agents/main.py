@@ -11,11 +11,10 @@ import json
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import datetime
 from os import stat_result
 from pathlib import Path
 from socket import socket
-from typing import Any, TypeGuard
+from typing import Any
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -23,6 +22,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic_ai.models import Model
+from pydantic_ai.toolsets import AbstractToolset
 
 from my_agents.ag_ui import AgUIService
 from my_agents.bus import (
@@ -33,7 +34,7 @@ from my_agents.bus import (
 )
 from my_agents.config import Settings, load_settings
 from my_agents.harness import HistoryStore
-from my_agents.llm import LLMClient, OpenAICompatibleLLMClient
+from my_agents.llm import chat_model
 from my_agents.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
 from my_agents.push import Push
@@ -46,6 +47,7 @@ from my_agents.sessions import (
     HeartbeatMonitor,
     is_builtin_job,
 )
+from my_agents.sessions.scheduler import schedule_input
 
 _DEFAULT_PWA_DIST = Path(__file__).resolve().parents[2] / "pwa" / "dist"
 
@@ -68,10 +70,6 @@ def _schedule_payload(job: Any) -> dict[str, Any]:
         "next_run_time": next_run.isoformat() if next_run is not None else None,
         "builtin": is_builtin_job(job),
     }
-
-
-def _is_int_in_range(value: Any, low: int, high: int) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
 
 _DEFAULT_TRUSTED_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
@@ -113,12 +111,6 @@ def _signature_matches(secret: str, raw_body: bytes, signature: str | None) -> b
     return hmac.compare_digest(expected, provided.lower())
 
 
-def _parse_run_at(raw: Any) -> datetime:
-    if not isinstance(raw, str):
-        raise ValueError("run_at must be an ISO 8601 string")
-    return datetime.fromisoformat(raw.replace("Z", "+00:00"))
-
-
 def _note_version(info: stat_result) -> tuple[int, int, int]:
     return info.st_ino, info.st_mtime_ns, info.st_size
 
@@ -143,13 +135,14 @@ def _validate_no_overlap(workspace_path: Path, vault_path: Path) -> None:
 def create_app(
     settings: Settings | None = None,
     *,
-    llm: LLMClient | None = None,
+    llm: Model | None = None,
     bash_sandbox: BashSandbox | None = None,
     cua_runner: CuaRunner | None = None,
     bus: EventBus | None = None,
     history: HistoryStore | None = None,
     heartbeat_check_fn: Callable[[], Any] | None = None,
-    worker_llm: LLMClient | None = None,
+    worker_llm: Model | None = None,
+    toolsets: tuple[AbstractToolset, ...] = (),
     allowed_hosts: set[str] | None = None,
     enable_scheduler: bool = True,
     pwa_dist_dir: Path | None = None,
@@ -161,7 +154,8 @@ def create_app(
         trusted_hosts.add(app_settings.public_host.lower())
 
     event_bus = EventBus(app_settings.db_path) if bus is None else bus
-    chat_llm = OpenAICompatibleLLMClient(app_settings, timeout_sec=app_settings.llm_timeout_sec) if llm is None else llm
+    provider_model = chat_model(app_settings) if llm is None else None
+    chat_llm = llm or provider_model
     bash = create_bash_sandbox(app_settings) if bash_sandbox is None else bash_sandbox
     vault = Vault(app_settings.obsidian_vault_path)
     consolidation = DailyConsolidation(Vault(app_settings.obsidian_vault_path, VaultRole.CONSOLIDATION))
@@ -187,6 +181,7 @@ def create_app(
         event_bus, app_settings, worker_llm or chat_llm, bash, cua_runner=cua, vault=vault
     )
 
+    scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
     session = ForegroundSession(
         app_settings,
         event_bus,
@@ -195,11 +190,13 @@ def create_app(
         vault,
         store,
         worker_manager=workers,
+        scheduler=scheduler if enable_scheduler else None,
+        toolsets=toolsets,
         approval_gate=gate,
     )
     ag_ui_service = AgUIService(
         session,
-        configured=llm is not None or bool(app_settings.llm_base_url.strip() and app_settings.llm_model.strip()),
+        configured=chat_llm is not None,
     )
 
     def worker_status(job: JobRecord, status: str) -> None:
@@ -209,7 +206,6 @@ def create_app(
 
     workers.on_status = worker_status
     mcp_receiver = MCPEventsReceiver(event_bus)
-    scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
     monitor = HeartbeatMonitor(event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault)))
 
     if heartbeat_check_fn is None and isinstance(bash, (AppleContainerSandbox, DockerGVisorSandbox)):
@@ -258,6 +254,8 @@ def create_app(
             if push:
                 await asyncio.gather(*push.tasks)
             await event_bus.close()
+            if provider_model is not None:
+                await provider_model.client.close()
 
     app = FastAPI(lifespan=lifespan)
     app.state.settings = app_settings
@@ -403,31 +401,8 @@ def create_app(
                 {"code": "scheduler_not_running", "message": "scheduler is disabled"},
                 status_code=503,
             )
-        job_id = payload.get("job_id")
-        prompt = payload.get("prompt")
-        if not isinstance(job_id, str) or not job_id.strip():
-            return JSONResponse({"code": "invalid_schedule", "message": "job_id is required"}, status_code=400)
-        if not isinstance(prompt, str) or not prompt.strip():
-            return JSONResponse({"code": "invalid_schedule", "message": "prompt is required"}, status_code=400)
-        # A built-in id is kept by the harness in another store, so the user job
-        # can keep the requested id without replacing or deleting it.
-        job_id = job_id.strip()
         try:
-            if "run_at" in payload:
-                run_at = _parse_run_at(payload["run_at"])
-                created = scheduler.add_once_job(job_id, run_at, prompt)
-            else:
-                hour = payload.get("hour")
-                minute = payload.get("minute", 0)
-                if not _is_int_in_range(hour, 0, 23) or not _is_int_in_range(minute, 0, 59):
-                    return JSONResponse(
-                        {
-                            "code": "invalid_schedule",
-                            "message": "hour (0-23) and minute (0-59) are required",
-                        },
-                        status_code=400,
-                    )
-                created = scheduler.add_cron_job(job_id, hour=hour, minute=minute, prompt=prompt)
+            created = scheduler.save_schedule(schedule_input.validate_python(payload), replace_existing=True)
         except (TypeError, ValueError) as exc:
             return JSONResponse({"code": "invalid_schedule", "message": str(exc)}, status_code=400)
         return {"job_id": created}

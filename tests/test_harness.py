@@ -1,17 +1,15 @@
-"""Thin harness primitives: tool registry, prompt, and history."""
+"""Thin harness primitives: prompt and history."""
 
-import json
 from pathlib import Path
 
 import pytest
 
 from my_agents.config import Settings
 from my_agents.harness import (
+    HistoryError,
     HistoryStore,
-    ToolRegistry,
-    bash_tool_spec,
     build_system_prompt,
-    parse_bash_arguments,
+    model_history,
 )
 from my_agents.harness.prompt import resolve_agent_paths
 
@@ -22,59 +20,6 @@ class _MountSandbox:
     def __init__(self, workspace: Path | None = None, vault: Path | None = None) -> None:
         self.agent_workspace_path = workspace
         self.agent_vault_path = vault
-
-
-@pytest.mark.anyio
-async def test_registry_executes_sync_and_async_handlers() -> None:
-    registry = ToolRegistry()
-
-    def sync_handler(args):
-        return {"mode": "sync", "value": args["value"]}
-
-    async def async_handler(args):
-        return f"async:{args['value']}"
-
-    registry.register("sync", "sync tool", {"type": "object"}, sync_handler)
-    registry.register("async", "async tool", {"type": "object"}, async_handler)
-
-    assert registry.has("sync")
-    assert registry.list_names() == ["sync", "async"]
-    specs = registry.get_tool_specs()
-    assert [spec["function"]["name"] for spec in specs] == ["sync", "async"]
-    assert specs[0]["function"]["parameters"] == {"type": "object"}
-
-    assert await registry.execute("sync", {"value": 1}) == {"mode": "sync", "value": 1}
-    assert await registry.execute("sync", json.dumps({"value": 2})) == {"mode": "sync", "value": 2}
-    assert await registry.execute("async", {"value": 3}) == "async:3"
-
-    with pytest.raises(KeyError):
-        await registry.execute("missing", {})
-
-    registry.unregister("sync")
-    assert not registry.has("sync")
-    registry.unregister("sync")  # idempotent
-
-
-def test_bash_tool_spec_and_parse_arguments() -> None:
-    spec = bash_tool_spec()
-    assert spec["function"]["name"] == "execute_bash"
-    assert spec["function"]["parameters"]["required"] == ["command", "timeout_sec"]
-
-    assert parse_bash_arguments({"command": "ls", "timeout_sec": 120}) == ("ls", 120)
-    assert parse_bash_arguments('{"command": "ls", "timeout_sec": 5}') == ("ls", 5)
-    assert parse_bash_arguments({"command": "ls", "timeout_sec": 5, "extra": True}) == ("ls", 5)
-    assert parse_bash_arguments({"command": "ls", "timeout_sec": 86_400 * 30}) == (
-        "ls",
-        86_400 * 30,
-    )
-
-    with pytest.raises(ValueError):
-        parse_bash_arguments({"command": "ls"})
-    with pytest.raises(ValueError):
-        parse_bash_arguments({"command": "   ", "timeout_sec": 5})
-    for bad in (0, -1, True, False, 1.5, "5", None):
-        with pytest.raises(ValueError):
-            parse_bash_arguments({"command": "ls", "timeout_sec": bad})
 
 
 def test_build_system_prompt(tmp_path: Path) -> None:
@@ -231,3 +176,24 @@ def test_prompt_labels_preferences_without_exposing_note_names(tmp_path: Path) -
     assert "## Personality\nFriendly" in prompt
     assert "## Proactive preferences\nOnly urgent updates" in prompt
     assert "SOUL.md" not in prompt and "PROACTIVE_PREFERENCES.md" not in prompt
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"role": "tool", "tool_call_id": "missing", "content": "unmatched"},
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {"role": "user", "content": [{"type": "image", "source": {"type": "url", "value": "https://example.org/img"}}]},
+    ],
+)
+def test_unusable_history_keeps_last_sendable_backup(tmp_path: Path, invalid: dict) -> None:
+    store = HistoryStore(tmp_path / "ws" / "history.json")
+    store.append({"role": "user", "content": "saved"})
+    original = store.backup_path.read_bytes()
+    store.append(invalid)
+    with pytest.raises(HistoryError):
+        model_history(store.load())
+    assert store.backup_path.read_bytes() == original

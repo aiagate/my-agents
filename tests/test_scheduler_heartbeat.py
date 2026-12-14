@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from my_agents.bus import EventBus, HeartbeatEvent, ScheduledTaskEvent
-from my_agents.llm import LLMResponse
 from my_agents.main import _vault_snapshot
 from my_agents.memory import Vault
 from my_agents.sessions import AgentScheduler, HeartbeatMonitor
@@ -223,16 +222,6 @@ async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_pa
         second.stop()
 
 
-class FakeLLM:
-    def __init__(self, summary: str = "summarized") -> None:
-        self.summary = summary
-        self.calls: list[list[dict]] = []
-
-    async def chat(self, messages, tools=None, response_format=None, model=None) -> LLMResponse:
-        self.calls.append(messages)
-        return LLMResponse(content=self.summary, tool_calls=())
-
-
 @pytest.mark.anyio
 async def test_heartbeat_notifies_only_on_change(bus: EventBus) -> None:
     values = iter(["alpha\nbeta", "alpha\nbeta", "alpha\ngamma"])
@@ -254,8 +243,10 @@ async def test_heartbeat_notifies_only_on_change(bus: EventBus) -> None:
 @pytest.mark.anyio
 async def test_heartbeat_optional_llm_classification(bus: EventBus) -> None:
     values = iter(["one", "two"])
-    llm = FakeLLM("meaningful change")
-    monitor = HeartbeatMonitor(bus, lambda: next(values), llm=llm, model="light")
+    from models import ScriptedModel, reply
+
+    llm = ScriptedModel([reply("meaningful change")])
+    monitor = HeartbeatMonitor(bus, lambda: next(values), model=llm)
 
     assert await monitor.check_once() is None
     event = await monitor.check_once()

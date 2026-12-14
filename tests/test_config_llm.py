@@ -1,13 +1,10 @@
 """Tests for environment settings and the OpenAI-compatible chat client."""
 
-import json
 from pathlib import Path
 
-import httpx
 import pytest
 
 from my_agents.config import Settings, load_settings
-from my_agents.llm import OpenAICompatibleLLMClient
 
 
 def test_defaults() -> None:
@@ -57,9 +54,7 @@ def test_repo_vault_requires_dummy_vault_flag() -> None:
 
     with pytest.raises(ValueError):
         load_settings(env={"OBSIDIAN_VAULT_PATH": str(inside)})
-    assert load_settings(
-        env={"OBSIDIAN_VAULT_PATH": str(inside), "DEV_DUMMY_VAULT": "1"}
-    ).obsidian_vault_path == inside
+    assert load_settings(env={"OBSIDIAN_VAULT_PATH": str(inside), "DEV_DUMMY_VAULT": "1"}).obsidian_vault_path == inside
 
     # The guard is enforced by the model itself, not just load_settings.
     with pytest.raises(ValueError):
@@ -109,162 +104,75 @@ def test_effective_light_model() -> None:
     assert load_settings(env={"LLM_MODEL": "big", "LIGHT_LLM_MODEL": "small"}).effective_light_model == "small"
 
 
-def _client(settings: Settings, handler: httpx.MockTransport) -> OpenAICompatibleLLMClient:
-    return OpenAICompatibleLLMClient(settings, http_client=httpx.AsyncClient(transport=handler))
-
-
-def _settings(**overrides: str) -> Settings:
-    env = {"LLM_BASE_URL": "http://llm.local/v1", "LLM_MODEL": "model"} | overrides
-    return load_settings(env=env)
-
-
 @pytest.mark.anyio
-async def test_chat_returns_text() -> None:
-    seen: dict[str, object] = {}
+async def test_openai_provider_streams_tool_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from functools import partial
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["body"] = json.loads(request.content)
-        seen["auth"] = request.headers["authorization"]
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": {"content": "hello"}}],
-                "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
-            },
-        )
+    import httpx2
+    from openai import AsyncOpenAI
 
-    response = await _client(_settings(), httpx.MockTransport(handler)).chat([{"role": "user", "content": "hi"}])
+    from my_agents.main import create_app
 
-    assert response.content == "hello"
-    assert response.tool_calls == ()
-    assert seen["url"] == "http://llm.local/v1/chat/completions"
-    assert seen["body"] == {"model": "model", "messages": [{"role": "user", "content": "hi"}]}
-    assert seen["auth"] == "Bearer "
+    requests = []
 
-
-@pytest.mark.anyio
-async def test_chat_parses_tool_calls_and_model_override() -> None:
-    seen: dict[str, object] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "message": {
-                            "content": None,
-                            "tool_calls": [
-                                {"id": "call-1", "function": {"name": "run", "arguments": '{"cmd": "ls"}'}},
-                                {"function": {"name": "stop", "arguments": ""}},
-                            ],
-                        }
-                    }
-                ]
-            },
-        )
-
-    tools = [{"type": "function", "function": {"name": "run"}}]
-    response = await _client(_settings(), httpx.MockTransport(handler)).chat(
-        [{"role": "user", "content": "go"}], tools=tools, response_format={"type": "json_object"}, model="other"
-    )
-
-    assert seen["body"] == {
-        "model": "other",
-        "messages": [{"role": "user", "content": "go"}],
-        "tools": tools,
-        "response_format": {"type": "json_object"},
-    }
-    assert response.content == ""
-    assert [(call.id, call.name, call.arguments) for call in response.tool_calls] == [
-        ("call-1", "run", {"cmd": "ls"}),
-        ("1", "stop", {}),
-    ]
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("env", [{"LLM_BASE_URL": ""}, {"LLM_MODEL": ""}])
-async def test_chat_requires_configuration(env: dict[str, str]) -> None:
-    client = _client(_settings(**env), httpx.MockTransport(lambda request: httpx.Response(200, json={})))
-
-    with pytest.raises(RuntimeError):
-        await client.chat([{"role": "user", "content": "hi"}])
-
-
-@pytest.mark.anyio
-async def test_chat_rejects_malformed_response() -> None:
-    client = _client(
-        _settings(), httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": []}))
-    )
-
-    with pytest.raises(ValueError):
-        await client.chat([{"role": "user", "content": "hi"}])
-
-
-@pytest.mark.anyio
-async def test_chat_error_body_is_not_truncated() -> None:
-    body = "detail:" + "x" * 5000
-
-    client = _client(_settings(), httpx.MockTransport(lambda request: httpx.Response(500, text=body)))
-
-    with pytest.raises(RuntimeError) as excinfo:
-        await client.chat([{"role": "user", "content": "hi"}])
-    assert "500" in str(excinfo.value)
-    assert body in str(excinfo.value)
-
-
-@pytest.mark.anyio
-async def test_stream_emits_text_before_finish_and_assembles_tools() -> None:
-    deltas: list[str] = []
-
-    class Stream(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield b': comment\n\ndata: {"choices":[{"delta":{"content":"hi "}}]}\n\n'
-            assert deltas == ["hi "]
-            first = [
-                {"index": 0, "id": "a", "function": {"name": "run", "arguments": '{"cmd":'}},
-                {"index": 1, "id": "b", "function": {"name": "other", "arguments": "{}"}},
-            ]
-            last = [{"index": 0, "function": {"arguments": '"ls"}'}}]
-            for delta in ({"content": "there", "tool_calls": first}, {"tool_calls": last}):
-                yield f'data: {json.dumps({"choices": [{"delta": delta}]})}\n\n'.encode()
-            yield b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
-            yield b'data: {"choices":[],"usage":{"total_tokens":12}}\n\ndata: [DONE]\n\n'
-
-    def handler(request: httpx.Request) -> httpx.Response:
+    def provider(request):
+        assert str(request.url) == "http://llm.local/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer dummy"
         payload = json.loads(request.content)
-        assert payload["stream"]
-        return httpx.Response(200, headers={"content-type": "text/event-stream; charset=utf-8"}, stream=Stream())
+        requests.append(payload)
+        assert payload["stream"] and payload["model"] == "test-model"
+        if len(requests) == 1:
+            assert "schedule_task" in {tool["function"]["name"] for tool in payload["tools"]}
+            args = json.dumps({"task": {"job_id": "morning", "hour": 8, "prompt": "today"}})
+            deltas = [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "type": "function",
+                            "id": "create",
+                            "function": {"name": "schedule_task", "arguments": args[:12]},
+                        }
+                    ],
+                },
+                {"tool_calls": [{"index": 0, "function": {"arguments": args[12:]}}]},
+            ]
+            finish = "tool_calls"
+        else:
+            result = payload["messages"][-1]
+            assert result["role"] == "tool" and result["tool_call_id"] == "create"
+            assert json.loads(result["content"])["created"]
+            deltas = [{"role": "assistant", "content": "登録"}, {"content": "しました"}]
+            finish = "stop"
+        chunks = [
+            {
+                "id": "test",
+                "created": 123,
+                "object": "chat.completion.chunk",
+                "model": "test-model",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None if delta else finish}],
+            }
+            for delta in [*deltas, {}]
+        ]
+        stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
 
-    response = await _client(_settings(), httpx.MockTransport(handler)).chat([], on_delta=deltas.append)
-    assert deltas == ["hi ", "there"]
-    assert response.content == "hi there"
-    assert [(call.id, call.name, call.arguments) for call in response.tool_calls] == [
-        ("a", "run", {"cmd": "ls"}),
-        ("b", "other", {}),
-    ]
-
-
-@pytest.mark.anyio
-async def test_stream_rejects_truncated_tool_call() -> None:
-    delta = {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "run", "arguments": "{}"}}]}
-    response = httpx.Response(
-        200,
-        headers={"content-type": "text/event-stream"},
-        text=f'data: {json.dumps({"choices": [{"delta": delta}]})}\n\n',
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(provider))
+    monkeypatch.setattr("my_agents.llm.AsyncOpenAI", partial(AsyncOpenAI, http_client=http))
+    settings = Settings(
+        llm_base_url="http://llm.local/v1",
+        llm_model="test-model",
+        llm_api_key="dummy",
+        workspace_path=tmp_path / "ws",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "db",
     )
-    client = _client(_settings(), httpx.MockTransport(lambda _: response))
-    with pytest.raises(RuntimeError, match="incomplete"):
-        await client.chat([], on_delta=lambda _: None)
-
-
-@pytest.mark.anyio
-async def test_stream_handles_nonstreaming_provider_without_retry() -> None:
-    response = httpx.Response(200, json={"choices": [{"message": {"content": "done"}}]})
-    client = _client(_settings(), httpx.MockTransport(lambda _: response))
-    deltas: list[str] = []
-    reply = await client.chat([], on_delta=deltas.append)
-    assert reply.content == "done"
-    assert not deltas
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        deltas = []
+        assert await app.state.session.run_turn("毎朝8時に予定をまとめて", on_delta=deltas.append) == "登録しました"
+        assert deltas == ["登録", "しました"]
+        assert [job.id for job in app.state.scheduler.list_jobs(builtin=False)] == ["morning"]
+    assert http.is_closed and len(requests) == 2

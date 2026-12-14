@@ -1,10 +1,21 @@
 import asyncio
-import inspect
 import json
 import logging
-from collections.abc import Callable, Sequence
-from dataclasses import asdict
+from collections.abc import Callable
 from typing import Any
+
+from pydantic_ai import Agent, FunctionToolset, RunContext, UsageLimits
+from pydantic_ai.capabilities import Hooks
+from pydantic_ai.messages import (
+    FunctionToolResultEvent,
+    ModelRequest,
+    PartDeltaEvent,
+    PartStartEvent,
+    TextPart,
+    TextPartDelta,
+)
+from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.ui.ag_ui import AGUIAdapter
 
 from my_agents.bus import (
     ApprovalResponseEvent,
@@ -17,15 +28,14 @@ from my_agents.bus import (
 )
 from my_agents.harness import (
     HistoryError,
-    ToolRegistry,
-    bash_tool_spec,
     build_system_prompt,
-    parse_bash_arguments,
-    validate_chat_history,
+    model_history,
 )
 from my_agents.harness.prompt import resolve_agent_paths
-from my_agents.llm import ToolCall
+from my_agents.harness.tool import NonEmpty, execution_tools
 from my_agents.sandbox import CuaAction
+
+from .scheduler import AgentScheduler
 
 _LOG = logging.getLogger(__name__)
 
@@ -33,55 +43,21 @@ type UserContent = str | list[dict[str, Any]]
 type MessageListener = Callable[[dict[str, Any]], None]
 
 
-def _register_approval(registry, gate):
-    async def request(args):
-        action, detail = args.get("action"), args.get("detail", "")
-        if not isinstance(action, str) or not action.strip() or not isinstance(detail, str):
-            raise ValueError("approval requires a non-empty action and optional text detail")
-        approved = await gate.request(CuaAction("foreground", action, {"reason": detail}))
-        return {"approved": approved}
-
-    registry.register(
-        "request_approval",
-        "Ask the user to approve an action before executing it.",
-        {
-            "type": "object",
-            "properties": {"action": {"type": "string"}, "detail": {"type": "string"}},
-            "required": ["action"],
-        },
-        request,
+def _approval_tools(gate) -> FunctionToolset:
+    tools = FunctionToolset(
+        instructions=(
+            "Call request_approval before destructive, external or confirmation-required actions. "
+            "Wait for approval before proceeding."
+        )
     )
 
+    @tools.tool
+    async def request_approval(ctx: RunContext, action: NonEmpty, detail: str = "") -> dict:
+        """Ask the user to approve an action before executing it."""
+        approved = await gate.request(CuaAction(ctx.run_id or "foreground", action, {"reason": detail}))
+        return {"approved": approved}
 
-def _bash_registry(sandbox):
-    registry = ToolRegistry()
-
-    async def execute(args):
-        result = await sandbox.execute(*parse_bash_arguments(args))
-        return json.dumps(asdict(result), ensure_ascii=False)
-
-    registry.register(**bash_tool_spec()["function"], handler=execute)
-    return registry
-
-
-async def _chat(llm, messages, registry):
-    while True:
-        reply = await llm.chat(messages, tools=registry.get_tool_specs())
-        message = {"role": "assistant", "content": reply.content}
-        messages.append(message)
-        if not reply.tool_calls:
-            return reply.content
-        message["tool_calls"] = [
-            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.arguments)}}
-            for c in reply.tool_calls
-        ]
-        for call in reply.tool_calls:
-            try:
-                value = await registry.execute(call.name, call.arguments)
-                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-            except Exception as exc:
-                text = f"{type(exc).__name__}: {exc}"
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": text})
+    return tools
 
 
 class ForegroundSession:
@@ -94,18 +70,25 @@ class ForegroundSession:
         vault,
         history,
         *,
-        tool_registry=None,
+        toolsets: tuple[AbstractToolset, ...] = (),
         worker_manager=None,
         approval_gate=None,
+        scheduler: AgentScheduler | None = None,
     ):
-        self.settings, self.bus, self.llm = settings, bus, llm
+        self.settings, self.bus = settings, bus
         self.bash_sandbox = bash_sandbox
         self.vault, self.history = vault, history
-        self.tool_registry = _bash_registry(bash_sandbox) if tool_registry is None else tool_registry
+        self.can_dispatch = worker_manager is not None
+        shared = [execution_tools(bash_sandbox, worker_manager.cua_runner if worker_manager else None)]
         if worker_manager is not None:
-            worker_manager.register_tools(self.tool_registry)
+            shared.append(worker_manager.toolset())
         if approval_gate is not None:
-            _register_approval(self.tool_registry, approval_gate)
+            shared.append(_approval_tools(approval_gate))
+        self.agent = Agent(llm, toolsets=shared)
+        self.chat_tools = list(toolsets)
+        if scheduler:
+            self.chat_tools.append(scheduler.toolset())
+        self.scheduler = scheduler
         self.approval_gate = approval_gate
         self.on_change: Callable[[], None] | None = None
         self._consumer = None
@@ -127,6 +110,7 @@ class ForegroundSession:
         on_message: MessageListener | None = None,
         on_delta: Callable[[str], None] | None = None,
         synthetic: bool = False,
+        scheduled: bool = False,
         turn_id: str | None = None,
     ) -> str:
         """Deltas are transient. The message listener still sees each complete, persisted message."""
@@ -136,26 +120,18 @@ class ForegroundSession:
         await self.turn_lock.acquire()
         self.active_turn_id = turn_id
         try:
-            return await self._execute_turn(user_message, on_message, on_delta)
+            return await self._execute_turn(user_message, on_message, on_delta, scheduled)
         finally:
             self.active_turn_id = None
             self.turn_lock.release()
             self._notify_change()
-
-    def _history_messages(self) -> list[dict[str, Any]]:
-        history = self.history.load()
-        validate_chat_history(history)
-        return history
-
-    def _append_history(self, *messages: dict[str, Any]) -> None:
-        self.history.append(*messages)
-        self._notify_change()
 
     async def _execute_turn(
         self,
         user_message: dict[str, Any],
         on_message: MessageListener | None,
         on_delta: Callable[[str], None] | None,
+        scheduled: bool,
     ) -> str:
         # Re-read every turn so model or batch edits reach this live session.
         # The live sandbox decides which paths the model sees, not settings alone.
@@ -166,138 +142,95 @@ class ForegroundSession:
             vault_path,
             notes=self.vault.read_prompt_notes(foreground=True, proactive=proactive),
             proactive=proactive,
-            can_dispatch=self.tool_registry.has("dispatch_worker"),
-            extra_instructions=(
-                "Call request_approval before destructive, external or confirmation-required actions. "
-                "Wait for approval before proceeding."
-                if self.approval_gate is not None
-                else ""
-            ),
+            scheduled=scheduled,
+            can_dispatch=self.can_dispatch,
         )
-        self._history_messages()
-        self._append_history(user_message)
+        if self.scheduler:
+            now = self.scheduler.now()
+            system_prompt += f"\n\nScheduler time: {now.isoformat()} ({now.tzinfo})."
 
+        history = self.history.load()
+        prior = model_history(history)
+        current = user_message["content"]
+        if isinstance(current, list):
+            current = model_history([user_message])[0].parts[0].content
+        history = self.history.append(user_message)
+        self._notify_change()
+        pending: dict[str, str] = {}
         denied = False
-        while True:
-            # Reload before every request so the model's own pruning is sent.
-            history = self._history_messages()
-            messages = [{"role": "system", "content": system_prompt}, *history]
-            tools = None if denied else self.tool_registry.get_tool_specs()
-            if on_delta is not None and "on_delta" in inspect.signature(self.llm.chat).parameters:
-                reply = await self.llm.chat(messages, tools=tools, on_delta=on_delta)
-            else:
-                reply = await self.llm.chat(messages, tools=tools)
 
-            if denied and reply.tool_calls:
+        def record(message):
+            for item in AGUIAdapter.dump_messages([message]):
+                entry = item.model_dump(mode="json", exclude_none=True, exclude={"id", "encrypted_value"})
+                self.history.append(entry)
+                history.append(entry)
+                self._notify_change()
+                if on_message:
+                    on_message(entry)
+
+        async def refresh(ctx, messages):
+            # A Bash tool may have pruned earlier messages during this run.
+            nonlocal history
+            saved = self.history.load()
+            if saved == history:
+                return messages
+            refreshed = model_history(saved)
+            history = saved
+            if not refreshed or not isinstance(refreshed[-1], ModelRequest):
+                raise HistoryError("history_invalid_schema", "expected a request after pruning")
+            refreshed[-1].instructions = messages[-1].instructions
+            return refreshed
+
+        async def response_received(ctx, *, request_context, response):
+            if denied and response.tool_calls:
                 raise PermissionError("tool calls after approval denial")
+            if len({call.tool_call_id for call in response.tool_calls}) != len(response.tool_calls):
+                raise ValueError("duplicate tool call ID")
+            for call in response.tool_calls:
+                pending[call.tool_call_id] = call.tool_name
+            record(response)
+            return response
 
-            assistant_message: dict[str, Any] = {"role": "assistant", "content": reply.content}
-            if reply.tool_calls:
-                assistant_message["tool_calls"] = [
-                    {
-                        "id": call.id,
-                        "type": "function",
-                        "function": {"name": call.name, "arguments": json.dumps(call.arguments, ensure_ascii=False)},
-                    }
-                    for call in reply.tool_calls
-                ]
-            self._append_history(assistant_message)
+        async def guarded_call(ctx, *, call, tool_def, args, handler):
+            if denied or ("request_approval" in pending.values() and call.tool_name != "request_approval"):
+                return "Skipped: approval not granted"
+            return await handler(args)
 
-            if not reply.tool_calls:
-                if on_message is not None:
-                    on_message(assistant_message)
-                return reply.content
+        async def stream(ctx, events):
+            nonlocal denied
+            async for event in events:
+                match event:
+                    case PartStartEvent(part=TextPart(content=text)) if on_delta and text:
+                        on_delta(text)
+                    case PartDeltaEvent(delta=TextPartDelta(content_delta=text)) if on_delta and text:
+                        on_delta(text)
+                    case FunctionToolResultEvent(part=part):
+                        if pending.pop(part.tool_call_id, None) == "request_approval":
+                            denied |= part.content != {"approved": True}
+                        record(ModelRequest(parts=[part]))
 
-            denied = await self._run_tool_group(assistant_message, reply.tool_calls, on_message)
-
-    async def _run_tool_group(
-        self, message: dict[str, Any], calls: Sequence[ToolCall], on_message: MessageListener | None
-    ) -> bool:
-        """Return whether approval was denied, including malformed or failed requests."""
-        written: set[str] = set()
-        denied = False
-        # Never execute actions ahead of an approval in the same batch.
-        pending = sum(call.name == "request_approval" for call in calls)
+        hooks = Hooks(
+            process_history=refresh,
+            after_model_request=response_received,
+            tool_execute=guarded_call,
+            prepare_tools=lambda ctx, tools: [] if denied else tools,
+        )
         try:
-            if on_message is not None:
-                on_message(message)
-            for call in calls:
-                approval = call.name == "request_approval"
-                if denied or (pending and not approval):
-                    text = "Skipped: approval not granted"
-                else:
-                    try:
-                        value = await self.tool_registry.execute(call.name, call.arguments)
-                        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-                        if approval:
-                            pending -= 1
-                            denied = value != {"approved": True}
-                    except Exception as exc:
-                        denied = approval
-                        text = f"{type(exc).__name__}: {exc}"
-                result = {"role": "tool", "tool_call_id": call.id, "content": text}
-                self._append_history(result)
-                written.add(call.id)
-                if on_message is not None:
-                    on_message(result)
-        except (asyncio.CancelledError, Exception):
-            # Keep history sendable on cancellation or a failed output listener.
-            self._complete_interrupted_tool_calls(calls, written)
-            raise
-        return denied
-
-    def _complete_interrupted_tool_calls(self, calls: Sequence[ToolCall], written: set[str]) -> None:
-        """Answer only the calls of the group this turn was running.
-
-        The group is matched to the assistant message by ids and order, so an
-        external edit is left alone. Nothing is restored from the backup: a
-        broken history keeps its bytes and fails the next turn, and results
-        already recorded stay put.
-        """
-        try:
-            messages = self.history.load()
-        except HistoryError:
-            return
-        group = len(messages) - 1
-        while group >= 0 and messages[group].get("role") == "tool":
-            group -= 1
-        if group < 0 or messages[group].get("role") != "assistant":
-            return
-        stored = messages[group].get("tool_calls")
-        ids = [call.id for call in calls]
-        if (
-            not isinstance(stored, list)
-            or [call.get("id") if isinstance(call, dict) else None for call in stored] != ids
-        ):
-            return
-        answered = [message.get("tool_call_id") for message in messages[group + 1 :]]
-        if answered != ids[: len(answered)]:
-            return
-        missing = ids[len(answered) :]
-        # A finished result vanished from the file: that edit is the user's to
-        # fix, not something to paper over with an invented result.
-        if not missing or any(call_id in written for call_id in missing):
-            return
-        completed = [
-            *messages,
-            *(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "content": "interrupted: the turn was cancelled before this tool finished",
-                }
-                for call_id in missing
-            ),
-        ]
-        # Only a history that is whole again is worth keeping.
-        try:
-            validate_chat_history(completed)
-        except HistoryError:
-            return
-        try:
-            self.history.save(completed)
-        except HistoryError:
-            return
+            with Agent.parallel_tool_call_execution_mode("sequential"):
+                result = await self.agent.run(
+                    current,
+                    run_id=self.active_turn_id,
+                    usage_limits=UsageLimits(request_limit=None),
+                    message_history=prior,
+                    instructions=system_prompt,
+                    toolsets=[] if proactive else self.chat_tools,
+                    capabilities=[hooks],
+                    event_stream_handler=stream,
+                )
+            return result.output
+        finally:
+            if pending:
+                self.history.interrupt(list(pending))
 
     async def handle_event(self, event: Event) -> str | None:
         match event:
@@ -316,7 +249,7 @@ class ForegroundSession:
                 text = event.model_dump_json(exclude={"event_id", "created_at"})
             case _:
                 return None
-        return await self.run_turn(text, synthetic=True)
+        return await self.run_turn(text, synthetic=True, scheduled=isinstance(event, ScheduledTaskEvent))
 
     async def _process(self, event):
         try:

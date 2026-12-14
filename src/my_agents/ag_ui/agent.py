@@ -16,7 +16,7 @@ from my_agents.harness import HistoryError
 from my_agents.sessions import ForegroundSession
 
 from .live import LiveSession, interrupt, messages
-from .media import to_openai
+from .media import validate_content
 
 type Content = str | list[dict[str, Any]]
 type Output = asyncio.Queue[core.BaseEvent | core.Interrupt | None]
@@ -105,7 +105,7 @@ class AgUIService:
     def approval_requested(self, event: ApprovalRequestEvent) -> None:
         self.live.changed()
         turn = self.turns.get(self.session.active_turn_id or "")
-        if turn is not None and turn.task is asyncio.current_task():
+        if turn is not None and event.task_id == turn.id:
             self.paused[event.request_id] = turn
             turn.emit(interrupt(event))
             # Only a new run may consume results after the interrupt.
@@ -161,7 +161,7 @@ class AgUIService:
         if len(run.messages) != 1 or not isinstance(run.messages[0], core.UserMessage):
             return JSONResponse({"code": "invalid_turn", "message": "Send one user message"}, status_code=422)
         try:
-            content = to_openai(run.messages[0].content)
+            content = validate_content(run.messages[0].content)
         except ValueError as exc:
             return JSONResponse({"code": "invalid_turn", "message": str(exc)}, status_code=422)
         if not self.configured:

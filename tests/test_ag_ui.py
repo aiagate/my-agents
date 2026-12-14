@@ -2,17 +2,19 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from models import ScriptedModel, reply
+from models import call as tool_call
+from pydantic_ai.models.function import FunctionModel
 
 from my_agents.bus import HeartbeatEvent, ScheduledTaskEvent
 from my_agents.config import Settings, load_settings
-from my_agents.llm import LLMResponse, ToolCall
 from my_agents.main import create_app
 from my_agents.sandbox import BashSandbox
 
@@ -54,8 +56,8 @@ def test_chat_and_push_share_the_configured_public_host(tmp_path: Path) -> None:
             "DB_PATH": str(tmp_path / "test.db"),
         }
     )
-    llm = AsyncMock()
-    llm.chat.return_value = LLMResponse("reply", ())
+    llm = ScriptedModel()
+    llm.respond.return_value = reply("reply", ())
     app = create_app(settings, llm=llm, enable_scheduler=False)
     with TestClient(app, base_url=origin) as client:
         key = client.get("/api/push/key").json()["key"]
@@ -70,8 +72,8 @@ def test_chat_and_push_share_the_configured_public_host(tmp_path: Path) -> None:
 
 def test_ag_ui_preserves_foreground_history_across_turns_and_restart(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    llm = AsyncMock()
-    llm.chat.side_effect = [LLMResponse(text, ()) for text in ("first", "second", "third")]
+    llm = ScriptedModel()
+    llm.respond.side_effect = [reply(text, ()) for text in ("first", "second", "third")]
     app = create_app(settings, llm=llm, enable_scheduler=False)
     with TestClient(app) as client:
         first = _events(client.post("/ag-ui", json={**_payload("hello"), "runId": "initial"}).text)
@@ -96,7 +98,7 @@ def test_ag_ui_preserves_foreground_history_across_turns_and_restart(tmp_path: P
         assert last[-1]["outcome"]["type"] == "success"
 
     contents = ["hello", "first", "follow-up", "second", "last", "third"]
-    for index, call in enumerate(llm.chat.await_args_list):
+    for index, call in enumerate(llm.respond.await_args_list):
         assert [m["content"] for m in call.args[0][1:]] == contents[: 2 * index + 1]
     with TestClient(create_app(settings, llm=llm, enable_scheduler=False)) as restarted:
         assert restarted.delete("/ag-ui/threads/main").status_code in {404, 405}
@@ -107,9 +109,9 @@ def test_ag_ui_preserves_foreground_history_across_turns_and_restart(tmp_path: P
 
 def test_ag_ui_foreground_tools_and_memory(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    llm = AsyncMock()
-    command = ToolCall("call-1", "execute_bash", {"command": "echo marker", "timeout_sec": 10})
-    llm.chat.side_effect = [LLMResponse("", (command,)), LLMResponse("done", ()), LLMResponse("again", ())]
+    llm = ScriptedModel()
+    command = tool_call("call-1", "execute_bash", {"command": "echo marker", "timeout_sec": 10})
+    llm.respond.side_effect = [reply("", (command,)), reply("done", ()), reply("again", ())]
     app = create_app(settings, llm=llm, enable_scheduler=False)
     with TestClient(app) as client:
         memory = settings.obsidian_vault_path / "MEMORY.md"
@@ -130,16 +132,18 @@ def test_ag_ui_foreground_tools_and_memory(tmp_path: Path) -> None:
         assert messages[1]["toolCalls"][0]["id"] == messages[2]["toolCallId"] == "call-1"
         memory.write_text("Remember: use pytest.")
         client.post("/ag-ui", json=_payload("again"))
-        assert "Remember: prefer uv." in llm.chat.await_args_list[0].args[0][0]["content"]
-        assert "Remember: use pytest." in llm.chat.await_args_list[2].args[0][0]["content"]
-        assert "dispatch_worker" in {tool["function"]["name"] for tool in llm.chat.await_args.kwargs["tools"]}
+        assert "Remember: prefer uv." in llm.respond.await_args_list[0].args[0][0]["content"]
+        assert "Remember: use pytest." in llm.respond.await_args_list[2].args[0][0]["content"]
+        names = {tool.name for tool in llm.respond.await_args_list[-1].kwargs["tools"]}
+        assert "dispatch_worker" in names
+        assert "schedule_task" not in names
 
 
 @pytest.mark.parametrize("approved", [True, False])
 def test_ag_ui_approval_uses_foreground_gate(tmp_path: Path, approved: bool) -> None:
-    llm = AsyncMock()
-    approval = ToolCall("ask", "request_approval", {"action": "write marker", "detail": "marker.txt"})
-    llm.chat.side_effect = [LLMResponse("", (approval,)), LLMResponse("done", ())]
+    llm = ScriptedModel()
+    approval = tool_call("ask", "request_approval", {"action": "write marker", "detail": "marker.txt"})
+    llm.respond.side_effect = [reply("", (approval,)), reply("done", ())]
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     with TestClient(app) as client:
         first = _events(client.post("/ag-ui", json=_payload("ask first")).text)
@@ -162,14 +166,14 @@ def test_ag_ui_approval_uses_foreground_gate(tmp_path: Path, approved: bool) -> 
         assert events[-1]["runId"] == "run-2"
         assert client.post("/ag-ui", json=resume).status_code == 409
         assert not client.get("/api/approvals").json()
-        assert llm.chat.await_count == 2
+        assert llm.respond.await_count == 2
 
 
 @pytest.mark.anyio
 async def test_closing_stream_preserves_approval_for_reconnected_client(tmp_path: Path) -> None:
-    llm = AsyncMock()
-    approval = ToolCall("ask", "request_approval", {"action": "write marker"})
-    llm.chat.side_effect = [LLMResponse("", (approval,)), LLMResponse("resumed", ())]
+    llm = ScriptedModel()
+    approval = tool_call("ask", "request_approval", {"action": "write marker"})
+    llm.respond.side_effect = [reply("", (approval,)), reply("resumed", ())]
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         service = app.state.ag_ui
@@ -178,6 +182,8 @@ async def test_closing_stream_preserves_approval_for_reconnected_client(tmp_path
         await stream.aclose()
         live = service.live.subscribe()
         snapshot = (await _next_event(live, "STATE_SNAPSHOT"))["snapshot"]
+        while not snapshot["interrupts"]:
+            snapshot = (await _next_event(live, "STATE_SNAPSHOT"))["snapshot"]
         [pending] = snapshot["interrupts"]
         assert snapshot["activeTurnId"] in service.turns
         entry = {"interruptId": pending["id"], "status": "resolved", "payload": {"approved": True}}
@@ -195,16 +201,13 @@ async def test_detached_turn_finishes_once_and_syncs_history(tmp_path: Path, dis
     release = asyncio.Event()
     started = asyncio.Event()
 
-    class StreamingLLM:
-        async def chat(self, messages, tools=None, response_format=None, model=None, *, on_delta=None):
-            assert on_delta is not None
-            on_delta("first")
-            started.set()
-            await release.wait()
-            on_delta(" second")
-            return LLMResponse("first second", ())
+    async def stream_reply(messages, info):
+        yield "first"
+        started.set()
+        await release.wait()
+        yield " second"
 
-    app = create_app(_settings(tmp_path), llm=StreamingLLM(), enable_scheduler=False)
+    app = create_app(_settings(tmp_path), llm=FunctionModel(stream_function=stream_reply), enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         service = app.state.ag_ui
         stream = service._stream("r", "ask")
@@ -227,8 +230,8 @@ async def test_detached_turn_finishes_once_and_syncs_history(tmp_path: Path, dis
 
 @pytest.mark.anyio
 async def test_detached_failure_is_visible_on_return_until_next_success(tmp_path: Path) -> None:
-    llm = AsyncMock()
-    llm.chat.side_effect = [RuntimeError("private details"), LLMResponse("ok", ())]
+    llm = ScriptedModel()
+    llm.respond.side_effect = [RuntimeError("private details"), reply("ok", ())]
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         service = app.state.ag_ui
@@ -248,8 +251,8 @@ async def test_detached_failure_is_visible_on_return_until_next_success(tmp_path
 
 @pytest.mark.anyio
 async def test_stop_targets_only_the_selected_turn_even_after_disconnect(tmp_path: Path) -> None:
-    llm = AsyncMock()
-    llm.chat.return_value = LLMResponse("", (ToolCall("ask", "request_approval", {"action": "check"}),))
+    llm = ScriptedModel()
+    llm.respond.return_value = reply("", (tool_call("ask", "request_approval", {"action": "check"}),))
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         service = app.state.ag_ui
@@ -288,8 +291,8 @@ def test_ag_ui_rejects_untrusted_history_and_invalid_requests(tmp_path: Path) ->
 
 
 def test_ag_ui_run_error_does_not_leak_provider_details(tmp_path: Path) -> None:
-    llm = AsyncMock()
-    llm.chat.side_effect = RuntimeError("private provider details")
+    llm = ScriptedModel()
+    llm.respond.side_effect = RuntimeError("private provider details")
     with TestClient(create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)) as client:
         response = client.post("/ag-ui", json=_payload("fail"))
         assert _events(response.text)[-1]["type"] == "RUN_ERROR"
@@ -356,8 +359,8 @@ async def _next_event(stream, event_type: str) -> dict[str, Any]:
 async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(
     tmp_path: Path, event: HeartbeatEvent | ScheduledTaskEvent
 ) -> None:
-    llm = AsyncMock()
-    llm.chat.return_value = LLMResponse("A new reminder", ())
+    llm = ScriptedModel()
+    llm.respond.return_value = reply("A new reminder", ())
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         live = app.state.ag_ui.live
@@ -386,9 +389,9 @@ async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(
 
 @pytest.mark.anyio
 async def test_subscription_reports_worker_lifecycle_and_result(tmp_path: Path) -> None:
-    llm, worker_llm = AsyncMock(), AsyncMock()
-    llm.chat.return_value = LLMResponse("Finished", ())
-    worker_llm.chat.return_value = LLMResponse("private summary", ())
+    llm, worker_llm = ScriptedModel(), ScriptedModel()
+    llm.respond.return_value = reply("Finished", ())
+    worker_llm.respond.return_value = reply("private summary", ())
     app = create_app(_settings(tmp_path), llm=llm, worker_llm=worker_llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         stream = app.state.ag_ui.live.subscribe()
@@ -409,8 +412,8 @@ async def test_subscription_reports_worker_lifecycle_and_result(tmp_path: Path) 
 
 @pytest.mark.anyio
 async def test_shutdown_releases_suspended_turn(tmp_path: Path) -> None:
-    llm = AsyncMock()
-    llm.chat.return_value = LLMResponse("", (ToolCall("a", "request_approval", {"action": "check"}),))
+    llm = ScriptedModel()
+    llm.respond.return_value = reply("", (tool_call("a", "request_approval", {"action": "check"}),))
     app = create_app(_settings(tmp_path), llm=llm, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         service = app.state.ag_ui
@@ -427,15 +430,12 @@ async def test_shutdown_releases_suspended_turn(tmp_path: Path) -> None:
 async def test_text_delta_delivered_before_turn_finishes(tmp_path: Path) -> None:
     release = asyncio.Event()
 
-    class StreamingLLM:
-        async def chat(self, messages, tools=None, response_format=None, model=None, *, on_delta=None):
-            assert on_delta is not None
-            on_delta("first")
-            await release.wait()
-            on_delta(" second")
-            return LLMResponse("first second", ())
+    async def stream_reply(messages, info):
+        yield "first"
+        await release.wait()
+        yield " second"
 
-    app = create_app(_settings(tmp_path), llm=StreamingLLM(), enable_scheduler=False)
+    app = create_app(_settings(tmp_path), llm=FunctionModel(stream_function=stream_reply), enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         stream = app.state.ag_ui._stream("r", "ask")
         first = await _next_event(stream, "TEXT_MESSAGE_CONTENT")
@@ -449,7 +449,7 @@ async def test_text_delta_delivered_before_turn_finishes(tmp_path: Path) -> None
 
 @pytest.mark.anyio
 async def test_pending_cua_approval_on_connect_and_denial(tmp_path: Path) -> None:
-    app = create_app(_settings(tmp_path), llm=AsyncMock(), enable_scheduler=False)
+    app = create_app(_settings(tmp_path), llm=ScriptedModel(), enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         run = asyncio.create_task(app.state.cua_runner.run("t-replay", "step outside", timeout_sec=5))
         while not app.state.approvals.pending_requests():
@@ -468,3 +468,89 @@ async def test_pending_cua_approval_on_connect_and_denial(tmp_path: Path) -> Non
             await run
         assert (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"]["interrupts"] == []
         await stream.aclose()
+
+
+def test_chat_daily_schedule_shared_with_settings(tmp_path: Path) -> None:
+    llm = ScriptedModel()
+    args = {"job_id": " 朝の予定 ", "prompt": "今日の予定をまとめて", "hour": 8}
+    calls = [
+        tool_call("daily", "schedule_task", {"task": args}),
+        tool_call("duplicate", "schedule_task", {"task": {**args, "hour": 9}}),
+    ]
+    llm.respond.side_effect = [reply("", tuple(calls)), reply("登録しました", ())]
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings, llm=llm)) as client:
+        events = _events(client.post("/ag-ui", json=_payload("毎朝8時に今日の予定をまとめて")).text)
+        first, second = llm.respond.await_args_list
+        assert "schedule_task" in {tool.name for tool in first.kwargs["tools"]}
+        assert "Scheduler time:" in first.args[0][0]["content"]
+        results = [json.loads(event["content"]) for event in events if event["type"] == "TOOL_CALL_RESULT"]
+        assert results == [json.loads(message["content"]) for message in second.args[0][-2:]]
+        (job,) = [j for j in client.get("/api/schedules").json() if not j["builtin"]]
+        assert results[0] == {"created": True, "job_id": "朝の予定", "next_run_time": job["next_run_time"]}
+        next_run = datetime.fromisoformat(job["next_run_time"])
+        assert (next_run.hour, next_run.minute) == (8, 0)
+        assert results[1]["created"] is False and "already exists" in results[1]["error"]
+
+    with TestClient(create_app(settings, llm=llm)) as client:
+        assert job in client.get("/api/schedules").json()
+        assert client.post("/api/schedules", json={**args, "hour": 7}).status_code == 201
+        (updated,) = [j for j in client.get("/api/schedules").json() if not j["builtin"]]
+        assert "hour='7'" in updated["trigger"]
+        assert client.delete("/api/schedules", params={"job_id": "朝の予定"}).status_code == 200
+        assert all(j["builtin"] for j in client.get("/api/schedules").json())
+
+
+@pytest.mark.anyio
+async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> None:
+    fired = asyncio.Event()
+    llm = ScriptedModel()
+    app = create_app(_settings(tmp_path), llm=llm)
+    prompt = "会議の準備をリマインドして"
+
+    async def chat(messages, *, tools):
+        last = messages[-1]
+        if "scheduled task" in messages[0]["content"] and last["role"] == "user":
+            fired.set()
+            return reply("会議の準備の時間です", ())
+        if last["role"] == "tool":
+            return reply("登録しました", ())
+        args = {"job_id": "会議", "prompt": prompt, "run_at": run_at.isoformat()}
+        return reply("", (tool_call("once", "schedule_task", {"task": args}),))
+
+    llm.respond.side_effect = chat
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            run_at = datetime.now(UTC) + timedelta(milliseconds=300)
+            response = await client.post("/ag-ui", json=_payload("会議の準備をリマインドして"))
+            result = next(json.loads(e["content"]) for e in _events(response.text) if e["type"] == "TOOL_CALL_RESULT")
+            assert result["created"] and datetime.fromisoformat(result["next_run_time"]) == run_at
+            await fired.wait()
+            call = llm.respond.await_args_list[-1]
+            assert call.args[0][-1]["content"] == prompt
+            assert "scheduled task" in call.args[0][0]["content"]
+            assert "schedule_task" not in {t.name for t in call.kwargs["tools"]}
+            assert all(j["builtin"] for j in (await client.get("/api/schedules")).json())
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"hour": True},
+        {"hour": 24},
+        {"hour": 8, "minute": -1},
+        {"run_at": "2000-01-01T12:00:00Z"},
+        {"run_at": "2099-01-01T12:00:00"},
+        {"run_at": "2099-01-01T12:00:00Z", "hour": 8},
+        {"hour": 8, "replace_existing": True},
+    ],
+)
+def test_chat_rejects_invalid_schedules(tmp_path: Path, args: dict) -> None:
+    invalid = tool_call("bad", "schedule_task", {"task": {"job_id": "a", "prompt": "test", **args}})
+    llm = ScriptedModel([reply("", (invalid,)), reply("登録できませんでした")])
+    with TestClient(create_app(_settings(tmp_path), llm=llm)) as client:
+        events = _events(client.post("/ag-ui", json=_payload("登録")).text)
+        assert events[-1]["outcome"]["type"] == "success"
+        result = next(e["content"] for e in events if e["type"] == "TOOL_CALL_RESULT")
+        assert result and '"created":true' not in result
+        assert all(j["builtin"] for j in client.get("/api/schedules").json())
