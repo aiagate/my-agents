@@ -43,7 +43,7 @@ target-version = "py313"
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ty.src]
-include = ["src", "tests"]
+include = ["src", "tests", "checks"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

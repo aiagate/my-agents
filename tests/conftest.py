@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from my_agents.agents.worker.sqlite import SQLiteJobStore
 from my_agents.config import Settings
-from my_agents.worker.sqlite import SQLiteJobStore
 
 
 @pytest.fixture(autouse=True)

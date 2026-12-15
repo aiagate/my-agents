@@ -5,10 +5,21 @@
 開発初期は機能の実装スピードを優先し、シンプルさを保つ。過剰な抽象化や自前インフラは作らない。
 仕様はコードを正本とし、docs は参照しない。
 
+## コード探索の起点
+バックエンドの起点は `src/my_agents/main.py`。以下は `src/my_agents/` からの相対パス。
+- `agents/` は対話と履歴（`conversation/`）、ワーカー（`worker/`）、共通の実行処理とプロンプト（`harness/`）を扱う。
+- `interfaces/` は HTTP API、AG-UI、MCP、プッシュ通知を扱う。
+- `events/` はイベント定義（`models.py`）、キューと永続化（`store.py`）、配信（`consumer.py`）を扱う。
+- `scheduling.py` はスケジュールとハートビートを扱う。`sessions/scheduler.py` は保存済みジョブが参照する旧パス。
+- `execution/` は承認、CUA、Bash 実行を扱う。`sandbox/` の実行環境選択は `bash.py`、コンテナは `container.py`、子プロセス管理は `process.py`。
+- `memory/` は Vault と日次集約を扱う。書き込み権限を変更するときは `memory/policy.py` と `execution/sandbox/` のマウント設定・書き戻し処理（`staging.py`）を確認する。
+
+リポジトリ直下の `tests/` は機能別に探し、横断テストは `tests/e2e/` を見る。PWA は `pwa/src/App.svelte` を起点に、会話は `chat/`、設定は `settings/`、テストは対象の隣に置く。
+
 ## 技術スタックと規約
 - **言語・ランタイム:** Python 3.13+
 - **パッケージ管理:** `uv` のみを使用（`pip` は使用禁止）
-- **静的解析・フォーマット:** `ruff`（行長120文字）、`ty`
+- **静的解析・フォーマット:** `ruff`（行長120文字）、`ty`。テストの命名・配置を含む一括検証は `uv run python -m checks`。
 - **テスト:** `pytest`（`anyio`, `pytest-mock`）
 - **エージェント基盤:** 会話とワーカーには Pydantic AI の Agent を使い、モデル通信、ツール定義・検証・実行、MCP 接続には標準機能を優先する。汎用処理を自作する場合は、既存ライブラリで満たせない要件を明確にする。
 - **Web / 非同期:** `FastAPI`, `uvicorn`, `asyncio`

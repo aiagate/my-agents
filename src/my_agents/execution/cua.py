@@ -2,7 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from my_agents.approval import ApprovalGate
+from my_agents.execution.approval import ApprovalGate
 
 from .models import CuaAction, CuaResult
 

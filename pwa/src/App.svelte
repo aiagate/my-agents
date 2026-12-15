@@ -1,8 +1,8 @@
 <script lang="ts">
-  import PushSettings from "./PushSettings.svelte";
-  import ScheduleSettings from "./ScheduleSettings.svelte";
-  import AssistantMarkdown from "./AssistantMarkdown.svelte";
-  import MessageFeed from "./MessageFeed.svelte";
+  import PushSettings from "./settings/PushSettings.svelte";
+  import ScheduleSettings from "./settings/ScheduleSettings.svelte";
+  import AssistantMarkdown from "./chat/AssistantMarkdown.svelte";
+  import MessageFeed from "./chat/MessageFeed.svelte";
   import { onMount } from "svelte";
   import {
     randomUUID,
@@ -21,7 +21,7 @@
     ACCEPTED_MEDIA,
     ServerHistoryHttpAgent,
     extractToolResults,
-  } from "./agui";
+  } from "./chat/agui";
 
   const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
   const DRAFT_KEY = "my-agents.draft";

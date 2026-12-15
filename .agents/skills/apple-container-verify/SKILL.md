@@ -20,7 +20,7 @@ macOS ホスト上の Apple Container ランタイム（`container` CLI）を用
    ```sh
    which container && container system status
    ```
-2. ローカルキャッシュ済みイメージを確認する（`Settings.docker_image` の既定値は `python:3.13-slim` だが、`tests/test_apple_container_live.py` 等でキャッシュ済み `python:3.12-slim` を使う場合がある）:
+2. ローカルキャッシュ済みイメージを確認する（`Settings.docker_image` の既定値は `python:3.13-slim` だが、`tests/execution/sandbox/test_container.py` 等でキャッシュ済み `python:3.12-slim` を使う場合がある）:
    ```sh
    container image ls
    ```
@@ -35,7 +35,7 @@ macOS ホスト上の Apple Container ランタイム（`container` CLI）を用
    ```
 2. 実マイクロVMライブ検証（任意。実行する場合は 0 skipped を確認。現行 tests にライブテストが無ければこの手順は省略する）:
    ```sh
-   UV_CACHE_DIR=.uv-cache uv run pytest tests/test_apple_container_live.py -v
+   UV_CACHE_DIR=.uv-cache uv run pytest tests/execution/sandbox/test_container.py -v
    ```
 3. テスト実行（統合前などは全件を直列で実行する）:
    ```sh

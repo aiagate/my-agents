@@ -20,28 +20,28 @@ from fastapi.staticfiles import StaticFiles
 from pydantic_ai.models import Model
 from pydantic_ai.toolsets import AbstractToolset
 
-from my_agents.ag_ui import AgUIService
-from my_agents.api import register_api
-from my_agents.approval import ApprovalGate
-from my_agents.bus import (
+from my_agents.agents.conversation import ForegroundSession, HistoryStore
+from my_agents.agents.harness import AgentHarness
+from my_agents.agents.llm import chat_model
+from my_agents.agents.worker.jobs import JobRecord
+from my_agents.agents.worker.manager import BackgroundWorkerManager
+from my_agents.agents.worker.sqlite import SQLiteJobStore
+from my_agents.config import Settings, load_settings
+from my_agents.events import (
     ApprovalRequestEvent,
     EventBus,
 )
-from my_agents.bus.consumer import EventConsumer
-from my_agents.config import Settings, load_settings
-from my_agents.conversation import ForegroundSession, HistoryStore
+from my_agents.events.consumer import EventConsumer
 from my_agents.execution import BashExecutor, CuaRunner
-from my_agents.harness import AgentHarness
-from my_agents.llm import chat_model
-from my_agents.mcp import MCPEventsReceiver
+from my_agents.execution.approval import ApprovalGate
+from my_agents.execution.sandbox import create_bash_sandbox
+from my_agents.execution.sandbox.watch import observe_vault_writes, vault_snapshot
+from my_agents.interfaces.ag_ui import AgUIService
+from my_agents.interfaces.api import register_api
+from my_agents.interfaces.mcp import MCPEventsReceiver
+from my_agents.interfaces.push import Push
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
-from my_agents.push import Push
-from my_agents.sandbox import create_bash_sandbox
-from my_agents.sandbox.watch import observe_vault_writes, vault_snapshot
 from my_agents.scheduling import AgentScheduler, HeartbeatMonitor
-from my_agents.worker.jobs import JobRecord
-from my_agents.worker.manager import BackgroundWorkerManager
-from my_agents.worker.sqlite import SQLiteJobStore
 
 _DEFAULT_PWA_DIST = Path(__file__).resolve().parents[2] / "pwa" / "dist"
 

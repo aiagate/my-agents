@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from pydantic_ai.models.function import FunctionModel
 
+from my_agents.agents.llm import chat_model
 from my_agents.config import Settings, load_settings
-from my_agents.llm import chat_model
 from my_agents.main import create_app
 
 

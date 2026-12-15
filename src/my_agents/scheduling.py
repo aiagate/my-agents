@@ -16,7 +16,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic_ai import Agent, FunctionToolset
 
-from my_agents.events import HeartbeatEvent, ScheduledTaskEvent
+from my_agents.events.models import HeartbeatEvent, ScheduledTaskEvent
 from my_agents.validation import NonEmpty
 
 _LOG = logging.getLogger(__name__)
