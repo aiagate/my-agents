@@ -158,8 +158,9 @@ class BackgroundWorkerManager:
         ) -> dict:
             """Start a worker. Only cua accepts metadata and requires a timeout. General defaults to no deadline.
 
-            For browser interaction use cua. It asks for approval and opens a disposable browser. Include the
-            full public URL, exact control labels, literal input and text to verify. No accounts or private data.
+            For browser interaction use cua. It asks for approval and opens a disposable browser. Include
+            one whitespace-delimited public HTTP(S) URL, authorized actions, literal input and expected result.
+            Specify clicks, typing, option labels, hover or scroll explicitly. No accounts or private data.
             Include approval time in timeout_sec. Never retry a denial."""
             try:
                 job = await self.submit(kind, prompt, timeout_sec=timeout_sec, metadata=metadata)

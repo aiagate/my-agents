@@ -4,6 +4,7 @@ from typing import Any
 
 from my_agents.execution.approval import ApprovalGate
 
+from .browser import Browser
 from .models import CuaAction, CuaResult
 
 
@@ -44,9 +45,17 @@ class CuaRunner:
         if action.metadata.get("approval") == "block":
             raise PermissionError("CUA action blocked")
         async with asyncio.timeout(timeout_sec):
-            if not self.auto_approve:
+            browser = isinstance(self.backend, Browser)
+            if browser or not self.auto_approve:
                 if self.gate is None:
                     raise RuntimeError("CUA approval required but no gate configured")
-                if not await self.gate.request(action):
+                request = action
+                if browser:
+                    notice = (
+                        "専用 Chrome で操作し、表示中の操作要素の名前や本文を"
+                        "設定先の AI モデルに送信します。公開ページ専用です。"
+                    )
+                    request = CuaAction(task_id, f"{notice}\n{prompt}", action.metadata)
+                if not await self.gate.request(request):
                     raise PermissionError("CUA action denied")
             return await self.backend(action)
