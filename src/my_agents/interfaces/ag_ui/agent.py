@@ -111,7 +111,7 @@ class AgUIService:
             turn.output = None
 
     async def stop(self, turn_id: str) -> Response:
-        if turn_id not in self.turns or not await self.session.stop_turn(turn_id):
+        if not await self.session.stop_turn(turn_id):
             return JSONResponse({"code": "stale_turn"}, status_code=409)
         return Response(status_code=204)
 

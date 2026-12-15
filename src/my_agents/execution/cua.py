@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from my_agents import recovery
 from my_agents.execution.approval import ApprovalGate
 
 from .browser import Browser
@@ -45,11 +46,26 @@ class CuaRunner:
         if action.metadata.get("approval") == "block":
             raise PermissionError("CUA action blocked")
         async with asyncio.timeout(timeout_sec):
+            owner = recovery.current.get()
             if isinstance(self.backend, Browser):
+                if owner and owner.data.get("approval") and (not self.gate or not await self.gate.resume(owner)):
+                    raise PermissionError("CUA action denied")
                 return await self.backend(action, self.gate)
-            if not self.auto_approve:
+            # An opaque backend cannot inspect the result of a previous call.
+            uncertain = owner and owner.data.get("backend_started")
+            request = action
+            if uncertain:
+                request = CuaAction(
+                    task_id, "Previous outcome unknown. Confirm before retrying: " + prompt, action.metadata
+                )
+            if not self.auto_approve or uncertain or (owner and owner.data.get("approval")):
                 if self.gate is None:
                     raise RuntimeError("CUA approval required but no gate configured")
-                if not await self.gate.request(action):
+                if not await self.gate.request(request):
                     raise PermissionError("CUA action denied")
-            return await self.backend(action)
+            if owner:
+                owner.save(backend_started=True)
+            result = await self.backend(action)
+            if owner:
+                owner.save(backend_started=False)
+            return result

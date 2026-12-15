@@ -279,6 +279,8 @@ async def test_worker_status_observer_is_isolated(
     job = await manager.submit("general", "test")
     if status != "cancelled":
         await _wait_job(manager, job.job_id, status)
+    else:
+        await manager.stop_worker(job.job_id)
     await manager.stop()
     assert seen == [(job.job_id, "running", "running"), (job.job_id, status, status)]
     assert (await _wait_job(manager, job.job_id, status)).status == status

@@ -147,7 +147,7 @@ class HistoryStore:
         self.save(messages)
         return messages
 
-    def interrupt(self, pending: list[str]) -> None:
+    def interrupt(self, pending: list[str] | None) -> None:
         """Close only the interrupted batch if the file still contains its calls."""
         messages = self.load()
         i = len(messages) - 1
@@ -157,8 +157,8 @@ class HistoryStore:
             return
         answered = {item["tool_call_id"] for item in messages[i + 1 :]}
         missing = [c["id"] for c in messages[i].get("tool_calls", []) if c["id"] not in answered]
-        if missing == pending:
-            self.append(*({"role": "tool", "tool_call_id": id_, "content": "interrupted"} for id_ in pending))
+        if missing and (pending is None or missing == pending):
+            self.append(*({"role": "tool", "tool_call_id": id_, "content": "interrupted"} for id_ in missing))
 
     def _atomic_write(self, text: str, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)

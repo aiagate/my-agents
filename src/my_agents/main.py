@@ -143,6 +143,7 @@ def create_app(
         chat_llm,
         store,
         worker_manager=workers,
+        bus=event_bus,
         scheduler=scheduler if enable_scheduler else None,
         toolsets=toolsets,
         approval_gate=gate,

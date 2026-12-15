@@ -19,9 +19,6 @@ class EventConsumer:
         try:
             await self.bus.mark_in_progress(event.event_id)
             await self.handle_event(event)
-        except asyncio.CancelledError:
-            await self.bus.mark_interrupted(event.event_id)
-            raise
         except Exception:
             await self.bus.mark_failed(event.event_id)
         else:
@@ -36,7 +33,8 @@ class EventConsumer:
 
     async def start(self) -> None:
         if self._consumer is None:
-            self._consumer = asyncio.create_task(self._consume())
+            # Acquire the foreground lock for the interrupted turn before accepting new requests.
+            self._consumer = asyncio.Task(self._consume(), loop=asyncio.get_running_loop(), eager_start=True)
 
     async def stop(self) -> None:
         if self._consumer is not None:

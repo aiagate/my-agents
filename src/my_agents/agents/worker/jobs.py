@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from my_agents.events.models import WorkerCompletedEvent
+from my_agents.recovery import Checkpoint
+
 type JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 
 
@@ -17,6 +20,8 @@ class JobRecord:
 
 
 class JobStore(Protocol):
+    def checkpoint(self, job_id: str) -> Checkpoint: ...
+    def unpublished(self) -> list[WorkerCompletedEvent]: ...
     async def start(self) -> None: ...
     async def create_job(self, job_id: str, kind: str, payload: dict[str, Any]) -> JobRecord: ...
     async def update_job(

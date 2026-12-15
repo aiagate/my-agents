@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Protocol
+from uuid import uuid4
 
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.messages import (
@@ -17,6 +19,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
+from my_agents import recovery
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.agents.worker.manager import BackgroundWorkerManager
@@ -30,6 +33,7 @@ from my_agents.events.models import (
     UserMessageEvent,
     WorkerCompletedEvent,
 )
+from my_agents.events.store import EventBus
 from my_agents.scheduling import AgentScheduler
 
 from .history import HistoryError, model_history
@@ -43,7 +47,7 @@ type MessageListener = Callable[[dict[str, Any]], None]
 class History(Protocol):
     def load(self) -> list[dict[str, Any]]: ...
     def append(self, *new_messages: dict[str, Any]) -> list[dict[str, Any]]: ...
-    def interrupt(self, pending: list[str]) -> None: ...
+    def interrupt(self, pending: list[str] | None) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,8 +68,12 @@ class ForegroundSession:
         worker_manager: BackgroundWorkerManager | None = None,
         approval_gate=None,
         scheduler: AgentScheduler | None = None,
+        bus: EventBus | None = None,
     ):
         self.harness, self.history = harness, history
+        self.bus = bus
+        self.workers = worker_manager
+        self._owner: recovery.Checkpoint | None = None
         self.can_dispatch = worker_manager is not None
         shared = [harness.tools()]
         if worker_manager is not None:
@@ -102,6 +110,8 @@ class ForegroundSession:
         task = self._active_task
         if task is None or self._active_turn_id != turn_id:
             return False
+        if self._owner:
+            self._owner.save(stopped=True)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         return True
@@ -113,7 +123,7 @@ class ForegroundSession:
             except Exception:
                 _LOG.exception("session observer failed")
 
-    async def run_turn(
+    def run_turn(
         self,
         user_text: UserContent,
         *,
@@ -121,8 +131,21 @@ class ForegroundSession:
         on_delta: Callable[[str], None] | None = None,
         event: Event | None = None,
         turn_id: str | None = None,
+    ) -> Coroutine[Any, Any, str]:
+        """Accept direct input durably before AG-UI schedules the coroutine or starts streaming."""
+        turn_id = event.event_id if event else turn_id or uuid4().hex
+        if self.bus and not event:
+            self.bus.accept(UserMessageEvent(event_id=turn_id, text=user_text))
+        return self._run_accepted(user_text, on_message, on_delta, event, turn_id)
+
+    async def _run_accepted(
+        self,
+        user_text: UserContent,
+        on_message: MessageListener | None,
+        on_delta: Callable[[str], None] | None,
+        event: Event | None,
+        turn_id: str,
     ) -> str:
-        """Deltas are transient. The message listener still sees each complete, persisted message."""
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
         if event is not None and not isinstance(event, UserMessageEvent):
             user_message["name"] = "agent_event"
@@ -131,16 +154,29 @@ class ForegroundSession:
         self._active_task = asyncio.current_task()
         result = None
         try:
-            result = await self._execute_turn(user_message, on_message, on_delta, isinstance(event, ScheduledTaskEvent))
+            self._owner = self.bus.checkpoint(turn_id) if self.bus else None
+            with self._owner.activate() if self._owner else nullcontext():
+                result = await self._execute_turn(user_message, on_message, on_delta, event)
+            if self.bus and not event:
+                await self.bus.mark_processed(turn_id)
             return result
+        except asyncio.CancelledError:
+            if self.bus and self._owner and self._owner.data.get("stopped"):
+                await self.bus.mark_interrupted(turn_id)
+            raise
+        except Exception:
+            if self.bus and not event:
+                await self.bus.mark_failed(turn_id)
+            raise
         finally:
+            self._owner = None
             self._active_task = None
             self._active_turn_id = None
             self._turn_lock.release()
             self._notify_change()
             if self.on_finish:
                 try:
-                    self.on_finish(event, event.event_id if event else turn_id or "", result)
+                    self.on_finish(event, turn_id, result)
                 except Exception:
                     _LOG.exception("turn observer failed")
 
@@ -149,13 +185,13 @@ class ForegroundSession:
         user_message: dict[str, Any],
         on_message: MessageListener | None,
         on_delta: Callable[[str], None] | None,
-        scheduled: bool,
+        event: Event | None,
     ) -> str:
         proactive = user_message.get("name") == "agent_event"
         system_prompt = self.harness.instructions(
             foreground=True,
             proactive=proactive,
-            scheduled=scheduled,
+            scheduled=isinstance(event, ScheduledTaskEvent),
             can_dispatch=self.can_dispatch,
         )
         if self.scheduler:
@@ -163,11 +199,48 @@ class ForegroundSession:
             system_prompt += f"\n\nScheduler time: {now.isoformat()} ({now.tzinfo})."
 
         history = self.history.load()
+        owner = self._owner
+        started = False
+        if owner and "offset" in owner.data:
+            state = owner.data
+            started = state.get("started", False) or len(history) > state["offset"]
+            if started:
+                self.history.interrupt(None)
+                history = self.history.load()
+            if state.get("stopped") or state.get("denied"):
+                return ""
+            if history and history[-1]["role"] == "assistant" and not history[-1].get("tool_calls") and started:
+                # The final reply reached history before the event acknowledgement.
+                return history[-1].get("content", "")
+            if state.get("approval") and (not self._approval_gate or not await self._approval_gate.resume(owner)):
+                return ""
+            if self.workers:
+                children = [j for j in await self.workers.list_jobs() if j.payload.get("parent") == owner.owner]
+                if children:
+                    calls = next((m.get("tool_calls") for m in reversed(history) if m["role"] == "assistant"), None)
+                    dispatched = {j.payload.get("dispatch_id") for j in children}
+                    if calls and all(
+                        c["function"]["name"] == "dispatch_worker" and c["id"] in dispatched for c in calls
+                    ):
+                        # The worker owns execution and worker_completed owns the follow-up.
+                        return ""
+                    system_prompt += " Do not repeat delegated work. Worker IDs and states: " + str(
+                        [(j.job_id, j.status) for j in children]
+                    )
+
+        if owner and owner.data.get("resuming"):
+            system_prompt += "\n" + owner.instructions()
         prior = model_history(history)
-        current = user_message["content"]
-        if isinstance(current, list):
-            current = model_history([user_message])[0].parts[0].content
-        history = self.history.append(user_message)
+        current = None
+        if not started:
+            current = user_message["content"]
+            if isinstance(current, list):
+                current = model_history([user_message])[0].parts[0].content
+            if owner:
+                owner.save(offset=len(history))
+            history = self.history.append(user_message)
+            if owner:
+                owner.save(started=True)
         self._notify_change()
         pending: dict[str, None] = {}
 
@@ -210,7 +283,8 @@ class ForegroundSession:
                         pending.pop(part.tool_call_id, None)
                         record(ModelRequest(parts=[part]))
 
-        hooks = approval_hooks(response_received, process_history=refresh)
+        denied = isinstance(event, WorkerCompletedEvent) and event.denied
+        hooks = approval_hooks(response_received, denied=denied, process_history=refresh)
         try:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(

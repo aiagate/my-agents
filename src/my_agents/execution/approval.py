@@ -3,7 +3,10 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 from uuid import uuid4
 
+from my_agents import recovery
 from my_agents.events.models import ApprovalRequestEvent, ApprovalResponseEvent
+
+from .models import CuaAction
 
 
 class ApprovalAction(Protocol):
@@ -24,6 +27,7 @@ class ApprovalGate:
         self.publish = publish
         self._on_request = on_request
         self.on_change: Callable[[], None] | None = None
+        self._owners: dict[str, recovery.Checkpoint] = {}
         self._pending: dict[str, tuple[asyncio.Future[bool], ApprovalRequestEvent]] = {}
 
     def pending_requests(self) -> list[ApprovalRequestEvent]:
@@ -38,6 +42,9 @@ class ApprovalGate:
             action_summary=action.prompt,
             reason=str(action.metadata.get("reason", "")),
         )
+        if owner := recovery.current.get():
+            owner.save(approval=event.model_dump())
+            self._owners[request_id] = owner
         self._pending[request_id] = (future, event)
         try:
             await self.publish(event)
@@ -45,19 +52,32 @@ class ApprovalGate:
                 await self._on_request(event)
             return await future
         finally:
+            self._owners.pop(request_id, None)
             self._pending.pop(request_id, None)
             if self.on_change is not None:
                 self.on_change()
 
     async def respond(self, request_id: str, approved: bool) -> bool:
+        resolved = self.resolve(request_id, approved)
         await self.publish(ApprovalResponseEvent(request_id=request_id, approved=approved))
-        return self.resolve(request_id, approved)
+        return resolved
 
     def resolve(self, request_id: str, approved: bool) -> bool:
         entry = self._pending.get(request_id)
         if entry is None or entry[0].done():
             return False
+        if owner := self._owners.get(request_id):
+            owner.save(approval=None, denied=not approved, decision=entry[1].action_summary)
         entry[0].set_result(approved)
+        return True
+
+    async def resume(self, owner: recovery.Checkpoint) -> bool:
+        if owner.data.get("denied"):
+            return False
+        if pending := owner.data.get("approval"):
+            return await self.request(
+                CuaAction(pending["task_id"], pending["action_summary"], {"reason": pending["reason"]})
+            )
         return True
 
     def cancel_all(self) -> None:

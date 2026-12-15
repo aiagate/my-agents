@@ -173,6 +173,7 @@ async def test_finished_events_are_not_redelivered_on_restart(tmp_path: Path) ->
     restored = EventBus(db_path)
     await restored.start()
     try:
+        assert await asyncio.wait_for(restored.next_event(), 1) == in_progress
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(restored.next_event(), 0.05)
     finally:
@@ -180,7 +181,7 @@ async def test_finished_events_are_not_redelivered_on_restart(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_stopping_consumer_interrupts_inflight_delivery(bus: EventBus, tmp_path: Path) -> None:
+async def test_stopping_consumer_preserves_inflight_delivery(bus: EventBus, tmp_path: Path) -> None:
     entered = asyncio.Event()
 
     async def block(event: Event) -> None:
@@ -198,4 +199,4 @@ async def test_stopping_consumer_interrupts_inflight_delivery(bus: EventBus, tmp
 
     with sqlite3.connect(tmp_path / "data" / "bus.db") as conn:
         row = conn.execute("SELECT status FROM events WHERE event_id=?", (event.event_id,)).fetchone()
-    assert row == ("interrupted",)
+    assert row == ("in_progress",)

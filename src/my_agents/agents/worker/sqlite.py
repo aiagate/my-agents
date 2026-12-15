@@ -7,6 +7,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from my_agents import recovery
+from my_agents.events.models import WorkerCompletedEvent
+
 from .jobs import JobRecord, JobStatus
 
 _SCHEMA = """
@@ -38,29 +41,31 @@ class SQLiteJobStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA)
-        # Jobs this instance is running right now, so a repeated start() leaves them alone.
+        self._conn.executescript(_SCHEMA + recovery.SCHEMA)
+
         self._running_jobs: set[str] = set()
 
+    def checkpoint(self, job_id: str) -> recovery.Checkpoint:
+        return recovery.Checkpoint(self._conn, "job:" + job_id)
+
     async def start(self) -> None:
-        with self._lock:
-            self._fail_orphaned_jobs()
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT job_id FROM jobs WHERE status='running' AND kind NOT IN ('general','cua')"
+            )
+            for (job_id,) in rows:
+                if job_id not in self._running_jobs:
+                    self._conn.execute(
+                        "UPDATE jobs SET status='failed', result_summary=?, updated_at=? WHERE job_id=?",
+                        (_ORPHANED_SUMMARY, _utc_now(), job_id),
+                    )
 
-    def _fail_orphaned_jobs(self) -> None:
-        """Record jobs left 'running' by a dead process as interrupted.
-
-        Their worker task died with the process, so they are never resumed; the job
-        keeps the failure instead of looking busy forever. Jobs this instance running
-        (a second start() in the same process) are not touched.
-        """
-        with self._conn:
-            for (job_id,) in self._conn.execute("SELECT job_id FROM jobs WHERE status='running'"):
-                if job_id in self._running_jobs:
-                    continue
-                self._conn.execute(
-                    "UPDATE jobs SET status='failed', result_summary=?, updated_at=? WHERE job_id=?",
-                    (_ORPHANED_SUMMARY, _utc_now(), job_id),
-                )
+    def unpublished(self) -> list[WorkerCompletedEvent]:
+        rows = self._conn.execute(
+            "SELECT json_extract(state, '$.completion') FROM checkpoints "
+            "WHERE owner LIKE 'job:%' AND json_extract(state, '$.completion') IS NOT NULL"
+        )
+        return [WorkerCompletedEvent.model_validate_json(raw) for (raw,) in rows]
 
     async def create_job(
         self, job_id: str, kind: str, payload: dict[str, Any] | None = None, status: JobStatus = "queued"

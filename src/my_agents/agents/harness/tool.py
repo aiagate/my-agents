@@ -64,10 +64,9 @@ def approval_tools(gate) -> FunctionToolset:
     return tools
 
 
-def approval_hooks(on_response=None, **hooks) -> Hooks:
+def approval_hooks(on_response=None, *, denied=False, **hooks) -> Hooks:
     """One guard per sequential run, including calls batched before the approval request."""
     outstanding = 0
-    denied = False
 
     async def response_received(ctx, *, request_context, response):
         nonlocal outstanding

@@ -14,7 +14,7 @@ class _Event(BaseModel):
 
 
 class UserMessageEvent(_Event):
-    text: str
+    text: str | list[dict[str, Any]]
     event_type: Literal["user_message"] = "user_message"
 
 
@@ -24,6 +24,7 @@ class WorkerCompletedEvent(_Event):
     status: str
     summary: str
     inbox_path: str = ""
+    denied: bool = False
     event_type: Literal["worker_completed"] = "worker_completed"
 
 

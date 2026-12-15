@@ -455,3 +455,28 @@ async def test_desktop_capture_session_rejected(mocker):
     with pytest.raises(RuntimeError, match="browser task failed"):
         await browser(CuaAction("job", "task"))
     assert [name for name, _ in driver.calls] == ["start_session", "end_session"]
+
+
+@pytest.mark.anyio
+async def test_restart_observes_fresh_tab_with_only_safe_progress(store):
+    driver = MCPToolset(_transport("/unused"), tools=[Tool(name="browser_click", input_schema={"type": "object"})])
+    tab = _tab(driver)
+    tab.url = "https://example.org/form?fixture-private=1#fixture-private"
+    owner = store.checkpoint("job")
+    with owner.activate():
+        with pytest.raises(asyncio.CancelledError):
+            await tab.invoke(AsyncMock(side_effect=asyncio.CancelledError), "browser_click", {"ref": "fixture-private"})
+
+    restored = store.checkpoint("job")
+    assert restored.data["browser"] == ["https://example.org/form", "browser_click", "outcome unknown"]
+    restored.save(resuming=True)
+
+    def respond(messages, info):
+        assert "verify the outcome" in info.instructions
+        assert "fresh tab" in info.instructions
+        assert "fixture-private" not in str(messages)
+        assert "outcome unknown" in str(messages)
+        return ModelResponse(parts=[TextPart("check receipts")])
+
+    with restored.activate():
+        assert await _tab(driver).interact("check", FunctionModel(respond)) == "check receipts"
