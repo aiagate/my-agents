@@ -158,11 +158,9 @@ class BackgroundWorkerManager:
         ) -> dict:
             """Start a worker. Only cua accepts metadata and requires a timeout. General defaults to no deadline.
 
-            Use cua for live browsing in dedicated persistent Chrome. Describe the goal and any relevant starting
-            URL or page context. The browser agent chooses actions, re-observes pages and decides when the task is
-            done. Normal browsing and investigation are free; sending data, changing pages and sharing screenshots
-            require user approval. Never include secrets or approve your own actions. Allow time for approvals and
-            stop after a denial."""
+            Use cua for live browsing in dedicated persistent Chrome. Describe the goal and relevant page context.
+            CUA handles its own approvals for consequential actions. Routine browsing, form preparation and screenshots
+            are delegated. Never include secrets or retry a denial."""
             try:
                 job = await self.submit(kind, prompt, timeout_sec=timeout_sec, metadata=metadata)
             except ValueError as exc:

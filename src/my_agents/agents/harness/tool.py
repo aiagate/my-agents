@@ -22,10 +22,8 @@ def execution_tools(sandbox: BashExecutor, runner: CuaRunner | None) -> Function
         async def run_cua(ctx: RunContext, prompt: NonEmpty, timeout_sec: Timeout, metadata: dict | None = None) -> str:
             """Use dedicated persistent Chrome. Prefer dispatch_worker(kind="cua") when available.
 
-            Describe the goal and any relevant starting URL or page context. The browser agent chooses actions,
-            re-observes pages and decides when the task is done. Normal browsing and investigation are free;
-            sending data, changing pages and sharing screenshots require user approval. Never include secrets
-            or approve your own actions. Allow time for approvals and stop after a denial."""
+            Describe the goal and relevant page context. CUA handles its own approvals for consequential actions.
+            Browsing, form preparation and screenshots are delegated. Never include secrets or retry a denial."""
             try:
                 return (await runner.run(ctx.run_id or uuid4().hex, prompt, metadata, timeout_sec=timeout_sec)).output
             except PermissionError as exc:
@@ -38,7 +36,8 @@ def approval_tools(gate) -> FunctionToolset:
     tools = FunctionToolset(
         instructions=(
             "Call request_approval before destructive, external or confirmation-required actions. "
-            "Wait for approval before proceeding."
+            "Wait for approval before proceeding. For run_cua and dispatch_worker(kind='cua'), let the browser "
+            "agent request any necessary approval directly, without asking first."
         )
     )
 

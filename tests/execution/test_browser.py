@@ -178,47 +178,21 @@ async def test_read_actions_are_free_and_navigation_is_anywhere():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("url", ["https://example.org/logout", "https://example.org/?action=delete", "/delete/1"])
-async def test_change_like_navigation_requires_approval(url):
+async def test_model_requested_approval_is_scoped_to_job_and_hides_query():
     tab = _tab(AsyncMock())
-    url = url if url.startswith("https://") else f"https://example.org{url}"
-    call = AsyncMock(return_value={"status": "ok", "url": url})
-    await tab.invoke(call, "browser_navigate", {"url": url})
-    tab.gate.request.assert_awaited_once()
-    assert url in tab.gate.request.await_args.args[0].prompt
+    tab.url = "https://example.org/form?private=1"
+    assert await tab.request_approval("Send message", "To Alice")
+    request = tab.gate.request.await_args.args[0]
+    assert request.task_id == "job"
+    assert request.prompt == "https://example.org/form\nSend message"
+    assert request.metadata == {"reason": "To Alice"}
 
 
 @pytest.mark.anyio
-async def test_declined_change_like_navigation_never_reaches_driver():
-    gate = AsyncMock()
-    gate.request.return_value = False
-    tab = _tab(AsyncMock(), gate)
-    call = AsyncMock()
+async def test_missing_gate_stops_requested_action():
+    tab = _Tab(AsyncMock(), "job", None, set(), 8000)
     with pytest.raises(Declined):
-        await tab.invoke(call, "browser_navigate", {"url": "https://example.org/logout"})
-    call.assert_not_awaited()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("name", "args"),
-    [
-        ("browser_click", {"ref": "p1:0"}),
-        ("browser_type", {"ref": "p1:0", "text": "DEMO"}),
-        ("browser_select", {"ref": "p1:0", "label": "Blue"}),
-        ("browser_pointer", {"ref": "p1:0", "action": "drag", "to_x": 1, "to_y": 2}),
-    ],
-)
-async def test_mutations_require_approval_and_denial_never_calls_driver(name, args):
-    gate = AsyncMock()
-    gate.request.return_value = False
-    tab = _tab(AsyncMock(), gate)
-    tab.refs = {"p1:0": {"ref": "p1:0", "role": "button", "name": "Go", "actions": ["click", "type", "pointer"]}}
-    call = AsyncMock()
-    with pytest.raises(Declined):
-        await tab.invoke(call, name, args)
-    call.assert_not_awaited()
-    gate.request.assert_awaited_once()
+        await tab.request_approval("Send message")
 
 
 @pytest.mark.anyio
@@ -246,57 +220,19 @@ async def test_repeated_actions_have_no_scope_counts_or_literal_limits():
     ]
     for name, args in actions:
         assert await tab.invoke(call, name, args) == {"status": "ok"}
-    assert tab.gate.request.await_count == 8
-    summaries = [c.args[0].prompt for c in tab.gate.request.await_args_list]
-    assert any("FIRST" in summary for summary in summaries)
-    assert any("Green" in summary for summary in summaries)
+    tab.gate.request.assert_not_awaited()
 
 
 @pytest.mark.anyio
-async def test_action_does_not_require_all_elements_to_match():
+async def test_actions_use_dedicated_tab_without_extra_snapshot():
     tab = _tab(AsyncMock())
-    tab.url = "https://example.org/"
-    tab.refs = {"p1:0": {"ref": "p1:0", "role": "button", "name": "Go", "actions": ["click", "pointer"]}}
-    calls = []
-
-    async def call(name, args):
-        calls.append((name, args))
-        if name == "get_browser_state":
-            return {
-                "page": {"url": "https://example.org/", "title": "Fixture"},
-                "tab_id": "tab",
-                "target_id": "target",
-                "refs": [
-                    {"ref": "p2:0", "role": "link", "name": "Back", "actions": ["click"]},
-                    {"ref": "p2:1", "role": "button", "name": "Go", "actions": ["click", "pointer"]},
-                ],
-                "content_refs": [],
-            }
-        return {"status": "ok"}
-
-    assert await tab.invoke(call, "browser_click", {"ref": "p1:0"}) == {"status": "ok"}
-    assert [name for name, _ in calls] == ["get_browser_state", "browser_click"]
-    assert calls[1][1]["ref"] == "p2:1"
-    assert calls[1][1]["delivery_mode"] == "background"
-    assert calls[1][1]["input_route"] == "dom_event"
-    assert calls[1][1]["target_id"] == "target" and calls[1][1]["tab_id"] == "tab"
-
-
-@pytest.mark.anyio
-async def test_action_aborts_if_page_transitions_during_approval():
-    tab = _tab(AsyncMock())
-    tab.url = "https://example.org/a"
-    tab.refs = {"p1:0": {"ref": "p1:0", "role": "button", "name": "Go", "actions": ["click", "pointer"]}}
-    calls = []
-
-    async def call(name, args):
-        calls.append((name, args))
-        return _state("Go", url="https://example.org/b")
-
-    with pytest.raises(ModelRetry, match="changed while waiting"):
-        await tab.invoke(call, "browser_click", {"ref": "p1:0"})
-    assert [name for name, _ in calls] == ["get_browser_state"]
-    tab.gate.request.assert_awaited_once()
+    call = AsyncMock(return_value={"status": "ok"})
+    await tab.invoke(call, "browser_click", {"ref": "p1:0"})
+    call.assert_awaited_once_with(
+        "browser_click",
+        {"ref": "p1:0", "session": tab.session, **tab.ids, "delivery_mode": "background", "input_route": "dom_event"},
+    )
+    tab.gate.request.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -362,7 +298,7 @@ async def test_agent_decides_completion_and_research_result_is_not_filtered(mock
     tab = _tab(driver)
 
     def respond(messages, info):
-        assert {t.name for t in info.function_tools} == {"get_browser_state", "browser_click"}
+        assert {t.name for t in info.function_tools} == {"get_browser_state", "browser_click", "request_approval"}
         history = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
         if not history:
             return ModelResponse(parts=[ToolCallPart("get_browser_state", {})])
@@ -383,7 +319,7 @@ async def test_driver_failure_is_safe_retry():
 
 
 @pytest.mark.anyio
-async def test_screenshot_requires_approval_and_hides_form_values():
+async def test_delegated_screenshot_hides_form_values_in_snapshot():
     tab = _tab(AsyncMock())
     tab.url = "https://example.org/form?private=1"
     image = BinaryImage(data=b"dummy", media_type="image/png")
@@ -400,10 +336,7 @@ async def test_screenshot_requires_approval_and_hides_form_values():
     result = await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
     assert result.content == [image]
     assert "dummy-input" not in str(result.return_value)
-    gate_request = tab.gate.request.await_args.args[0]
-    assert "画像" in gate_request.prompt and "入力内容" in gate_request.prompt
-    assert "dummy-input" not in gate_request.prompt and "private=1" not in gate_request.prompt
-    tab.gate.request.assert_awaited_once()
+    tab.gate.request.assert_not_awaited()
     captures = [args for name, args in calls if args.get("include_screenshot")]
     assert len(captures) == 1
     assert captures[0] == {
@@ -415,26 +348,7 @@ async def test_screenshot_requires_approval_and_hides_form_values():
 
 
 @pytest.mark.anyio
-async def test_screenshot_declined_stops_without_capture(mocker):
-    gate = AsyncMock()
-    gate.request.return_value = False
-    tab = _tab(AsyncMock(), gate)
-    call = AsyncMock(return_value=_state("Send"))
-
-    async def run(action, model, gate):
-        return await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
-
-    browser = Browser("/unused", AgentTestModel(), set(), 8000)
-    mocker.patch.object(browser, "_run", side_effect=run)
-    result = await browser(CuaAction("job", "capture"), gate)
-    assert "stopped by user" in result.output
-    gate.request.assert_awaited_once()
-    assert all(not c.args[1].get("include_screenshot") for c in call.await_args_list)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("stage", ["approval", "capture"])
-async def test_screenshot_page_change_discarded(stage):
+async def test_screenshot_page_change_discarded():
     tab = _tab(AsyncMock())
     image = BinaryImage(data=b"dummy", media_type="image/png")
     calls = []
@@ -444,12 +358,12 @@ async def test_screenshot_page_change_discarded(stage):
         if args.get("include_screenshot"):
             return [image]
         snapshots = sum(not item.get("include_screenshot") for item in calls)
-        changed = (stage == "approval" and snapshots >= 2) or (stage == "capture" and snapshots >= 3)
+        changed = snapshots >= 2
         return _state("Send", url="https://example.org/b" if changed else "https://example.org/a")
 
     with pytest.raises(ModelRetry, match="page changed"):
         await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
-    assert sum(bool(item.get("include_screenshot")) for item in calls) == int(stage == "capture")
+    assert sum(bool(item.get("include_screenshot")) for item in calls) == 1
 
 
 @pytest.mark.anyio

@@ -87,6 +87,7 @@ def _client(tmp_path: Path, binary: str, url: str):
             "browser_type",
             "browser_select",
             "browser_pointer",
+            "request_approval",
         }
         for tool in info.function_tools:
             assert not {"session", "pid", "tab_id", "target_id"}.intersection(tool.parameters_json_schema["properties"])
@@ -114,6 +115,8 @@ def _client(tmp_path: Path, binary: str, url: str):
             return call("browser_type", ref=names["Your message"], text="DEMO")
         if "browser_select" not in done:
             return call("browser_select", ref=names["Color"], label="Blue")
+        if not any(p.tool_name == "request_approval" for p in history):
+            return call("request_approval", action="Send demo form", detail="DEMO Blue")
         if "browser_click" not in done:
             return call("browser_click", ref=names["Go now!"])
         return call("get_browser_state")
@@ -135,7 +138,7 @@ def _job(client: TestClient, url: str, deny: str | None = None):
     job_id = response.json()["job_id"]
     deadline = time.monotonic() + 30
     seen = []
-    expected = ["browser_type", "browser_select", "browser_click", "画像"]
+    expected = ["Send demo form"]
     while time.monotonic() < deadline:
         if pending := client.get("/api/approvals").json():
             (request,) = pending
@@ -152,12 +155,12 @@ def _job(client: TestClient, url: str, deny: str | None = None):
         if job["status"] in ("failed", "completed"):
             assert job["status"] == "completed", job["result_summary"]
             if deny is None:
-                assert len(seen) == 4
+                assert len(seen) == 1
                 assert "Done DEMO Blue" in job["result_summary"]
                 assert "test@example.org" in job["result_summary"]
                 assert "abcdefghijklmnopqrstuvwxyz" in job["result_summary"]
             else:
-                assert len(seen) == 3
+                assert len(seen) == 1
                 assert "stopped by user" in job["result_summary"]
             return job
         time.sleep(0.05)
@@ -182,7 +185,7 @@ def test_isolated_browser(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("my_agents.execution.browser._PROFILE", profile)
     with _serve(FORM) as url:
         with _client(tmp_path, os.environ["TEST_CUA_DRIVER_BIN"], url) as client:
-            for deny in (None, "browser_click"):
+            for deny in (None, "Send demo form"):
                 calls.clear()
                 job = _job(client, url, deny)
                 assert calls[-1][0] == "end_session"
