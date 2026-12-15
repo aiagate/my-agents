@@ -107,10 +107,16 @@ class ForegroundSession:
         self._turn_lock = asyncio.Lock()
         self._active_turn_id: str | None = None
         self._active_task: asyncio.Task | None = None
+        self._heartbeat_hidden = False
 
     def snapshot(self) -> ConversationSnapshot:
         pending = self._approval_gate.pending_requests() if self._approval_gate is not None else ()
-        return ConversationSnapshot(self._turn_lock.locked(), self._active_turn_id, tuple(pending))
+        hidden = self._heartbeat_hidden
+        return ConversationSnapshot(
+            not hidden and self._turn_lock.locked(),
+            None if hidden else self._active_turn_id,
+            tuple(pending),
+        )
 
     def visible_messages(self):
         for index, entry in enumerate(self.history.load()):
@@ -139,6 +145,11 @@ class ForegroundSession:
                 self.on_change()
             except Exception:
                 _LOG.exception("session observer failed")
+
+    def _reveal_heartbeat(self) -> None:
+        if self._heartbeat_hidden:
+            self._heartbeat_hidden = False
+            self._notify_change()
 
     def run_turn(
         self,
@@ -176,12 +187,12 @@ class ForegroundSession:
         await self._turn_lock.acquire()
         self._active_turn_id = turn_id
         self._active_task = asyncio.current_task()
+        self._heartbeat_hidden = heartbeat
         result: str | None = None
-        changed = False
         try:
             self._owner = self.bus.checkpoint(turn_id) if self.bus else None
             with self._owner.activate() if self._owner else nullcontext():
-                result, changed = await self._execute_turn(user_message, on_message, on_delta, event)
+                result = await self._execute_turn(user_message, on_message, on_delta, event)
             if self.bus and not event:
                 await self.bus.mark_processed(turn_id)
             return result
@@ -194,13 +205,15 @@ class ForegroundSession:
                 await self.bus.mark_failed(turn_id)
             raise
         finally:
+            heartbeat_revealed = not self._heartbeat_hidden
+            self._heartbeat_hidden = False
             self._owner = None
             self._active_task = None
             self._active_turn_id = None
             self._turn_lock.release()
-            if not heartbeat or changed:
+            if not heartbeat or heartbeat_revealed:
                 self._notify_change()
-            if self.on_finish and (not heartbeat or (changed and result is not None)):
+            if self.on_finish and (not heartbeat or heartbeat_revealed or result is None):
                 try:
                     self.on_finish(event, turn_id, result)
                 except Exception:
@@ -212,7 +225,7 @@ class ForegroundSession:
         on_message: MessageListener | None,
         on_delta: Callable[[str], None] | None,
         event: Event | None,
-    ) -> tuple[str, bool]:
+    ) -> str:
         heartbeat = isinstance(event, HeartbeatEvent)
         proactive = user_message.get("name") in {"agent_event", "worker_failure"}
         system_prompt = self.harness.instructions(
@@ -241,12 +254,12 @@ class ForegroundSession:
                 self.history.interrupt(None)
                 history = self.history.load()
             if state.get("stopped") or state.get("denied"):
-                return "", False
+                return ""
             if history and history[-1]["role"] == "assistant" and not history[-1].get("tool_calls") and started:
                 # The final reply reached history before the event acknowledgement.
-                return history[-1].get("content", ""), True
+                return history[-1].get("content", "")
             if state.get("approval") and (not self._approval_gate or not await self._approval_gate.resume(owner)):
-                return "", False
+                return ""
             if self.workers:
                 children = [j for j in await self.workers.list_jobs() if j.payload.get("parent") == owner.owner]
                 if children:
@@ -256,7 +269,7 @@ class ForegroundSession:
                         c["function"]["name"] == "dispatch_worker" and c["id"] in dispatched for c in calls
                     ):
                         # The worker owns execution and worker_completed owns the follow-up.
-                        return "", True
+                        return ""
                     system_prompt += " Do not repeat delegated work. Worker IDs and states: " + str(
                         [(j.job_id, j.status) for j in children]
                     )
@@ -268,8 +281,9 @@ class ForegroundSession:
         # A quiet heartbeat must leave no chat history behind. Keep its trigger and
         # transcript in memory and commit them only once the model acts or reports.
         committed = not heartbeat or started
+        if heartbeat and committed:
+            self._reveal_heartbeat()
         buffered: list[dict[str, Any]] = []
-        changed = False
         if not started:
             current = user_message["content"]
             if isinstance(current, list):
@@ -282,28 +296,27 @@ class ForegroundSession:
                 history = self.history.append(user_message)
                 if owner:
                     owner.save(started=True)
-                changed = True
         if not heartbeat:
             self._notify_change()
         pending: dict[str, None] = {}
 
         def commit() -> None:
-            nonlocal committed, changed
+            nonlocal committed
             if committed:
                 return
             if owner:
-                owner.save(offset=len(history), started=True)
+                owner.save(offset=len(history))
             if buffered:
                 entries = list(buffered)
                 buffered.clear()
                 self.history.append(*entries)
                 history.extend(entries)
-                changed = True
+            if owner:
+                owner.save(started=True)
             committed = True
-            self._notify_change()
+            self._reveal_heartbeat()
 
         def record(message):
-            nonlocal changed
             for item in AGUIAdapter.dump_messages([message]):
                 # AG-UI stores the original thinking field and provider in encrypted_value.
                 exclude = {"id"} if item.role == "reasoning" else {"id", "encrypted_value"}
@@ -313,7 +326,6 @@ class ForegroundSession:
                     continue
                 self.history.append(entry)
                 history.append(entry)
-                changed = True
                 self._notify_change()
                 if on_message and item.role != "reasoning":
                     on_message(entry)
@@ -367,10 +379,10 @@ class ForegroundSession:
                 )
             if heartbeat:
                 if not committed:
-                    return "", False
+                    return ""
                 if not result.output.strip() or result.output.strip() == HEARTBEAT_SILENT:
-                    return "", changed
-            return result.output, changed
+                    return ""
+            return result.output
         finally:
             if pending and committed:
                 self.history.interrupt(list(pending))

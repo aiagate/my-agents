@@ -84,12 +84,14 @@ class EventBus:
             if finished:
                 self._conn.execute("DELETE FROM checkpoints WHERE owner=?", ("turn:" + event_id,))
                 self._conn.execute("DELETE FROM events WHERE event_id=? AND event_type='direct'", (event_id,))
-                # Heartbeat triggers are only needed for crash recovery. Keeping every
-                # periodic check would grow the event table without retaining chat history.
-                self._conn.execute(
-                    "DELETE FROM events WHERE event_id=? AND event_type IN ('heartbeat','heartbeat_alert')",
-                    (event_id,),
-                )
+                if status == "processed":
+                    # Heartbeat triggers are only needed for crash recovery. Keeping every
+                    # successful periodic check would grow the event table without retaining
+                    # chat history; failures stay recorded for the error notification path.
+                    self._conn.execute(
+                        "DELETE FROM events WHERE event_id=? AND event_type IN ('heartbeat','heartbeat_alert')",
+                        (event_id,),
+                    )
                 self._enqueued_ids.discard(event_id)
 
     async def mark_in_progress(self, event_id: str) -> None:

@@ -209,6 +209,9 @@ async def test_turn_notifications_by_source_and_outcome(settings):
                 call("error", "failed"),
                 call("error", "stopped"),
             ]
+            notify.reset_mock()
+            session.on_finish(heartbeat, heartbeat.event_id, "")
+            notify.assert_not_called()
 
 
 @pytest.mark.anyio

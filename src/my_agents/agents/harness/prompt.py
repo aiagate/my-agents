@@ -75,13 +75,14 @@ def build_system_prompt(
                 "This is a periodic heartbeat, not a user message. Review the current scheduler time, the "
                 "conversation so far, and any unfinished work. Act with the available tools only when there is "
                 "useful work you can complete now, or dispatch a worker for longer work. Tell the user only about "
-                "something worth their attention under the proactive preferences. Do not ask the user a question, "
-                "repeat completed work, or disturb a conversation in progress."
+                "something worth their attention under the proactive preferences; ask only when an approval or "
+                "missing information is required. Do not repeat completed work or disturb a conversation in progress."
             )
             if can_dispatch:
                 lines.append("Check list_workers before delegating work that may already be running.")
             lines.append(
-                f"If there is nothing useful to do or report, call no tools and reply with exactly {HEARTBEAT_SILENT}."
+                "If the check and any tool research produce nothing worth doing or reporting, call no further "
+                f"tools and reply with exactly {HEARTBEAT_SILENT}; tool use alone does not require a report."
             )
         elif proactive:
             lines.append(

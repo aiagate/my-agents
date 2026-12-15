@@ -450,6 +450,100 @@ async def test_heartbeat_silent_check_leaves_history_chat_and_push_untouched(
 
 
 @pytest.mark.anyio
+async def test_heartbeat_quiet_check_hides_its_internal_busy_state(tmp_path: Path, bus: EventBus) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowModel(ScriptedModel):
+        async def answer(self, messages, info):
+            entered.set()
+            await release.wait()
+            return await super().answer(messages, info)
+
+    session = _session(tmp_path, bus, SlowModel([reply(HEARTBEAT_SILENT)]))
+    changes = []
+    session.on_change = lambda: changes.append(True)
+    task = asyncio.create_task(session.handle_event(HeartbeatEvent()))
+    await asyncio.wait_for(entered.wait(), 1)
+
+    assert session.snapshot().busy is False
+    assert session.snapshot().active_turn_id is None
+    assert changes == []
+
+    release.set()
+    assert await task == ""
+    assert session.snapshot().busy is False
+    assert changes == []
+
+
+@pytest.mark.anyio
+async def test_heartbeat_failure_keeps_the_error_notification_path(tmp_path: Path, bus: EventBus) -> None:
+    session = _session(tmp_path, bus, ScriptedModel([RuntimeError("llm down")]))
+    finished = []
+    session.on_finish = lambda *args: finished.append(args)
+    event = HeartbeatEvent()
+
+    with pytest.raises(RuntimeError, match="llm down"):
+        await session.handle_event(event)
+
+    assert finished == [(event, event.event_id, None)]
+    assert session.snapshot().busy is False
+
+
+@pytest.mark.anyio
+async def test_heartbeat_action_reveals_busy_state_and_clears_it(tmp_path: Path, bus: EventBus) -> None:
+    command = tool_call("check", "execute_bash", {"command": "date", "timeout_sec": 5})
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PauseAfterTool(ScriptedModel):
+        async def answer(self, messages, info):
+            if len(self.calls) == 1:
+                entered.set()
+                await release.wait()
+            return await super().answer(messages, info)
+
+    llm = PauseAfterTool([reply("", (command,)), reply("done")])
+    session = _session(tmp_path, bus, llm, sandbox=FakeSandbox())
+    event = HeartbeatEvent()
+    task = asyncio.create_task(session.handle_event(event))
+    await asyncio.wait_for(entered.wait(), 1)
+
+    snapshot = session.snapshot()
+    assert snapshot.busy is True
+    assert snapshot.active_turn_id == event.event_id
+    assert session.history.load()[0]["name"] == "agent_event"
+
+    release.set()
+    assert await task == "done"
+    assert session.snapshot().busy is False
+    assert session.history.load()[-1] == {"role": "assistant", "content": "done"}
+
+
+@pytest.mark.anyio
+async def test_heartbeat_publishes_approvals_after_it_starts_acting(tmp_path: Path, bus: EventBus) -> None:
+    ask = tool_call("ask", "request_approval", {"action": "send report"})
+    session = _session(
+        tmp_path,
+        bus,
+        ScriptedModel([reply("", (ask,)), reply("prepared")]),
+        gate=ApprovalGate(bus.publish),
+    )
+    event = HeartbeatEvent()
+    task = asyncio.create_task(session.handle_event(event))
+    async with asyncio.timeout(2):
+        while not session.snapshot().approvals:
+            await asyncio.sleep(0.01)
+
+    snapshot = session.snapshot()
+    assert snapshot.busy is True
+    assert snapshot.active_turn_id == event.event_id
+    assert [request.action_summary for request in snapshot.approvals] == ["send report"]
+
+    assert session.resolve_approval(snapshot.approvals[0].request_id, True)
+    assert await task == "prepared"
+    assert session.snapshot().busy is False
+
+
+@pytest.mark.anyio
 async def test_heartbeat_acts_with_tools_and_reports_only_when_useful(tmp_path: Path, bus: EventBus) -> None:
     command = tool_call("check", "execute_bash", {"command": "date", "timeout_sec": 5})
     llm = ScriptedModel([reply("", (command,)), reply("The time zone changed.")])
@@ -472,6 +566,25 @@ async def test_heartbeat_acts_with_tools_and_reports_only_when_useful(tmp_path: 
     assert history[2]["role"] == "tool" and history[2]["tool_call_id"] == "check"
     assert history[-1] == {"role": "assistant", "content": "The time zone changed."}
     assert finished == [(event, event.event_id, "The time zone changed.")]
+
+
+@pytest.mark.anyio
+async def test_heartbeat_can_end_quietly_after_tool_research(tmp_path: Path, bus: EventBus) -> None:
+    command = tool_call("check", "execute_bash", {"command": "date", "timeout_sec": 5})
+    llm = ScriptedModel([reply("", (command,)), reply(HEARTBEAT_SILENT)])
+    sandbox = FakeSandbox()
+    session = _session(tmp_path, bus, llm, sandbox=sandbox)
+    finished = []
+    session.on_finish = lambda *args: finished.append(args)
+    event = HeartbeatEvent()
+
+    assert await session.handle_event(event) == ""
+
+    assert sandbox.commands == ["date"]
+    assert finished == [(event, event.event_id, "")]
+    history = session.history.load()
+    assert history[-1]["role"] == "tool"
+    assert all(HEARTBEAT_SILENT not in str(entry.get("content", "")) for entry in history)
 
 
 @pytest.mark.anyio

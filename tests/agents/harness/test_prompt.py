@@ -158,3 +158,6 @@ def test_heartbeat_prompt_explains_quiet_checks_and_proactive_preferences(tmp_pa
     assert "background event" not in prompt
     assert "## Proactive preferences\nOnly urgent updates" in prompt
     assert "Check list_workers before delegating work" in prompt
+    assert "Do not ask the user a question" not in prompt
+    assert "approval or missing information" in prompt
+    assert "tool use alone does not require a report" in prompt

@@ -203,12 +203,16 @@ async def test_stopping_consumer_preserves_inflight_delivery(bus: EventBus, tmp_
 
 
 @pytest.mark.anyio
-async def test_finished_heartbeat_trigger_is_not_retained(bus: EventBus, tmp_path: Path) -> None:
+async def test_heartbeat_trigger_is_cleaned_only_after_success(bus: EventBus, tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "bus.db"
-    event = HeartbeatEvent()
+    processed, failed = HeartbeatEvent(), HeartbeatEvent()
 
-    await bus.publish(event)
-    await bus.mark_processed(event.event_id)
+    for event in (processed, failed):
+        await bus.publish(event)
+    await bus.mark_processed(processed.event_id)
+    await bus.mark_in_progress(failed.event_id)
+    await bus.mark_failed(failed.event_id)
 
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT 1 FROM events WHERE event_id=?", (event.event_id,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM events WHERE event_id=?", (processed.event_id,)).fetchone() is None
+        assert conn.execute("SELECT status FROM events WHERE event_id=?", (failed.event_id,)).fetchone() == ("failed",)
