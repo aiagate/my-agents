@@ -1,6 +1,7 @@
 """Event bus: unified events, asyncio queue and SQLite persistence."""
 
-from my_agents.bus.events import (
+from my_agents.bus.store import EventBus
+from my_agents.events import (
     ApprovalRequestEvent,
     ApprovalResponseEvent,
     Event,
@@ -12,7 +13,6 @@ from my_agents.bus.events import (
     deserialize_event,
     serialize_event,
 )
-from my_agents.bus.store import EventBus, JobRecord, JobStatus
 
 __all__ = [
     "ApprovalRequestEvent",
@@ -20,8 +20,6 @@ __all__ = [
     "Event",
     "EventBus",
     "HeartbeatEvent",
-    "JobRecord",
-    "JobStatus",
     "McpNotificationEvent",
     "ScheduledTaskEvent",
     "UserMessageEvent",

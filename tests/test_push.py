@@ -94,13 +94,13 @@ async def test_expired_device_removed_and_failure_isolated(settings):
 async def test_approval_and_worker_notifications_exclude_content(settings):
     import asyncio
 
-    from my_agents.sandbox.models import CuaAction
+    from my_agents.execution import CuaAction
 
     app = create_app(settings, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         state = app.state
         with patch("my_agents.push.Push.notify") as notify:
-            job = await state.bus.create_job("job", "research", {"prompt": "private"})
+            job = await state.workers.jobs.create_job("job", "research", {"prompt": "private"})
             state.workers.on_status(job, "running")
             notify.assert_not_called()
             state.workers.on_status(job, "completed")

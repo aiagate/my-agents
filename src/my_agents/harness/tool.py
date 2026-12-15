@@ -1,18 +1,14 @@
 """Tools shared by conversation and worker agents."""
 
-from typing import Annotated
 from uuid import uuid4
 
-from pydantic import Field
 from pydantic_ai import FunctionToolset, RunContext
 
-from my_agents.sandbox import BashSandbox, CuaRunner
-
-Timeout = Annotated[int, Field(strict=True, gt=0)]
-NonEmpty = Annotated[str, Field(pattern=r"\S")]
+from my_agents.execution import BashExecutor, CuaAction, CuaRunner
+from my_agents.validation import NonEmpty, Timeout
 
 
-def execution_tools(sandbox: BashSandbox, runner: CuaRunner | None) -> FunctionToolset:
+def execution_tools(sandbox: BashExecutor, runner: CuaRunner | None) -> FunctionToolset:
     tools = FunctionToolset()
 
     @tools.tool_plain
@@ -29,5 +25,22 @@ def execution_tools(sandbox: BashSandbox, runner: CuaRunner | None) -> FunctionT
                 return (await runner.run(ctx.run_id or uuid4().hex, prompt, metadata, timeout_sec=timeout_sec)).output
             except PermissionError as exc:
                 return f"PermissionError: {exc}"
+
+    return tools
+
+
+def approval_tools(gate) -> FunctionToolset:
+    tools = FunctionToolset(
+        instructions=(
+            "Call request_approval before destructive, external or confirmation-required actions. "
+            "Wait for approval before proceeding."
+        )
+    )
+
+    @tools.tool
+    async def request_approval(ctx: RunContext, action: NonEmpty, detail: str = "") -> dict:
+        """Ask the user to approve an action before executing it."""
+        approved = await gate.request(CuaAction(ctx.run_id or "foreground", action, {"reason": detail}))
+        return {"approved": approved}
 
     return tools

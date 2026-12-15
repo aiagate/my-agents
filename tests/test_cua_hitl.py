@@ -7,8 +7,9 @@ from typing import Any
 
 import pytest
 
+from my_agents.approval import ApprovalGate
 from my_agents.bus import ApprovalRequestEvent, EventBus
-from my_agents.sandbox import ApprovalGate, CuaResult, CuaRunner
+from my_agents.execution import CuaResult, CuaRunner
 
 
 @pytest.fixture
@@ -98,7 +99,7 @@ async def test_block_policy_raises_before_backend() -> None:
 
 @pytest.mark.anyio
 async def test_metadata_allow_cannot_skip_the_gate(bus: EventBus) -> None:
-    gate = ApprovalGate(bus)
+    gate = ApprovalGate(bus.publish)
     runner = CuaRunner(gate=gate, auto_approve=False)
 
     task = asyncio.create_task(runner.run("task-1", "click", metadata={"approval": "allow"}, timeout_sec=5))
@@ -111,7 +112,7 @@ async def test_metadata_allow_cannot_skip_the_gate(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_gate_approval_runs_backend(bus: EventBus) -> None:
-    gate = ApprovalGate(bus)
+    gate = ApprovalGate(bus.publish)
     runner = CuaRunner(gate=gate)
 
     task = asyncio.create_task(runner.run("task-1", "click", timeout_sec=5))
@@ -125,7 +126,7 @@ async def test_gate_approval_runs_backend(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_gate_denial_raises(bus: EventBus) -> None:
-    gate = ApprovalGate(bus)
+    gate = ApprovalGate(bus.publish)
     runner = CuaRunner(gate=gate)
 
     task = asyncio.create_task(runner.run("task-1", "click", timeout_sec=5))
@@ -139,7 +140,7 @@ async def test_gate_denial_raises(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_cancel_all_denies_pending_requests(bus: EventBus) -> None:
-    gate = ApprovalGate(bus)
+    gate = ApprovalGate(bus.publish)
     runner = CuaRunner(gate=gate)
 
     task = asyncio.create_task(runner.run("task-1", "click", timeout_sec=5))
@@ -159,7 +160,7 @@ async def test_on_request_callback_receives_event(bus: EventBus) -> None:
         received.append(event)
         gate.resolve(event.request_id, True)
 
-    gate = ApprovalGate(bus, on_request=on_request)
+    gate = ApprovalGate(bus.publish, on_request=on_request)
     runner = CuaRunner(gate=gate)
 
     result = await runner.run("task-1", "click", timeout_sec=5)
@@ -171,7 +172,7 @@ async def test_on_request_callback_receives_event(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_timeout_includes_approval_and_clears_pending_request(bus: EventBus) -> None:
-    gate = ApprovalGate(bus)
+    gate = ApprovalGate(bus.publish)
     task = asyncio.create_task(CuaRunner(gate).run("task-1", "click", timeout_sec=1))
     request = await _wait_for_pending(gate)
     with pytest.raises(TimeoutError):

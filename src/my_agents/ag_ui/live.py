@@ -8,9 +8,8 @@ from uuid import uuid4
 from ag_ui import core
 from ag_ui.encoder import EventEncoder
 
-from my_agents.bus import ApprovalRequestEvent, JobRecord
-from my_agents.harness import HistoryError
-from my_agents.sessions import ForegroundSession
+from my_agents.conversation import ForegroundSession, HistoryError
+from my_agents.events import ApprovalRequestEvent
 
 
 def interrupt(event: ApprovalRequestEvent) -> core.Interrupt:
@@ -29,9 +28,7 @@ def interrupt(event: ApprovalRequestEvent) -> core.Interrupt:
 
 def messages(session: ForegroundSession) -> list[dict[str, Any]]:
     result = []
-    for index, entry in enumerate(session.history.load()):
-        if entry["role"] not in {"user", "assistant", "tool"} or entry.get("name") == "agent_event":
-            continue
+    for index, entry in session.visible_messages():
         content = entry.get("content") or ""
         message = {
             "id": f"history-{index}",
@@ -54,8 +51,6 @@ class LiveSession:
         self.workers: dict[str, str] = {}
         self.listeners: set[asyncio.Queue[core.BaseEvent | None]] = set()
         session.on_change = self.changed
-        if session.approval_gate is not None:
-            session.approval_gate.on_change = self.changed
 
     def changed(self, event: core.BaseEvent | None = None) -> None:
         # Enqueue only invalidations, never a backlog of potentially large attachments.
@@ -70,26 +65,26 @@ class LiveSession:
             else:
                 queue.put_nowait(event)
 
-    def worker_status(self, job: JobRecord, status: str) -> None:
+    def worker_status(self, job_id: str, kind: str, status: str) -> None:
         if status == "running":
-            self.workers[job.job_id] = job.kind
-            self.changed(core.SubagentStartedEvent(subagent_run_id=job.job_id, name=job.kind))
-        elif self.workers.pop(job.job_id, None) is not None:
+            self.workers[job_id] = kind
+            self.changed(core.SubagentStartedEvent(subagent_run_id=job_id, name=kind))
+        elif self.workers.pop(job_id, None) is not None:
             if status == "completed":
-                self.changed(core.SubagentFinishedEvent(subagent_run_id=job.job_id))
+                self.changed(core.SubagentFinishedEvent(subagent_run_id=job_id))
             else:
-                self.changed(core.SubagentErrorEvent(subagent_run_id=job.job_id, message=status))
+                self.changed(core.SubagentErrorEvent(subagent_run_id=job_id, message=status))
 
     def state(self) -> core.StateSnapshotEvent:
-        gate = self.session.approval_gate
+        state = self.session.snapshot()
         return core.StateSnapshotEvent(
             snapshot={
-                "busy": self.session.turn_lock.locked(),
-                "activeTurnId": self.session.active_turn_id,
+                "busy": state.busy,
+                "activeTurnId": state.active_turn_id,
                 "lastOutcome": self.last_outcome,
                 "interrupts": [
                     interrupt(event).model_dump(mode="json", by_alias=True, exclude_none=True)
-                    for event in (gate.pending_requests() if gate is not None else [])
+                    for event in state.approvals
                 ],
                 "subagents": [{"id": key, "name": name} for key, name in self.workers.items()],
             }

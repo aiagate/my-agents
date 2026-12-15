@@ -9,21 +9,17 @@ the index belong to the consolidation batch.
 import os
 import stat
 import tempfile
-from enum import StrEnum
 from pathlib import Path
 
-MEMORY_INDEX_NAME = "MEMORY.md"
-INBOX_DIR = "00_inbox"
-HANDOFF_DIR = "01_handoffs"
-MEMORY_DIR = "10_memory"
-ARCHIVE_DIR = "99_archive"
-MEMORY_SUBDIRS = ("decisions", "rules", "mistakes", "daily", "people", "groups")
-LAYOUT_DIRS = (
-    INBOX_DIR,
-    HANDOFF_DIR,
-    MEMORY_DIR,
-    *(f"{MEMORY_DIR}/{name}" for name in MEMORY_SUBDIRS),
+from .policy import (
     ARCHIVE_DIR,
+    HANDOFF_DIR,
+    INBOX_DIR,
+    LAYOUT_DIRS,
+    MEMORY_DIR,
+    MEMORY_INDEX_NAME,
+    MEMORY_SUBDIRS,
+    VaultRole,
 )
 
 _FOREGROUND_NOTES = ("SOUL.md", "IDENTITY.md", "AGENTS.md", "USER.md", MEMORY_INDEX_NAME)
@@ -39,7 +35,6 @@ _PROMPT_TEMPLATES = {
     ),
 }
 
-_SESSION_WRITE_DIRS = (INBOX_DIR, HANDOFF_DIR)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 __all__ = [
@@ -67,11 +62,6 @@ def prompt_note_names(*, foreground: bool, proactive: bool = False) -> tuple[str
     if not foreground:
         return ("AGENTS.md", "TOOLS.md")
     return (*_FOREGROUND_NOTES, "PROACTIVE_PREFERENCES.md") if proactive else _FOREGROUND_NOTES
-
-
-class VaultRole(StrEnum):
-    SESSION = "session"
-    CONSOLIDATION = "consolidation"
 
 
 class Vault:
@@ -128,7 +118,7 @@ class Vault:
 
     def write_memory_index(self, content: str) -> Path:
         """Replace ``MEMORY.md`` atomically. Consolidation only."""
-        self._require_role("write the memory index")
+        self._role.require_consolidation("write the memory index")
         return self._atomic_write(self._root / MEMORY_INDEX_NAME, content)
 
     def read_note(self, rel_path: str | Path) -> str:
@@ -140,17 +130,12 @@ class Vault:
         path = self._resolve(rel_path)
         if path == self._root:
             raise ValueError("note path must not be the vault root")
-        if (
-            self._role is VaultRole.SESSION
-            and path != self._root / "USER.md"
-            and self._top_area(path) not in _SESSION_WRITE_DIRS
-        ):
-            raise PermissionError(f"session writes are limited to {', '.join(_SESSION_WRITE_DIRS)}, USER.md")
+        self._role.require_write(path.relative_to(self._root))
         return self._atomic_write(path, content)
 
     def create_memory_note(self, rel_path: str | Path, content: str) -> Path:
         """Create a new long-term note without overwriting one. Consolidation only."""
-        self._require_role("create memory notes")
+        self._role.require_consolidation("create memory notes")
         path = self._resolve(rel_path)
         if self._top_area(path) != MEMORY_DIR:
             raise ValueError(f"memory notes must live under {MEMORY_DIR}")
@@ -159,7 +144,7 @@ class Vault:
 
     def archive_note(self, rel_path: str | Path) -> Path:
         """Move a top-level ``00_inbox`` note to the archive. Consolidation only."""
-        self._require_role("archive inbox notes")
+        self._role.require_consolidation("archive inbox notes")
         path = self._resolve(rel_path)
         if path.parent != self._root / INBOX_DIR or self._top_area(path) != INBOX_DIR:
             raise ValueError(f"only notes directly in {INBOX_DIR} can be archived")
@@ -181,8 +166,7 @@ class Vault:
     def delete_note(self, rel_path: str | Path) -> None:
         """Delete a note from an agent-writable area if it exists."""
         path = self._resolve(rel_path)
-        if self._role is VaultRole.SESSION and self._top_area(path) not in _SESSION_WRITE_DIRS:
-            raise PermissionError(f"session deletes are limited to {', '.join(_SESSION_WRITE_DIRS)}")
+        self._role.require_delete(path.relative_to(self._root))
         path.unlink(missing_ok=True)
 
     def list_notes(self, subdir: str = "") -> list[Path]:
@@ -198,10 +182,6 @@ class Vault:
                 current / name for name in filenames if name.endswith(".md") and not current.joinpath(name).is_symlink()
             )
         return sorted((path.relative_to(self._root) for path in files), key=lambda path: path.as_posix())
-
-    def _require_role(self, action: str) -> None:
-        if self._role is not VaultRole.CONSOLIDATION:
-            raise PermissionError(f"{action} requires the consolidation role")
 
     def _top_area(self, path: Path) -> str:
         relative = path.relative_to(self._root)

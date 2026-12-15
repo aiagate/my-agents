@@ -2,25 +2,18 @@
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 
-from my_agents.bus import EventBus, McpNotificationEvent
+from my_agents.events import McpNotificationEvent
 
 
-def _build_event(
-    source: Any, event_name: Any, summary: Any, data: Any
-) -> McpNotificationEvent:
+def _build_event(source: Any, event_name: Any, summary: Any, data: Any) -> McpNotificationEvent:
     """Assemble an event from loosely-shaped input, filling in defaults."""
-    resolved_source = (
-        source.strip() if isinstance(source, str) and source.strip() else "mcp"
-    )
-    resolved_name = (
-        event_name.strip()
-        if isinstance(event_name, str) and event_name.strip()
-        else "notification"
-    )
+    resolved_source = source.strip() if isinstance(source, str) and source.strip() else "mcp"
+    resolved_name = event_name.strip() if isinstance(event_name, str) and event_name.strip() else "notification"
     if isinstance(summary, str) and summary.strip():
         resolved_summary = summary.strip()
     else:
@@ -40,8 +33,8 @@ def _build_event(
 
 
 class MCPEventsReceiver:
-    def __init__(self, bus: EventBus) -> None:
-        self._bus = bus
+    def __init__(self, publish: Callable[[McpNotificationEvent], Awaitable[None]]) -> None:
+        self._publish = publish
 
     async def receive_webhook(self, payload: dict[str, Any]) -> McpNotificationEvent:
         """Turn a webhook JSON body into an event and publish it."""
@@ -54,7 +47,7 @@ class MCPEventsReceiver:
             payload.get("summary", payload.get("message")),
             data,
         )
-        await self._bus.publish(event)
+        await self._publish(event)
         return event
 
     async def consume_sse_stream(
@@ -82,9 +75,7 @@ class MCPEventsReceiver:
                 if not data_lines:
                     event_name = ""
                     return False
-                await self._publish_sse_event(
-                    source, event_name, "\n".join(data_lines)
-                )
+                await self._publish_sse_event(source, event_name, "\n".join(data_lines))
                 event_name = ""
                 data_lines = []
                 return True
@@ -104,8 +95,7 @@ class MCPEventsReceiver:
                 if response.status_code >= 400:
                     body = await response.aread()
                     raise RuntimeError(
-                        f"MCP SSE stream returned HTTP {response.status_code}: "
-                        f"{body.decode('utf-8', 'replace')}"
+                        f"MCP SSE stream returned HTTP {response.status_code}: {body.decode('utf-8', 'replace')}"
                     )
                 async for line in response.aiter_lines():
                     if await handle_line(line):
@@ -128,9 +118,7 @@ class MCPEventsReceiver:
                 await client.aclose()
         return count
 
-    async def _publish_sse_event(
-        self, source: str, sse_event: str, raw_data: str
-    ) -> McpNotificationEvent:
+    async def _publish_sse_event(self, source: str, sse_event: str, raw_data: str) -> McpNotificationEvent:
         try:
             data = json.loads(raw_data)
         except ValueError as exc:
@@ -143,5 +131,5 @@ class MCPEventsReceiver:
             data.get("summary"),
             data.get("data", data.get("payload", {})),
         )
-        await self._bus.publish(event)
+        await self._publish(event)
         return event

@@ -11,9 +11,8 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
-from my_agents.bus import ApprovalRequestEvent
-from my_agents.harness import HistoryError
-from my_agents.sessions import ForegroundSession
+from my_agents.conversation import ForegroundSession, HistoryError
+from my_agents.events import ApprovalRequestEvent
 
 from .live import LiveSession, interrupt, messages
 from .media import validate_content
@@ -104,7 +103,7 @@ class AgUIService:
 
     def approval_requested(self, event: ApprovalRequestEvent) -> None:
         self.live.changed()
-        turn = self.turns.get(self.session.active_turn_id or "")
+        turn = self.turns.get(self.session.snapshot().active_turn_id or "")
         if turn is not None and event.task_id == turn.id:
             self.paused[event.request_id] = turn
             turn.emit(interrupt(event))
@@ -112,11 +111,8 @@ class AgUIService:
             turn.output = None
 
     async def stop(self, turn_id: str) -> Response:
-        turn = self.turns.get(turn_id)
-        if turn is None or self.session.active_turn_id != turn_id:
+        if turn_id not in self.turns or not await self.session.stop_turn(turn_id):
             return JSONResponse({"code": "stale_turn"}, status_code=409)
-        turn.task.cancel()
-        await asyncio.gather(turn.task, return_exceptions=True)
         return Response(status_code=204)
 
     def _forget(self, turn: _Turn) -> None:
@@ -181,8 +177,7 @@ class AgUIService:
         else:
             return JSONResponse({"code": "invalid_decision"}, status_code=422)
         # Resolve immediately, outside the turn lock held by the waiting tool.
-        gate = self.session.approval_gate
-        if gate is None or not gate.resolve(entry.interrupt_id, approved):
+        if not self.session.resolve_approval(entry.interrupt_id, approved):
             return JSONResponse({"code": "stale_interrupt"}, status_code=409)
         turn = self.paused.pop(entry.interrupt_id, None)
         return _sse(self._stream(run.run_id, None, turn))

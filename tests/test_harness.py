@@ -5,12 +5,12 @@ from pathlib import Path
 import pytest
 
 from my_agents.config import Settings
-from my_agents.harness import (
+from my_agents.conversation.history import (
     HistoryError,
     HistoryStore,
-    build_system_prompt,
     model_history,
 )
+from my_agents.harness import build_system_prompt
 from my_agents.harness.prompt import resolve_agent_paths
 
 

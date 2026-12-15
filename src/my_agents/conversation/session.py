@@ -2,9 +2,10 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol
 
-from pydantic_ai import Agent, FunctionToolset, RunContext, UsageLimits
+from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import (
     FunctionToolResultEvent,
@@ -17,7 +18,8 @@ from pydantic_ai.messages import (
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
-from my_agents.bus import (
+from my_agents.events import (
+    ApprovalRequestEvent,
     ApprovalResponseEvent,
     Event,
     HeartbeatEvent,
@@ -26,16 +28,12 @@ from my_agents.bus import (
     UserMessageEvent,
     WorkerCompletedEvent,
 )
-from my_agents.harness import (
-    HistoryError,
-    build_system_prompt,
-    model_history,
-)
-from my_agents.harness.prompt import resolve_agent_paths
-from my_agents.harness.tool import NonEmpty, execution_tools
-from my_agents.sandbox import CuaAction
+from my_agents.harness import AgentHarness
+from my_agents.harness.tool import approval_tools
+from my_agents.scheduling import AgentScheduler
+from my_agents.worker.manager import BackgroundWorkerManager
 
-from .scheduler import AgentScheduler
+from .history import HistoryError, model_history
 
 _LOG = logging.getLogger(__name__)
 
@@ -43,58 +41,70 @@ type UserContent = str | list[dict[str, Any]]
 type MessageListener = Callable[[dict[str, Any]], None]
 
 
-def _approval_tools(gate) -> FunctionToolset:
-    tools = FunctionToolset(
-        instructions=(
-            "Call request_approval before destructive, external or confirmation-required actions. "
-            "Wait for approval before proceeding."
-        )
-    )
+class History(Protocol):
+    def load(self) -> list[dict[str, Any]]: ...
+    def append(self, *new_messages: dict[str, Any]) -> list[dict[str, Any]]: ...
+    def interrupt(self, pending: list[str]) -> None: ...
 
-    @tools.tool
-    async def request_approval(ctx: RunContext, action: NonEmpty, detail: str = "") -> dict:
-        """Ask the user to approve an action before executing it."""
-        approved = await gate.request(CuaAction(ctx.run_id or "foreground", action, {"reason": detail}))
-        return {"approved": approved}
 
-    return tools
+@dataclass(frozen=True, slots=True)
+class ConversationSnapshot:
+    busy: bool
+    active_turn_id: str | None
+    approvals: tuple[ApprovalRequestEvent, ...]
 
 
 class ForegroundSession:
     def __init__(
         self,
-        settings,
-        bus,
+        harness: AgentHarness,
         llm,
-        bash_sandbox,
-        vault,
-        history,
+        history: History,
         *,
         toolsets: tuple[AbstractToolset, ...] = (),
-        worker_manager=None,
+        worker_manager: BackgroundWorkerManager | None = None,
         approval_gate=None,
         scheduler: AgentScheduler | None = None,
     ):
-        self.settings, self.bus = settings, bus
-        self.bash_sandbox = bash_sandbox
-        self.vault, self.history = vault, history
+        self.harness, self.history = harness, history
         self.can_dispatch = worker_manager is not None
-        shared = [execution_tools(bash_sandbox, worker_manager.cua_runner if worker_manager else None)]
+        shared = [harness.tools()]
         if worker_manager is not None:
             shared.append(worker_manager.toolset())
         if approval_gate is not None:
-            shared.append(_approval_tools(approval_gate))
+            shared.append(approval_tools(approval_gate))
         self.agent = Agent(llm, toolsets=shared)
         self.chat_tools = list(toolsets)
         if scheduler:
             self.chat_tools.append(scheduler.toolset())
         self.scheduler = scheduler
-        self.approval_gate = approval_gate
+        self._approval_gate = approval_gate
+        if approval_gate is not None:
+            approval_gate.on_change = self._notify_change
         self.on_change: Callable[[], None] | None = None
-        self._consumer = None
-        self._handlers = set()
-        self.turn_lock = asyncio.Lock()
-        self.active_turn_id: str | None = None
+        self._turn_lock = asyncio.Lock()
+        self._active_turn_id: str | None = None
+        self._active_task: asyncio.Task | None = None
+
+    def snapshot(self) -> ConversationSnapshot:
+        pending = self._approval_gate.pending_requests() if self._approval_gate is not None else ()
+        return ConversationSnapshot(self._turn_lock.locked(), self._active_turn_id, tuple(pending))
+
+    def visible_messages(self):
+        for index, entry in enumerate(self.history.load()):
+            if entry["role"] in {"user", "assistant", "tool"} and entry.get("name") != "agent_event":
+                yield index, entry
+
+    def resolve_approval(self, request_id: str, approved: bool) -> bool:
+        return self._approval_gate is not None and self._approval_gate.resolve(request_id, approved)
+
+    async def stop_turn(self, turn_id: str) -> bool:
+        task = self._active_task
+        if task is None or self._active_turn_id != turn_id:
+            return False
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return True
 
     def _notify_change(self) -> None:
         if self.on_change is not None:
@@ -117,13 +127,15 @@ class ForegroundSession:
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
         if synthetic:
             user_message["name"] = "agent_event"
-        await self.turn_lock.acquire()
-        self.active_turn_id = turn_id
+        await self._turn_lock.acquire()
+        self._active_turn_id = turn_id
+        self._active_task = asyncio.current_task()
         try:
             return await self._execute_turn(user_message, on_message, on_delta, scheduled)
         finally:
-            self.active_turn_id = None
-            self.turn_lock.release()
+            self._active_task = None
+            self._active_turn_id = None
+            self._turn_lock.release()
             self._notify_change()
 
     async def _execute_turn(
@@ -133,14 +145,9 @@ class ForegroundSession:
         on_delta: Callable[[str], None] | None,
         scheduled: bool,
     ) -> str:
-        # Re-read every turn so model or batch edits reach this live session.
-        # The live sandbox decides which paths the model sees, not settings alone.
-        workspace_path, vault_path = resolve_agent_paths(self.bash_sandbox, self.settings)
         proactive = user_message.get("name") == "agent_event"
-        system_prompt = build_system_prompt(
-            workspace_path,
-            vault_path,
-            notes=self.vault.read_prompt_notes(foreground=True, proactive=proactive),
+        system_prompt = self.harness.instructions(
+            foreground=True,
             proactive=proactive,
             scheduled=scheduled,
             can_dispatch=self.can_dispatch,
@@ -219,7 +226,7 @@ class ForegroundSession:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(
                     current,
-                    run_id=self.active_turn_id,
+                    run_id=self._active_turn_id,
                     usage_limits=UsageLimits(request_limit=None),
                     message_history=prior,
                     instructions=system_prompt,
@@ -235,8 +242,7 @@ class ForegroundSession:
     async def handle_event(self, event: Event) -> str | None:
         match event:
             case ApprovalResponseEvent():
-                if self.approval_gate is not None:
-                    self.approval_gate.resolve(event.request_id, event.approved)
+                self.resolve_approval(event.request_id, event.approved)
                 return None
             case UserMessageEvent():
                 return await self.run_turn(event.text)
@@ -250,34 +256,3 @@ class ForegroundSession:
             case _:
                 return None
         return await self.run_turn(text, synthetic=True, scheduled=isinstance(event, ScheduledTaskEvent))
-
-    async def _process(self, event):
-        try:
-            await self.bus.mark_in_progress(event.event_id)
-            await self.handle_event(event)
-        except asyncio.CancelledError:
-            await self.bus.mark_interrupted(event.event_id)
-            raise
-        except Exception:
-            await self.bus.mark_failed(event.event_id)
-        else:
-            await self.bus.mark_processed(event.event_id)
-
-    async def _consume(self):
-        while True:
-            event = await self.bus.next_event()
-            task = asyncio.Task(self._process(event), loop=asyncio.get_running_loop(), eager_start=True)
-            self._handlers.add(task)
-            task.add_done_callback(self._handlers.discard)
-
-    async def start(self) -> None:
-        if self._consumer is None:
-            self._consumer = asyncio.create_task(self._consume())
-
-    async def stop(self) -> None:
-        if self._consumer is not None:
-            tasks = [self._consumer, *self._handlers]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self._consumer = None

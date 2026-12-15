@@ -22,8 +22,7 @@ from time import monotonic
 from typing import Any
 
 from my_agents.config import Settings
-
-from .models import BashResult
+from my_agents.execution.models import BashResult
 
 _DEFAULT_IMAGE = "python:3.13-slim"
 _VAULT_MOUNTS: tuple[tuple[str, str, str], ...] = (

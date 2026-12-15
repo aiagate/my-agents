@@ -12,6 +12,7 @@ from models import call as tool_call
 from pydantic_ai import FunctionToolset, ModelResponse
 from pydantic_ai.models.function import FunctionModel
 
+from my_agents.approval import ApprovalGate
 from my_agents.bus import (
     ApprovalResponseEvent,
     EventBus,
@@ -21,11 +22,14 @@ from my_agents.bus import (
     UserMessageEvent,
     WorkerCompletedEvent,
 )
+from my_agents.bus.consumer import EventConsumer
 from my_agents.config import Settings
-from my_agents.harness import HistoryStore
+from my_agents.conversation import ForegroundSession, HistoryStore
+from my_agents.execution import BashResult
+from my_agents.harness import AgentHarness
 from my_agents.memory import Vault
-from my_agents.sandbox import ApprovalGate, BashResult
-from my_agents.sessions import BackgroundWorkerManager, ForegroundSession
+from my_agents.worker.manager import BackgroundWorkerManager
+from my_agents.worker.sqlite import SQLiteJobStore
 
 
 @pytest.fixture
@@ -65,11 +69,8 @@ class FakeGate:
 def _session(tmp_path: Path, bus: EventBus, llm, *, sandbox=None, registry=None, gate=None, worker_manager=None):
     settings = _settings(tmp_path)
     return ForegroundSession(
-        settings,
-        bus,
+        AgentHarness(settings, sandbox or FakeSandbox(), Vault(tmp_path / "vault")),
         llm,
-        sandbox or FakeSandbox(),
-        Vault(tmp_path / "vault"),
         HistoryStore(tmp_path / "history.json"),
         toolsets=(registry,) if registry else (),
         worker_manager=worker_manager,
@@ -122,10 +123,11 @@ def _seed_prompt_notes(vault: Vault) -> None:
 async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_path: Path, bus: EventBus, event) -> None:
     llm = ScriptedModel([reply("ok", ())] * 3)
     session = _session(tmp_path, bus, llm)
-    _seed_prompt_notes(session.vault)
+    vault = Vault(tmp_path / "vault")
+    _seed_prompt_notes(vault)
 
     await session.run_turn("agent_event")
-    (session.vault.root / "SOUL.md").write_text("updated-persona", encoding="utf-8")
+    (vault.root / "SOUL.md").write_text("updated-persona", encoding="utf-8")
     await session.handle_event(event)
     await session.handle_event(UserMessageEvent(text="hello"))
 
@@ -143,7 +145,9 @@ async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_path: Path, bus: EventBus) -> None:
+async def test_delegation_keeps_chat_available_and_worker_context_scoped(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
     class WorkerLLM(ScriptedModel):
@@ -155,7 +159,9 @@ async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_pat
     vault = Vault(tmp_path / "vault")
     _seed_prompt_notes(vault)
     worker = WorkerLLM([reply("found", ())])
-    manager = BackgroundWorkerManager(bus, _settings(tmp_path), worker, FakeSandbox(), vault=vault)
+    manager = BackgroundWorkerManager(
+        bus.publish, AgentHarness(_settings(tmp_path), FakeSandbox(), vault), worker, jobs=store
+    )
     dispatch = tool_call("lookup", "dispatch_worker", {"kind": "general", "prompt": "check notes"})
     llm = ScriptedModel([reply("", (dispatch,)), reply("checking", ()), reply("still here", ())])
     session = _session(tmp_path, bus, llm, worker_manager=manager)
@@ -179,7 +185,7 @@ async def test_delegation_keeps_chat_available_and_worker_context_scoped(tmp_pat
 
 
 @pytest.mark.anyio
-async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: EventBus) -> None:
+async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
     sandbox = FakeSandbox()
     registry = FunctionToolset()
     custom_calls = []
@@ -190,7 +196,7 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
         return {"echo": value}
 
     worker_manager = BackgroundWorkerManager(
-        bus, _settings(tmp_path), ScriptedModel([reply("final")]), FakeSandbox(), cua_runner=None
+        bus.publish, AgentHarness(_settings(tmp_path), FakeSandbox()), ScriptedModel([reply("final")]), jobs=store
     )
     llm = ScriptedModel(
         [
@@ -218,6 +224,7 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
     dispatched = json.loads(tool_messages[2]["content"])
     assert dispatched["status"] == "queued"
     assert dispatched["job_id"]
+    await worker_manager.stop()
 
 
 @pytest.mark.anyio
@@ -251,13 +258,14 @@ async def test_consumer_marks_processed_on_success(tmp_path: Path, bus: EventBus
     llm = ScriptedModel([reply(content="consumed", tool_calls=())])
     session = _session(tmp_path, bus, llm)
 
-    await session.start()
+    consumer = EventConsumer(bus, session.handle_event)
+    await consumer.start()
     try:
         event = UserMessageEvent(text="from queue")
         await bus.publish(event)
         await _wait_status(tmp_path / "bus.db", event.event_id, "processed")
     finally:
-        await session.stop()
+        await consumer.stop()
 
     assert session.history.load()[-1] == {"role": "assistant", "content": "consumed"}
 
@@ -266,13 +274,14 @@ async def test_consumer_marks_processed_on_success(tmp_path: Path, bus: EventBus
 async def test_consumer_marks_failed_on_error(tmp_path: Path, bus: EventBus) -> None:
     session = _session(tmp_path, bus, ScriptedModel([RuntimeError("llm down")]))
 
-    await session.start()
+    consumer = EventConsumer(bus, session.handle_event)
+    await consumer.start()
     try:
         event = UserMessageEvent(text="explode")
         await bus.publish(event)
         await _wait_status(tmp_path / "bus.db", event.event_id, "failed")
     finally:
-        await session.stop()
+        await consumer.stop()
 
 
 def _approval_batch() -> ModelResponse:
@@ -293,7 +302,7 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
     async def notify(event):
         requested.set()
 
-    gate = ApprovalGate(bus, on_request=notify)
+    gate = ApprovalGate(bus.publish, on_request=notify)
     llm = ScriptedModel([_approval_batch(), reply("first", ()), reply("second", ())])
     sandbox = FakeSandbox()
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
@@ -321,18 +330,23 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
 
 @pytest.mark.anyio
 async def test_cancel_approval_releases_gate_and_turn(tmp_path: Path, bus: EventBus) -> None:
-    gate = ApprovalGate(bus)
+    gate = ApprovalGate(bus.publish)
     sandbox = FakeSandbox()
     llm = ScriptedModel([_approval_batch(), reply("ok", ())])
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
     started = asyncio.Event()
     async with asyncio.timeout(3):
-        task = asyncio.create_task(session.run_turn("ask", on_message=lambda _: started.set()))
+        task = asyncio.create_task(session.run_turn("ask", turn_id="active", on_message=lambda _: started.set()))
         await started.wait()
         while not gate.pending_requests():
             await asyncio.sleep(0)
-        assert gate.pending_requests()
-        task.cancel()
+        snapshot = session.snapshot()
+        assert snapshot.busy and snapshot.active_turn_id == "active"
+        assert snapshot.approvals == tuple(gate.pending_requests())
+        assert not await session.stop_turn("stale")
+        assert await session.stop_turn("active")
+        assert not session.snapshot().busy
+        assert session.snapshot().approvals == ()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert gate.pending_requests() == []
@@ -357,7 +371,7 @@ async def test_malformed_approval_blocks_earlier_action_and_retry(tmp_path: Path
     invalid = tool_call("ask", "request_approval", {"action": ""})
     llm = ScriptedModel([reply("", (bash, invalid)), reply("", (bash,)), reply("ok", ())])
     sandbox = FakeSandbox()
-    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=ApprovalGate(bus))
+    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=ApprovalGate(bus.publish))
     with pytest.raises(PermissionError):
         await session.run_turn("ask")
     assert not sandbox.commands
@@ -377,7 +391,7 @@ async def test_multimodal_input_and_transient_deltas(tmp_path: Path, bus: EventB
         assert len(session.history.load()) == 1
 
     session = _session(tmp_path, bus, FunctionModel(stream_function=stream))
-    session.on_change = lambda: snapshots.append((session.turn_lock.locked(), len(session.history.load())))
+    session.on_change = lambda: snapshots.append((session.snapshot().busy, len(session.history.load())))
     await session.run_turn(content, on_delta=received.append, on_message=received.append)
     assert received == ["this ", "image", {"role": "assistant", "content": "this image"}]
     assert snapshots == [(True, 1), (True, 2), (False, 2)]
@@ -402,7 +416,7 @@ async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, b
         await task
     assert deltas == ["partial"]
     assert session.history.load() == [{"role": "user", "content": "question"}]
-    assert not session.turn_lock.locked()
+    assert not session.snapshot().busy
 
 
 @pytest.mark.anyio

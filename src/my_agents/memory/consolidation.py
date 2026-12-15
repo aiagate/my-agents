@@ -19,10 +19,10 @@ from typing import Any
 
 import yaml
 
-from my_agents.memory.vault import (
+from my_agents.memory.policy import (
     INBOX_DIR,
     MEMORY_DIR,
-    Vault,
+    NoteStore,
     VaultRole,
 )
 
@@ -173,7 +173,7 @@ def _compose_index(existing: str, lines: list[str]) -> str:
 class DailyConsolidation:
     """One serialized batch that files inbox notes into memory."""
 
-    def __init__(self, vault: Vault) -> None:
+    def __init__(self, vault: NoteStore) -> None:
         if vault.role is not VaultRole.CONSOLIDATION:
             raise PermissionError("daily consolidation requires the consolidation role")
         self._vault = vault

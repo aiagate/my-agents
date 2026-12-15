@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from my_agents.bus import EventBus, HeartbeatEvent, ScheduledTaskEvent
-from my_agents.main import _vault_snapshot
 from my_agents.memory import Vault
-from my_agents.sessions import AgentScheduler, HeartbeatMonitor
+from my_agents.sandbox.watch import vault_snapshot
+from my_agents.scheduling import AgentScheduler, HeartbeatMonitor
 from my_agents.sessions.scheduler import _fire as fire
 
 
@@ -24,7 +24,7 @@ async def bus(tmp_path: Path) -> AsyncIterator[EventBus]:
 
 @pytest.fixture
 async def scheduler(bus: EventBus) -> AsyncIterator[AgentScheduler]:
-    instance = AgentScheduler(bus)
+    instance = AgentScheduler(bus.publish)
     instance.start()
     yield instance
     instance.stop()
@@ -60,7 +60,7 @@ async def test_default_replace_existing_allows_same_id(scheduler: AgentScheduler
 
 @pytest.mark.anyio
 async def test_once_job_fires_and_publishes_event(bus: EventBus) -> None:
-    scheduler = AgentScheduler(bus)
+    scheduler = AgentScheduler(bus.publish)
     scheduler.start()
     try:
         run_at = datetime.now(UTC) + timedelta(milliseconds=100)
@@ -75,7 +75,7 @@ async def test_once_job_fires_and_publishes_event(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_interval_job_fires(bus: EventBus) -> None:
-    scheduler = AgentScheduler(bus)
+    scheduler = AgentScheduler(bus.publish)
     scheduler.start()
     try:
         scheduler.add_interval_job("tick", seconds=1, prompt="tick")
@@ -89,7 +89,7 @@ async def test_interval_job_fires(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_callback_job_invokes_callback(bus: EventBus) -> None:
-    scheduler = AgentScheduler(bus)
+    scheduler = AgentScheduler(bus.publish)
     scheduler.start()
     fired = asyncio.Event()
     calls: list[str] = []
@@ -108,8 +108,8 @@ async def test_callback_job_invokes_callback(bus: EventBus) -> None:
 
 @pytest.mark.anyio
 async def test_multiple_instances_do_not_collide(tmp_path: Path, bus: EventBus) -> None:
-    first = AgentScheduler(bus, db_path=tmp_path / "first.db")
-    second = AgentScheduler(bus, db_path=tmp_path / "second.db")
+    first = AgentScheduler(bus.publish, db_path=tmp_path / "first.db")
+    second = AgentScheduler(bus.publish, db_path=tmp_path / "second.db")
     first.start()
     second.start()
     try:
@@ -122,7 +122,7 @@ async def test_multiple_instances_do_not_collide(tmp_path: Path, bus: EventBus) 
         first.stop()
         second.stop()
 
-    memory_a, memory_b = AgentScheduler(bus), AgentScheduler(bus)
+    memory_a, memory_b = AgentScheduler(bus.publish), AgentScheduler(bus.publish)
     memory_a.start()
     memory_b.start()
     try:
@@ -158,16 +158,18 @@ async def test_fire_skips_missing_service_and_callback(scheduler: AgentScheduler
 @pytest.mark.anyio
 async def test_restart_keeps_user_jobs_while_builtins_are_transient(tmp_path: Path, bus: EventBus) -> None:
     db_path = tmp_path / "scheduler.db"
-    first = AgentScheduler(bus, db_path=db_path)
+    first = AgentScheduler(bus.publish, db_path=db_path)
     first.start()
     try:
         # The user owns these ids in the persistent store.
         first.add_cron_job("daily_consolidation", hour=1, prompt="mine")
+        # Simulate a row serialized before Scheduling moved out of sessions.
+        first.list_jobs()[0].modify(func="my_agents.sessions.scheduler:_fire")
         first.add_interval_job("heartbeat", seconds=120, prompt="mine")
     finally:
         first.stop()
 
-    second = AgentScheduler(bus, db_path=db_path)
+    second = AgentScheduler(bus.publish, db_path=db_path)
     second.start()
     try:
         second.add_cron_job("daily_consolidation", hour=3, callback=lambda: None, builtin=True)
@@ -191,7 +193,7 @@ async def test_restart_keeps_user_jobs_while_builtins_are_transient(tmp_path: Pa
 async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_path: Path, bus: EventBus) -> None:
     db_path = tmp_path / "scheduler.db"
     old_calls: list[str] = []
-    first = AgentScheduler(bus, db_path=db_path)
+    first = AgentScheduler(bus.publish, db_path=db_path)
     first.start()
     try:
         # Older versions persisted harness callbacks in the user store.
@@ -204,7 +206,7 @@ async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_pa
         first.stop()
 
     new_calls: list[str] = []
-    second = AgentScheduler(bus, db_path=db_path)
+    second = AgentScheduler(bus.publish, db_path=db_path)
     second.start()
     try:
         second.add_interval_job("heartbeat", seconds=60, callback=lambda: new_calls.append("new"), builtin=True)
@@ -225,7 +227,7 @@ async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_pa
 @pytest.mark.anyio
 async def test_heartbeat_notifies_only_on_change(bus: EventBus) -> None:
     values = iter(["alpha\nbeta", "alpha\nbeta", "alpha\ngamma"])
-    monitor = HeartbeatMonitor(bus, lambda: next(values))
+    monitor = HeartbeatMonitor(bus.publish, lambda: next(values))
 
     assert await monitor.check_once() is None
     assert await monitor.check_once() is None
@@ -246,7 +248,7 @@ async def test_heartbeat_optional_llm_classification(bus: EventBus) -> None:
     from models import ScriptedModel, reply
 
     llm = ScriptedModel([reply("meaningful change")])
-    monitor = HeartbeatMonitor(bus, lambda: next(values), model=llm)
+    monitor = HeartbeatMonitor(bus.publish, lambda: next(values), model=llm)
 
     assert await monitor.check_once() is None
     event = await monitor.check_once()
@@ -265,7 +267,7 @@ async def test_heartbeat_supports_async_check(bus: EventBus) -> None:
     async def check():
         return next(values)
 
-    monitor = HeartbeatMonitor(bus, check)
+    monitor = HeartbeatMonitor(bus.publish, check)
 
     assert await monitor.check_once() is None
     event = await monitor.check_once()
@@ -277,7 +279,7 @@ async def test_heartbeat_supports_async_check(bus: EventBus) -> None:
 async def test_heartbeat_tracks_only_mounted_notes(tmp_path: Path, bus: EventBus) -> None:
     vault = Vault(tmp_path / "vault")
     vault.ensure_initialized(create_prompt_notes=True)
-    monitor = HeartbeatMonitor(bus, lambda: _vault_snapshot(vault))
+    monitor = HeartbeatMonitor(bus.publish, lambda: vault_snapshot(vault.root))
     assert await monitor.check_once() is None
 
     for name in ("PROACTIVE_PREFERENCES.md", "90_templates/a.md", "99_archive/a.md", "00_inbox/sub/a.md"):

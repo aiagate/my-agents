@@ -1,10 +1,11 @@
 import os
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
 
 from my_agents.config import Settings
+from my_agents.worker.sqlite import SQLiteJobStore
 
 
 @pytest.fixture(autouse=True)
@@ -35,3 +36,11 @@ def tmp_vault(tmp_path: Path) -> Path:
     path = tmp_path / "vault"
     path.mkdir()
     return path
+
+
+@pytest.fixture
+async def store(tmp_path: Path) -> AsyncIterator[SQLiteJobStore]:
+    instance = SQLiteJobStore(tmp_path / "bus.db")
+    await instance.start()
+    yield instance
+    await instance.close()

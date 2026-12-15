@@ -5,13 +5,8 @@ Run it with ``python -m my_agents.main`` or, without import side effects,
 """
 
 import asyncio
-import hashlib
-import hmac
-import json
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import asdict
-from os import stat_result
 from pathlib import Path
 from socket import socket
 from typing import Any
@@ -26,50 +21,29 @@ from pydantic_ai.models import Model
 from pydantic_ai.toolsets import AbstractToolset
 
 from my_agents.ag_ui import AgUIService
+from my_agents.api import register_api
+from my_agents.approval import ApprovalGate
 from my_agents.bus import (
     ApprovalRequestEvent,
-    ApprovalResponseEvent,
     EventBus,
-    JobRecord,
 )
+from my_agents.bus.consumer import EventConsumer
 from my_agents.config import Settings, load_settings
-from my_agents.harness import HistoryStore
+from my_agents.conversation import ForegroundSession, HistoryStore
+from my_agents.execution import BashExecutor, CuaRunner
+from my_agents.harness import AgentHarness
 from my_agents.llm import chat_model
 from my_agents.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
 from my_agents.push import Push
-from my_agents.sandbox import ApprovalGate, BashSandbox, CuaRunner, create_bash_sandbox
-from my_agents.sandbox.bash import AppleContainerSandbox, DockerGVisorSandbox, mounted_vault_notes
-from my_agents.sessions import (
-    AgentScheduler,
-    BackgroundWorkerManager,
-    ForegroundSession,
-    HeartbeatMonitor,
-    is_builtin_job,
-)
-from my_agents.sessions.scheduler import schedule_input
+from my_agents.sandbox import create_bash_sandbox
+from my_agents.sandbox.watch import observe_vault_writes, vault_snapshot
+from my_agents.scheduling import AgentScheduler, HeartbeatMonitor
+from my_agents.worker.jobs import JobRecord
+from my_agents.worker.manager import BackgroundWorkerManager
+from my_agents.worker.sqlite import SQLiteJobStore
 
 _DEFAULT_PWA_DIST = Path(__file__).resolve().parents[2] / "pwa" / "dist"
-
-
-def _approval_payload(event: ApprovalRequestEvent) -> dict[str, Any]:
-    return {
-        "type": "approval_request",
-        "request_id": event.request_id,
-        "task_id": event.task_id,
-        "action_summary": event.action_summary,
-        "reason": event.reason,
-    }
-
-
-def _schedule_payload(job: Any) -> dict[str, Any]:
-    next_run = getattr(job, "next_run_time", None)
-    return {
-        "job_id": job.id,
-        "trigger": str(job.trigger),
-        "next_run_time": next_run.isoformat() if next_run is not None else None,
-        "builtin": is_builtin_job(job),
-    }
 
 
 _DEFAULT_TRUSTED_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
@@ -101,30 +75,6 @@ def _is_allowed_host_origin(headers: Mapping[str, str], scheme: str, allowed_hos
     return parts.scheme == scheme and parts.netloc.lower() == host_header.lower()
 
 
-def _signature_matches(secret: str, raw_body: bytes, signature: str | None) -> bool:
-    if not signature:
-        return False
-    provided = signature.strip()
-    if provided.lower().startswith("sha256="):
-        provided = provided[7:]
-    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, provided.lower())
-
-
-def _note_version(info: stat_result) -> tuple[int, int, int]:
-    return info.st_ino, info.st_mtime_ns, info.st_size
-
-
-def _vault_snapshot(vault: Vault) -> dict[str, tuple[int, int, int]]:
-    notes = {}
-    for path in mounted_vault_notes(vault.root):
-        try:
-            notes[path.relative_to(vault.root).as_posix()] = _note_version(path.lstat())
-        except OSError:
-            continue
-    return notes
-
-
 def _validate_no_overlap(workspace_path: Path, vault_path: Path) -> None:
     workspace = workspace_path.expanduser().resolve()
     vault = vault_path.expanduser().resolve()
@@ -136,7 +86,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     llm: Model | None = None,
-    bash_sandbox: BashSandbox | None = None,
+    bash_sandbox: BashExecutor | None = None,
     cua_runner: CuaRunner | None = None,
     bus: EventBus | None = None,
     history: HistoryStore | None = None,
@@ -168,7 +118,7 @@ def create_app(
         if push:
             push.notify("承認が必要です", event.request_id)
 
-    gate = ApprovalGate(event_bus, on_request=notify_approval)
+    gate = ApprovalGate(event_bus.publish, on_request=notify_approval)
     cua = (
         cua_runner
         if cua_runner is not None
@@ -177,48 +127,39 @@ def create_app(
             auto_approve=app_settings.cua_skip_confirmation,
         )
     )
-    workers = BackgroundWorkerManager(
-        event_bus, app_settings, worker_llm or chat_llm, bash, cua_runner=cua, vault=vault
-    )
+    harness = AgentHarness(app_settings, bash, vault, cua)
+    jobs = SQLiteJobStore(app_settings.db_path)
+    workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs)
 
-    scheduler = AgentScheduler(event_bus, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"))
+    scheduler = AgentScheduler(
+        event_bus.publish, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db")
+    )
     session = ForegroundSession(
-        app_settings,
-        event_bus,
+        harness,
         chat_llm,
-        bash,
-        vault,
         store,
         worker_manager=workers,
         scheduler=scheduler if enable_scheduler else None,
         toolsets=toolsets,
         approval_gate=gate,
     )
+    consumer = EventConsumer(event_bus, session.handle_event)
     ag_ui_service = AgUIService(
         session,
         configured=chat_llm is not None,
     )
 
     def worker_status(job: JobRecord, status: str) -> None:
-        ag_ui_service.live.worker_status(job, status)
+        ag_ui_service.live.worker_status(job.job_id, job.kind, status)
         if push and status in ("completed", "failed"):
             push.notify("作業が完了しました" if status == "completed" else "作業に失敗しました", job.job_id)
 
     workers.on_status = worker_status
-    mcp_receiver = MCPEventsReceiver(event_bus)
-    monitor = HeartbeatMonitor(event_bus, heartbeat_check_fn or (lambda: _vault_snapshot(vault)))
+    mcp_receiver = MCPEventsReceiver(event_bus.publish)
+    monitor = HeartbeatMonitor(event_bus.publish, heartbeat_check_fn or (lambda: vault_snapshot(vault.root)))
 
-    if heartbeat_check_fn is None and isinstance(bash, (AppleContainerSandbox, DockerGVisorSandbox)):
-
-        def record_write(path: Path, before: stat_result | None, after: stat_result) -> None:
-            if path.suffix == ".md" and path.is_relative_to(vault.root):
-                monitor.record_write(
-                    path.relative_to(vault.root).as_posix(),
-                    _note_version(before) if before else None,
-                    _note_version(after),
-                )
-
-        bash.on_vault_write = record_write
+    if heartbeat_check_fn is None:
+        observe_vault_writes(bash, vault.root, monitor.record_write)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
@@ -241,15 +182,16 @@ def create_app(
             scheduler.start()
         try:
             await workers.start()
-            await session.start()
+            await consumer.start()
             yield
         finally:
             # Stop new work first, then release waiters, then drain, then the bus.
             if enable_scheduler:
                 scheduler.stop()
             await ag_ui_service.close()
-            await session.stop()
+            await consumer.stop()
             await workers.stop()
+            await jobs.close()
             gate.cancel_all()
             if push:
                 await asyncio.gather(*push.tasks)
@@ -260,6 +202,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
     app.state.settings = app_settings
     app.state.bus = event_bus
+    app.state.consumer = consumer
     app.state.scheduler = scheduler
     app.state.scheduler_enabled = enable_scheduler
     app.state.consolidation = consolidation
@@ -317,136 +260,15 @@ def create_app(
     async def ag_ui_thread_messages() -> Response:
         return ag_ui_service.messages()
 
-    @app.get("/api/jobs")
-    async def list_jobs(status: str | None = None) -> list[dict[str, Any]]:
-        return [asdict(job) for job in await workers.list_jobs(status)]
-
-    @app.get("/api/jobs/{job_id}")
-    async def get_job(job_id: str) -> Any:
-        job = await workers.get_job(job_id)
-        if job is None:
-            return JSONResponse({"code": "job_not_found", "message": f"no job: {job_id}"}, status_code=404)
-        return asdict(job)
-
-    @app.post("/api/jobs", status_code=202)
-    async def create_job(payload: dict[str, Any]) -> Any:
-        kind = payload.get("kind")
-        prompt = payload.get("prompt")
-        timeout_sec = payload.get("timeout_sec")
-        metadata = payload.get("metadata")
-        if not isinstance(kind, str) or not isinstance(prompt, str) or not prompt.strip():
-            return JSONResponse(
-                {"code": "invalid_job", "message": "kind and prompt are required"},
-                status_code=400,
-            )
-        if timeout_sec is not None and not (
-            isinstance(timeout_sec, int) and not isinstance(timeout_sec, bool) and timeout_sec > 0
-        ):
-            return JSONResponse(
-                {"code": "invalid_job", "message": "timeout_sec must be a positive integer"},
-                status_code=400,
-            )
-        try:
-            job = await workers.submit(
-                "general" if kind in ("bash", "research") else kind,
-                prompt,
-                task_id=payload.get("task_id"),
-                metadata=metadata if isinstance(metadata, dict) else None,
-                timeout_sec=timeout_sec,
-            )
-        except ValueError as exc:
-            return JSONResponse({"code": "invalid_job", "message": str(exc)}, status_code=400)
-        return asdict(job)
-
-    @app.get("/api/approvals")
-    async def list_approvals() -> list[dict[str, Any]]:
-        return [_approval_payload(event) for event in gate.pending_requests()]
-
-    @app.post("/api/approvals")
-    async def respond_approval(payload: dict[str, Any]) -> Any:
-        request_id = payload.get("request_id")
-        approved = payload.get("approved")
-        if not isinstance(request_id, str) or not request_id.strip():
-            return JSONResponse(
-                {"code": "invalid_approval", "message": "request_id is required"},
-                status_code=400,
-            )
-        if not isinstance(approved, bool):
-            return JSONResponse(
-                {"code": "invalid_approval", "message": "approved must be a boolean"},
-                status_code=400,
-            )
-        await event_bus.publish(ApprovalResponseEvent(request_id=request_id, approved=approved))
-        resolved = gate.resolve(request_id, approved)
-        return {"request_id": request_id, "approved": approved, "resolved": resolved}
-
-    @app.post("/api/consolidation/run")
-    async def run_consolidation() -> Any:
-        try:
-            report = await consolidation.run()
-        except (OSError, ValueError) as exc:
-            return JSONResponse({"code": "consolidation_failed", "message": str(exc)}, status_code=500)
-        return asdict(report)
-
-    @app.get("/api/schedules")
-    async def list_schedules() -> list[dict[str, Any]]:
-        if not enable_scheduler:
-            return []
-        return [_schedule_payload(job) for job in scheduler.list_jobs()]
-
-    @app.post("/api/schedules", status_code=201)
-    async def create_schedule(payload: dict[str, Any]) -> Any:
-        if not enable_scheduler:
-            return JSONResponse(
-                {"code": "scheduler_not_running", "message": "scheduler is disabled"},
-                status_code=503,
-            )
-        try:
-            created = scheduler.save_schedule(schedule_input.validate_python(payload), replace_existing=True)
-        except (TypeError, ValueError) as exc:
-            return JSONResponse({"code": "invalid_schedule", "message": str(exc)}, status_code=400)
-        return {"job_id": created}
-
-    # A job ID can contain "/" or be a dot segment, neither of which survives URL path handling.
-    @app.delete("/api/schedules")
-    @app.delete("/api/schedules/{job_id}")
-    async def delete_schedule(job_id: str) -> Any:
-        if not enable_scheduler:
-            return JSONResponse(
-                {"code": "scheduler_not_running", "message": "scheduler is disabled"},
-                status_code=503,
-            )
-        requested = job_id.strip()
-        if requested not in {job.id for job in scheduler.list_jobs(builtin=False)}:
-            return JSONResponse(
-                {"code": "schedule_not_found", "message": f"no schedule: {job_id}"},
-                status_code=404,
-            )
-        # Built-in jobs live in another store, so only the user copy is removed.
-        scheduler.remove_job(requested)
-        return {"job_id": job_id, "removed": True}
-
-    @app.post("/api/mcp/webhook")
-    @app.post("/mcp/events", include_in_schema=False)
-    async def receive_mcp_webhook(request: Request) -> Any:
-        raw_body = await request.body()
-        # Signature verification is opt-in: only when a secret is configured.
-        if app_settings.mcp_webhook_secret and not _signature_matches(
-            app_settings.mcp_webhook_secret, raw_body, request.headers.get("x-mcp-signature")
-        ):
-            return JSONResponse(
-                {"code": "invalid_signature", "message": "MCP webhook signature is missing or invalid"},
-                status_code=401,
-            )
-        try:
-            payload = json.loads(raw_body)
-        except (TypeError, ValueError):
-            return JSONResponse({"code": "invalid_json", "message": "body must be JSON"}, status_code=400)
-        try:
-            event = await mcp_receiver.receive_webhook(payload)
-        except ValueError as exc:
-            return JSONResponse({"code": "invalid_payload", "message": str(exc)}, status_code=400)
-        return JSONResponse({"status": "accepted", "event_id": event.event_id}, status_code=202)
+    register_api(
+        app,
+        workers=workers,
+        gate=gate,
+        consolidation=consolidation,
+        scheduler=scheduler if enable_scheduler else None,
+        mcp_receiver=mcp_receiver,
+        webhook_secret=app_settings.mcp_webhook_secret,
+    )
 
     resolved_pwa_dir = _DEFAULT_PWA_DIST if pwa_dist_dir is None else pwa_dist_dir
     if (resolved_pwa_dir / "index.html").is_file():

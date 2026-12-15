@@ -21,6 +21,7 @@ from my_agents.bus import (
     deserialize_event,
     serialize_event,
 )
+from my_agents.bus.consumer import EventConsumer
 
 EVENTS: list[Event] = [
     UserMessageEvent(text="hello"),
@@ -179,68 +180,22 @@ async def test_finished_events_are_not_redelivered_on_restart(tmp_path: Path) ->
 
 
 @pytest.mark.anyio
-async def test_orphaned_running_job_is_recorded_as_failed_on_restart(tmp_path: Path) -> None:
-    db_path = tmp_path / "bus.db"
-    bus = EventBus(db_path)
-    await bus.start()
-    await bus.create_job("job-1", "bash", {"prompt": "slow"})
-    await bus.update_job("job-1", status="running")
-    await bus.close()
+async def test_stopping_consumer_interrupts_inflight_delivery(bus: EventBus, tmp_path: Path) -> None:
+    entered = asyncio.Event()
 
-    restored = EventBus(db_path)
-    await restored.start()
+    async def block(event: Event) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    event = UserMessageEvent(text="waiting")
+    consumer = EventConsumer(bus, block)
+    await consumer.start()
     try:
-        orphaned = await restored.get_job("job-1")
-        assert orphaned.status == "failed"
-        assert orphaned.result_summary.startswith("interrupted:")
-        assert await restored.list_jobs("running") == []
-
-        # Never re-run: a further restart keeps the recorded failure.
-        await restored.start()
-        assert (await restored.get_job("job-1")).status == "failed"
+        await bus.publish(event)
+        await asyncio.wait_for(entered.wait(), 3)
     finally:
-        await restored.close()
+        await consumer.stop()
 
-
-@pytest.mark.anyio
-async def test_restart_keeps_jobs_this_bus_is_running(tmp_path: Path) -> None:
-    bus = EventBus(tmp_path / "bus.db")
-    await bus.start()
-    try:
-        await bus.create_job("live", "bash")
-        await bus.update_job("live", status="running")
-        await bus.create_job("live-at-create", "bash", status="running")
-
-        await bus.start()  # same instance: these jobs are genuinely in flight
-
-        assert (await bus.get_job("live")).status == "running"
-        assert (await bus.get_job("live-at-create")).status == "running"
-
-        await bus.update_job("live", status="completed", result_summary="done")
-        await bus.start()
-        assert (await bus.get_job("live")).status == "completed"
-    finally:
-        await bus.close()
-
-
-@pytest.mark.anyio
-async def test_job_lifecycle(bus: EventBus) -> None:
-    created = await bus.create_job("job-1", "bash", {"command": "ls"})
-    assert (created.status, created.payload) == ("queued", {"command": "ls"})
-    assert await bus.get_job("job-1") == created
-
-    running = await bus.update_job("job-1", status="running", result_summary="working")
-    assert (running.status, running.result_summary) == ("running", "working")
-
-    completed = await bus.update_job(
-        "job-1", status="completed", result_summary="done", inbox_path="00_inbox/job-1.md"
-    )
-    assert (completed.status, completed.inbox_path) == ("completed", "00_inbox/job-1.md")
-    assert await bus.list_jobs() == [completed]
-    assert await bus.list_jobs("completed") == [completed]
-    assert await bus.list_jobs("failed") == []
-
-    with pytest.raises(KeyError):
-        await bus.get_job("missing")
-    with pytest.raises(KeyError):
-        await bus.update_job("missing", status="failed")
+    with sqlite3.connect(tmp_path / "data" / "bus.db") as conn:
+        row = conn.execute("SELECT status FROM events WHERE event_id=?", (event.event_id,)).fetchone()
+    assert row == ("interrupted",)

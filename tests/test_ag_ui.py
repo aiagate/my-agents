@@ -267,7 +267,7 @@ async def test_stop_targets_only_the_selected_turn_even_after_disconnect(tmp_pat
                 assert app.state.approvals.pending_requests()
                 assert (await client.post(f"/ag-ui/turns/{turn_id}/stop")).status_code == 204
                 assert not app.state.approvals.pending_requests()
-                assert not app.state.session.turn_lock.locked()
+                assert not app.state.session.snapshot().busy
                 assert not service.turns and not service.paused
                 assert service.live.state().snapshot["lastOutcome"] == "cancelled"
                 previous = turn_id
@@ -421,7 +421,7 @@ async def test_shutdown_releases_suspended_turn(tmp_path: Path) -> None:
         interrupt = events[-1]["outcome"]["interrupts"][0]
         assert service.live.state().snapshot["interrupts"] == [interrupt]
         await service.close()
-        assert not app.state.session.turn_lock.locked()
+        assert not app.state.session.snapshot().busy
         assert not app.state.approvals.pending_requests()
         assert not service.paused and not service.turns
 

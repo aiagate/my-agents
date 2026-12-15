@@ -10,11 +10,13 @@ from models import ScriptedModel, call, reply
 from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
 
+from my_agents.approval import ApprovalGate
 from my_agents.bus import EventBus, WorkerCompletedEvent
 from my_agents.config import SandboxMode, Settings
-from my_agents.harness.tool import execution_tools
-from my_agents.sandbox import ApprovalGate, BashResult, CuaResult, CuaRunner
-from my_agents.sessions import BackgroundWorkerManager
+from my_agents.execution import BashResult, CuaResult, CuaRunner
+from my_agents.harness import AgentHarness
+from my_agents.worker.manager import BackgroundWorkerManager
+from my_agents.worker.sqlite import SQLiteJobStore
 
 
 @pytest.fixture
@@ -60,22 +62,27 @@ async def _wait_job(manager: BackgroundWorkerManager, job_id: str, status: str =
 
 
 async def _start_manager(
-    tmp_path: Path, bus: EventBus, llm=None, cua_runner=None, sandbox=None, sandbox_mode: SandboxMode = "gvisor"
+    tmp_path: Path,
+    bus: EventBus,
+    store: SQLiteJobStore,
+    llm=None,
+    cua_runner=None,
+    sandbox=None,
+    sandbox_mode: SandboxMode = "gvisor",
 ):
     manager = BackgroundWorkerManager(
-        bus,
-        _settings(tmp_path, sandbox_mode),
+        bus.publish,
+        AgentHarness(_settings(tmp_path, sandbox_mode), sandbox or FakeSandbox(), cua=cua_runner),
         llm or ScriptedModel([reply("worker done")]),
-        sandbox or FakeSandbox(),
-        cua_runner=cua_runner,
+        jobs=store,
     )
     await manager.start()
     return manager
 
 
 @pytest.mark.anyio
-async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus)
+async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store)
     try:
         job = await manager.submit("general", "do work")
         done = await _wait_job(manager, job.job_id)
@@ -93,8 +100,8 @@ async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: Event
 
 
 @pytest.mark.anyio
-async def test_submit_cua_uses_runner(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(auto_approve=True))
+async def test_submit_cua_uses_runner(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store, cua_runner=CuaRunner(auto_approve=True))
     try:
         job = await manager.submit("cua", "open browser", timeout_sec=30)
         done = await _wait_job(manager, job.job_id)
@@ -106,8 +113,8 @@ async def test_submit_cua_uses_runner(tmp_path: Path, bus: EventBus) -> None:
 
 
 @pytest.mark.anyio
-async def test_submit_validates_timeout_per_call(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(auto_approve=True))
+async def test_submit_validates_timeout_per_call(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store, cua_runner=CuaRunner(auto_approve=True))
     try:
         # No fixed ceiling: any positive integer is accepted.
         job = await manager.submit("cua", "open browser", timeout_sec=86_400 * 7)
@@ -125,12 +132,12 @@ async def test_submit_validates_timeout_per_call(tmp_path: Path, bus: EventBus) 
 
 
 @pytest.mark.anyio
-async def test_cua_job_timeout_is_applied_per_call(tmp_path: Path, bus: EventBus) -> None:
+async def test_cua_job_timeout_is_applied_per_call(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
     async def slow(action):
         await asyncio.sleep(30)
         return CuaResult(output="too late")
 
-    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(backend=slow, auto_approve=True))
+    manager = await _start_manager(tmp_path, bus, store, cua_runner=CuaRunner(backend=slow, auto_approve=True))
     try:
         job = await manager.submit("cua", "click", timeout_sec=1)
         done = await _wait_job(manager, job.job_id, status="failed")
@@ -141,8 +148,8 @@ async def test_cua_job_timeout_is_applied_per_call(tmp_path: Path, bus: EventBus
 
 
 @pytest.mark.anyio
-async def test_failed_worker_sets_failed_status_and_event(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus, llm=ScriptedModel([RuntimeError("llm broke")]))
+async def test_failed_worker_sets_failed_status_and_event(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store, llm=ScriptedModel([RuntimeError("llm broke")]))
     try:
         job = await manager.submit("general", "boom")
         done = await _wait_job(manager, job.job_id, status="failed")
@@ -157,10 +164,12 @@ async def test_failed_worker_sets_failed_status_and_event(tmp_path: Path, bus: E
 
 
 @pytest.mark.anyio
-async def test_worker_prompt_uses_sandbox_paths_over_sandbox_mode(tmp_path: Path, bus: EventBus) -> None:
+async def test_worker_prompt_uses_sandbox_paths_over_sandbox_mode(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
     llm = ScriptedModel([reply("worker done")])
     # settings say local_dev, the injected sandbox reports mounts: the sandbox wins.
-    manager = await _start_manager(tmp_path, bus, llm=llm, sandbox=MountSandbox(), sandbox_mode="local_dev")
+    manager = await _start_manager(tmp_path, bus, store, llm=llm, sandbox=MountSandbox(), sandbox_mode="local_dev")
     try:
         job = await manager.submit("general", "do work")
         await _wait_job(manager, job.job_id)
@@ -176,9 +185,11 @@ async def test_worker_prompt_uses_sandbox_paths_over_sandbox_mode(tmp_path: Path
 
 
 @pytest.mark.anyio
-async def test_worker_prompt_falls_back_to_settings_without_sandbox_paths(tmp_path: Path, bus: EventBus) -> None:
+async def test_worker_prompt_falls_back_to_settings_without_sandbox_paths(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
     llm = ScriptedModel([reply("worker done")])
-    manager = await _start_manager(tmp_path, bus, llm=llm, sandbox_mode="local_dev")
+    manager = await _start_manager(tmp_path, bus, store, llm=llm, sandbox_mode="local_dev")
     try:
         job = await manager.submit("general", "do work")
         await _wait_job(manager, job.job_id)
@@ -191,8 +202,8 @@ async def test_worker_prompt_falls_back_to_settings_without_sandbox_paths(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_get_and_list_jobs(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus)
+async def test_get_and_list_jobs(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store)
     try:
         job = await manager.submit("general", "one", task_id="job-1")
         assert job.job_id == "job-1"
@@ -212,8 +223,8 @@ async def test_get_and_list_jobs(tmp_path: Path, bus: EventBus) -> None:
 
 
 @pytest.mark.anyio
-async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: EventBus) -> None:
-    manager = await _start_manager(tmp_path, bus, cua_runner=CuaRunner(auto_approve=True))
+async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store, cua_runner=CuaRunner(auto_approve=True))
     try:
         llm = ScriptedModel(
             [
@@ -228,7 +239,7 @@ async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: Eve
                 reply("done"),
             ]
         )
-        agent = Agent(llm, toolsets=[manager.toolset(), execution_tools(manager.bash_sandbox, manager.cua_runner)])
+        agent = Agent(llm, toolsets=[manager.toolset(), manager.harness.tools()])
         await agent.run("delegate")
         assert "task_id" in llm.calls[1][-1]["content"]
         assert await manager.get_job("chosen") is None
@@ -246,7 +257,9 @@ async def test_register_tools_dispatches_worker_and_cua(tmp_path: Path, bus: Eve
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
-async def test_worker_status_observer_is_isolated(tmp_path: Path, bus: EventBus, status: str) -> None:
+async def test_worker_status_observer_is_isolated(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore, status: str
+) -> None:
     async def block(messages, info):
         await asyncio.Event().wait()
 
@@ -255,7 +268,7 @@ async def test_worker_status_observer_is_isolated(tmp_path: Path, bus: EventBus,
         "failed": ScriptedModel([RuntimeError("llm broke")]),
         "cancelled": FunctionModel(block),
     }
-    manager = await _start_manager(tmp_path, bus, llm=llms[status])
+    manager = await _start_manager(tmp_path, bus, store, llm=llms[status])
     seen = []
 
     def observe(job, state):
@@ -281,8 +294,10 @@ async def computer_worker(messages, info):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("approved", [True, False])
-async def test_parent_can_stop_one_worker_during_approval(tmp_path: Path, bus: EventBus, monkeypatch, approved: bool):
-    gate = ApprovalGate(bus)
+async def test_parent_can_stop_one_worker_during_approval(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore, monkeypatch, approved: bool
+):
+    gate = ApprovalGate(bus.publish)
     actions = []
 
     async def backend(action):
@@ -290,9 +305,9 @@ async def test_parent_can_stop_one_worker_during_approval(tmp_path: Path, bus: E
         return CuaResult(output="done")
 
     now = 50.0
-    monkeypatch.setattr("my_agents.sessions.background.monotonic", lambda: now)
+    monkeypatch.setattr("my_agents.worker.manager.monotonic", lambda: now)
     manager = await _start_manager(
-        tmp_path, bus, llm=FunctionModel(computer_worker), cua_runner=CuaRunner(gate, backend)
+        tmp_path, bus, store, llm=FunctionModel(computer_worker), cua_runner=CuaRunner(gate, backend)
     )
     try:
         first = (await manager.submit("general", "first")).job_id
@@ -302,7 +317,7 @@ async def test_parent_can_stop_one_worker_during_approval(tmp_path: Path, bus: E
         running = await manager.running_workers()
         assert {job["job_id"]: job["elapsed_sec"] for job in running} == {first: 5, second: 2}
         assert all(job["kind"] == "general" for job in running)
-        assert (await bus.get_job(first)).payload["timeout_sec"] is None
+        assert (await store.get_job(first)).payload["timeout_sec"] is None
         async with asyncio.timeout(3):
             while len(gate.pending_requests()) < 2:
                 await asyncio.sleep(0.01)
@@ -311,7 +326,7 @@ async def test_parent_can_stop_one_worker_during_approval(tmp_path: Path, bus: E
         assert actions == []
 
         assert await manager.stop_worker(first) == {"job_id": first, "status": "cancelled"}
-        assert (await bus.get_job(first)).status == "cancelled"
+        assert (await store.get_job(first)).status == "cancelled"
         assert not gate.resolve(requests[first], True)
         assert [job["job_id"] for job in await manager.running_workers()] == [second]
         assert gate.resolve(requests[second], approved)
@@ -320,6 +335,6 @@ async def test_parent_can_stop_one_worker_during_approval(tmp_path: Path, bus: E
         assert result.result_summary == ("done" if approved else "PermissionError: CUA action denied")
         assert await manager.running_workers() == []
         assert (await manager.stop_worker(second))["status"] == "not_running"
-        assert (await bus.get_job(second)).status == "completed"
+        assert (await store.get_job(second)).status == "completed"
     finally:
         await manager.stop()

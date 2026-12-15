@@ -1126,13 +1126,13 @@ async def test_heartbeat_ignores_only_committed_sandbox_writes(tmp_path: Path, m
     monkeypatch.setattr("my_agents.sandbox.bash.shutil.which", lambda name: "/usr/bin/" + name)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
     async with app.router.lifespan_context(app):
-        await app.state.session.stop()
+        await app.state.consumer.stop()
         check = app.state.scheduler._callbacks[("builtin", "heartbeat")]
         assert await check() is None
-        await app.state.session.bash_sandbox.execute("true", 5)
+        await app.state.session.harness.bash.execute("true", 5)
         event = await check()
         assert event.added == ["00_inbox/external.md"]
         assert not event.modified and not event.removed
         (vault / "USER.md").write_text("external update")
-        await app.state.session.bash_sandbox.execute("true", 5)
+        await app.state.session.harness.bash.execute("true", 5)
         assert (await check()).modified == ["USER.md"]

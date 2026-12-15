@@ -56,7 +56,7 @@ async def test_stdio_toolset_round_trip(tmp_path: Path) -> None:
 
 async def test_webhook_fills_in_defaults(tmp_path: Path) -> None:
     bus = await _open_bus(tmp_path)
-    receiver = MCPEventsReceiver(bus)
+    receiver = MCPEventsReceiver(bus.publish)
     try:
         event = await receiver.receive_webhook({"type": "build_done", "message": "built", "payload": {"ok": True}})
         assert (event.source, event.event_name, event.summary) == ("mcp", "build_done", "built")
@@ -75,7 +75,7 @@ async def test_webhook_fills_in_defaults(tmp_path: Path) -> None:
 
 async def test_webhook_uses_explicit_source_and_scalar_data(tmp_path: Path) -> None:
     bus = await _open_bus(tmp_path)
-    receiver = MCPEventsReceiver(bus)
+    receiver = MCPEventsReceiver(bus.publish)
     try:
         event = await receiver.receive_webhook(
             {"source": " github ", "event": "push", "summary": "  pushed  ", "data": "raw"}
@@ -95,7 +95,7 @@ async def test_sse_subscription_respects_max_events(tmp_path: Path) -> None:
         return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
 
     bus = await _open_bus(tmp_path)
-    receiver = MCPEventsReceiver(bus)
+    receiver = MCPEventsReceiver(bus.publish)
     async with _http_client(handler) as http:
         try:
             count = await receiver.consume_sse_stream(
@@ -115,7 +115,7 @@ async def test_sse_subscription_publishes_all_events(tmp_path: Path) -> None:
         return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
 
     bus = await _open_bus(tmp_path)
-    receiver = MCPEventsReceiver(bus)
+    receiver = MCPEventsReceiver(bus.publish)
     async with _http_client(handler) as http:
         try:
             count = await receiver.consume_sse_stream("https://mcp.test/sse", source="feed", http_client=http)

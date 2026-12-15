@@ -1,17 +1,17 @@
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from time import monotonic
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic_ai import Agent, FunctionToolset, ModelRetry, UsageLimits
 
-from my_agents.bus import JobRecord, WorkerCompletedEvent
-from my_agents.harness import build_system_prompt
-from my_agents.harness.prompt import resolve_agent_paths
-from my_agents.harness.tool import NonEmpty, Timeout, execution_tools
-from my_agents.sandbox.cua import parse_cua_timeout_sec
+from my_agents.events import WorkerCompletedEvent
+from my_agents.harness import AgentHarness
+from my_agents.validation import NonEmpty, Timeout
+
+from .jobs import JobRecord, JobStore
 
 _LOG = logging.getLogger(__name__)
 _WORKER_KINDS = ("general", "cua")
@@ -29,11 +29,16 @@ def _job_timeout_sec(kind: str, timeout_sec: int | None) -> int | None:
 
 
 class BackgroundWorkerManager:
-    def __init__(self, bus, settings, llm, bash_sandbox, cua_runner=None, vault=None):
-        self.bus, self.settings = bus, settings
-        self.agent = Agent(llm, toolsets=[execution_tools(bash_sandbox, cua_runner)])
-        self.bash_sandbox = bash_sandbox
-        self.cua_runner, self.vault = cua_runner, vault
+    def __init__(
+        self,
+        publish: Callable[[WorkerCompletedEvent], Awaitable[None]],
+        harness: AgentHarness,
+        llm,
+        *,
+        jobs: JobStore,
+    ):
+        self.publish, self.harness, self.jobs = publish, harness, jobs
+        self.agent = Agent(llm, toolsets=[harness.tools()])
         self._tasks: dict[str, tuple[asyncio.Task, float]] = {}
         self.on_status: Callable[[JobRecord, str], None] | None = None
 
@@ -45,7 +50,7 @@ class BackgroundWorkerManager:
                 _LOG.exception("worker status observer failed")
 
     async def start(self) -> None:
-        pass  # Workers start on submission.
+        await self.jobs.start()
 
     async def stop(self) -> None:
         tasks = [task for task, _ in self._tasks.values()]
@@ -71,64 +76,48 @@ class BackgroundWorkerManager:
             payload["metadata"] = metadata or {}
         elif metadata is not None:
             raise ValueError("metadata is only supported for cua jobs; include task context in prompt")
-        job = await self.bus.create_job(task_id or uuid4().hex[:12], kind, payload)
+        job = await self.jobs.create_job(task_id or uuid4().hex[:12], kind, payload)
         started = monotonic()
         task = asyncio.Task(self._run(job), loop=asyncio.get_running_loop(), eager_start=True)
         self._tasks[job.job_id] = task, started
         task.add_done_callback(lambda _: self._tasks.pop(job.job_id))
         return job
 
-    async def _run(self, job):
+    async def _execute(self, job: JobRecord) -> str:
         args = job.payload
+        if job.kind == "cua":
+            return await self.harness.run_cua(job.job_id, args["prompt"], args["metadata"], args["timeout_sec"])
+        with Agent.parallel_tool_call_execution_mode("sequential"):
+            result = await self.agent.run(
+                args["prompt"],
+                instructions=self.harness.instructions(foreground=False, can_dispatch=False),
+                run_id=job.job_id,
+                usage_limits=UsageLimits(request_limit=None),
+            )
+        return result.output
+
+    async def _run(self, job: JobRecord) -> None:
         try:
-            self._notify_status(await self.bus.update_job(job.job_id, status="running"))
-            async with asyncio.timeout(args["timeout_sec"]):
-                if job.kind == "cua":
-                    if self.cua_runner is None:
-                        raise RuntimeError("CUA is not configured")
-                    summary = (
-                        await self.cua_runner.run(
-                            job.job_id,
-                            args["prompt"],
-                            args["metadata"],
-                            timeout_sec=parse_cua_timeout_sec(args["timeout_sec"]),
-                        )
-                    ).output
-                else:
-                    # Same resolution as the foreground: the sandbox, not settings alone.
-                    workspace_path, vault_path = resolve_agent_paths(self.bash_sandbox, self.settings)
-                    system = build_system_prompt(
-                        workspace_path,
-                        vault_path,
-                        notes=self.vault.read_prompt_notes(foreground=False) if self.vault else {},
-                        foreground=False,
-                        can_dispatch=False,
-                    )
-                    with Agent.parallel_tool_call_execution_mode("sequential"):
-                        result = await self.agent.run(
-                            args["prompt"],
-                            instructions=system,
-                            run_id=job.job_id,
-                            usage_limits=UsageLimits(request_limit=None),
-                        )
-                    summary = result.output
+            self._notify_status(await self.jobs.update_job(job.job_id, status="running"))
+            async with asyncio.timeout(job.payload["timeout_sec"]):
+                summary = await self._execute(job)
             status = "completed"
         except asyncio.CancelledError:
-            self._notify_status(await self.bus.update_job(job.job_id, status="cancelled"))
+            self._notify_status(await self.jobs.update_job(job.job_id, status="cancelled"))
             raise
         except Exception as exc:
             status, summary = "failed", f"{type(exc).__name__}: {exc}"
-        self._notify_status(await self.bus.update_job(job.job_id, status=status, result_summary=summary))
-        await self.bus.publish(WorkerCompletedEvent(task_id=job.job_id, kind=job.kind, status=status, summary=summary))
+        self._notify_status(await self.jobs.update_job(job.job_id, status=status, result_summary=summary))
+        await self.publish(WorkerCompletedEvent(task_id=job.job_id, kind=job.kind, status=status, summary=summary))
 
     async def get_job(self, task_id: str) -> JobRecord | None:
         try:
-            return await self.bus.get_job(task_id)
+            return await self.jobs.get_job(task_id)
         except KeyError:
             return None
 
     async def list_jobs(self, status=None) -> list[JobRecord]:
-        return await self.bus.list_jobs(status)
+        return await self.jobs.list_jobs(status)
 
     async def running_workers(self) -> list[dict[str, Any]]:
         workers = []
@@ -154,7 +143,7 @@ class BackgroundWorkerManager:
         if not task.cancelling():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        return {"job_id": job_id, "status": (await self.bus.get_job(job_id)).status}
+        return {"job_id": job_id, "status": (await self.jobs.get_job(job_id)).status}
 
     def toolset(self) -> FunctionToolset:
         tools = FunctionToolset()
