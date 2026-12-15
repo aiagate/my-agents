@@ -116,7 +116,7 @@ def create_app(
     async def notify_approval(event: ApprovalRequestEvent) -> None:
         ag_ui_service.approval_requested(event)
         if push:
-            push.notify("承認が必要です", event.request_id)
+            push.notify("approval", event.request_id)
 
     gate = ApprovalGate(event_bus.publish, on_request=notify_approval)
     cua = (
@@ -152,7 +152,7 @@ def create_app(
     def worker_status(job: JobRecord, status: str) -> None:
         ag_ui_service.live.worker_status(job.job_id, job.kind, status)
         if push and status in ("completed", "failed"):
-            push.notify("作業が完了しました" if status == "completed" else "作業に失敗しました", job.job_id)
+            push.notify(status, job.job_id)
 
     workers.on_status = worker_status
     mcp_receiver = MCPEventsReceiver(event_bus.publish)

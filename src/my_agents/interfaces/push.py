@@ -7,6 +7,7 @@ import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 import requests
@@ -19,6 +20,14 @@ from pywebpush import WebPushException, webpush
 _LOG = logging.getLogger(__name__)
 # Browser-provided endpoints become outbound requests from the agent host.
 _PUSH_HOSTS = {"web.push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com"}
+
+
+type PushKind = Literal["approval", "completed", "failed"]
+_MESSAGES: dict[PushKind, str] = {
+    "approval": "承認が必要です",
+    "completed": "作業が完了しました",
+    "failed": "作業に失敗しました",
+}
 
 
 def _encode(data: bytes) -> str:
@@ -69,6 +78,8 @@ class Push:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS push_devices (endpoint TEXT PRIMARY KEY, subscription TEXT NOT NULL)"
             )
+            if "muted" not in {row[1] for row in db.execute("PRAGMA table_info(push_devices)")}:
+                db.execute("ALTER TABLE push_devices ADD COLUMN muted TEXT NOT NULL DEFAULT '[]'")
             db.execute("CREATE TABLE IF NOT EXISTS push_key (id INTEGER PRIMARY KEY, secret BLOB NOT NULL)")
             key = ec.generate_private_key(ec.SECP256R1())
             secret = key.private_numbers().private_value.to_bytes(32)
@@ -105,19 +116,20 @@ class Push:
             _LOG.warning("Push failed (%s)", type(exc).__name__)
         return False
 
-    async def broadcast(self, body: str, tag: str):
+    async def broadcast(self, kind: PushKind, tag: str):
         try:
             with closing(sqlite3.connect(self.path)) as db:
                 devices = [
-                    Subscription.model_validate_json(row[0])
-                    for row in db.execute("SELECT subscription FROM push_devices")
+                    Subscription.model_validate_json(subscription)
+                    for subscription, muted in db.execute("SELECT subscription, muted FROM push_devices")
+                    if kind not in json.loads(muted)
                 ]
-            await asyncio.gather(*(asyncio.to_thread(self.send, sub, body, tag) for sub in devices))
+            await asyncio.gather(*(asyncio.to_thread(self.send, sub, _MESSAGES[kind], tag) for sub in devices))
         except Exception as exc:
             _LOG.warning("Push dispatch failed (%s)", type(exc).__name__)
 
-    def notify(self, body: str, tag: str):
-        task = asyncio.create_task(self.broadcast(body, tag))
+    def notify(self, kind: PushKind, tag: str):
+        task = asyncio.create_task(self.broadcast(kind, tag))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
@@ -128,10 +140,25 @@ class Push:
         async def key():
             return {"key": self.public_key}
 
-        @router.post("/subscriptions", status_code=204)
+        @router.post("/subscriptions")
         def subscribe(sub: Subscription):
             with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("INSERT OR REPLACE INTO push_devices VALUES (?, ?)", (sub.endpoint, sub.model_dump_json()))
+                row = db.execute(
+                    "INSERT INTO push_devices (endpoint, subscription) VALUES (?, ?) "
+                    "ON CONFLICT(endpoint) DO UPDATE SET subscription=excluded.subscription RETURNING muted",
+                    (sub.endpoint, sub.model_dump_json()),
+                ).fetchone()
+                return json.loads(row[0])
+
+        @router.put("/preferences", status_code=204)
+        def preferences(sub: Subscription, muted: list[PushKind]):
+            with closing(sqlite3.connect(self.path)) as db, db:
+                result = db.execute(
+                    "UPDATE push_devices SET muted=? WHERE subscription=?",
+                    (json.dumps(muted), sub.model_dump_json()),
+                )
+                if not result.rowcount:
+                    raise HTTPException(404, "Device not registered")
 
         @router.delete("/subscriptions", status_code=204)
         def unsubscribe(sub: Subscription):
