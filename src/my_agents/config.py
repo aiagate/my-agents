@@ -37,7 +37,7 @@ class Settings(BaseModel):
     dev_disposable: bool = False
     dev_no_external_accounts: bool = False
     dev_dummy_vault: bool = False
-    heartbeat_interval_sec: int = 300
+    heartbeat_interval_sec: int = 1800
 
     @property
     def effective_light_model(self) -> str:

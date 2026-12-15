@@ -16,7 +16,7 @@ def test_defaults() -> None:
     assert settings.docker_image == "python:3.13-slim"
     assert settings.cua_skip_confirmation is False
     assert settings.dev_allow_insecure_host_origin is False
-    assert settings.heartbeat_interval_sec == 300
+    assert settings.heartbeat_interval_sec == 1800
     assert load_settings(env={"HEARTBEAT_INTERVAL_SEC": "600"}).heartbeat_interval_sec == 600
 
 
