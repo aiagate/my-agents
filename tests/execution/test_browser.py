@@ -10,8 +10,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel as AgentTestModel
 
 from my_agents.execution import CuaAction
-from my_agents.execution.browser import Browser, Scope, _process, _Tab, _transport
-from my_agents.execution.public_web import Reader
+from my_agents.execution.browser import Browser, Declined, Scope, _process, _Tab, _transport, check_url
 
 
 def test_driver_has_no_inherited_profile_grant(monkeypatch):
@@ -28,7 +27,8 @@ async def test_unapproved_input_never_reaches_driver(mocker):
     transport = mocker.patch("my_agents.execution.browser._transport")
     model = AgentTestModel(
         custom_output_args={
-            "public_task": True,
+            "authorized": True,
+            "risky_navigation": False,
             "clicks": 0,
             "inputs": ["different"],
             "selections": [],
@@ -36,7 +36,7 @@ async def test_unapproved_input_never_reaches_driver(mocker):
         }
     )
     with pytest.raises(RuntimeError, match="scope"):
-        await Browser("/driver", model)(CuaAction("job", "https://example.org/ type demo in Name"))
+        await Browser("/driver", model, set(), 8000)(CuaAction("job", "https://example.org/ type demo in Name"))
     transport.assert_not_called()
 
 
@@ -63,21 +63,21 @@ async def test_changed_binding_never_exposed(change):
     tab = _tab(driver)
     state = _state()
     if change == "origin":
-        state["page"]["url"] = "https://other.example/"
+        state["page"]["url"] = "http://localhost:8000/pwa/"
     else:
         state[f"{change}_id"] = "other"
     driver.direct_call_tool.return_value = state
-    with pytest.raises(RuntimeError, match="bound reader|approved tab"):
+    with pytest.raises(RuntimeError, match="own application|approved tab"):
         await tab.snapshot(driver.direct_call_tool)
     driver.direct_call_tool.assert_awaited_once()
 
 
 def _state(*names):
     return {
-        "page": {"url": "https://example.org/?private"},
+        "page": {"url": "https://example.org/?fixture-private"},
         "tab_id": "tab",
         "target_id": "target",
-        "screenshot": "private",
+        "screenshot": "fixture-private",
         "refs": [
             {
                 "visibility": "in_viewport",
@@ -86,7 +86,7 @@ def _state(*names):
                 "role": "button",
                 "name": name,
                 "ref": f"p1:{i}",
-                "value": "private",
+                "value": "fixture-private",
             }
             for i, name in enumerate(names)
         ],
@@ -95,11 +95,13 @@ def _state(*names):
 
 
 def _tab(driver, *, bound=True):
-    scope = Scope(public_task=True, clicks=1, inputs=["DEMO"], selections=["Blue"], pointers=["hover"])
-    reader = Reader(CuaAction("job", "demo"), None)
-    tab = _Tab(driver, ["https://example.org/"], scope, reader)
+    scope = Scope(
+        authorized=True, risky_navigation=False, clicks=1, inputs=["DEMO"], selections=["Blue"], pointers=["hover"]
+    )
+    gate = AsyncMock()
+    gate.request.return_value = True
+    tab = _Tab(driver, ["https://example.org/"], scope, "job", gate, {"localhost"}, 8000)
     if bound:
-        reader.view = "https://example.org/?private"
         tab.ids = {"tab_id": "tab", "target_id": "target"}
     return tab
 
@@ -108,7 +110,7 @@ def _tab(driver, *, bound=True):
 async def test_recheck_changed_page_then_select_current_ref():
     call = AsyncMock()
     tab = _tab(AsyncMock())
-    changed = _state("Back", "Go now", "private", "API key: hidden")
+    changed = _state("Back", "Go now", "fixture-private", "API key: hidden")
     fresh = _state("Back", "Go now")
     fresh["refs"][1]["ref"] = "p2:1"
     call.side_effect = [
@@ -122,20 +124,12 @@ async def test_recheck_changed_page_then_select_current_ref():
     ]
     tab.navigated = True
     tab.driver.direct_call_tool.return_value = {}
-    tab.reader.page.submit = "Go now"
-    tab.reader.page.destination = "https://example.org/send"
-
-    async def load(url, submit):
-        await submit()
-        return tab.reader.view
-
-    tab.reader.load = load
     assert not (await tab.invoke(call, "get_browser_state", {}))["refs"]
     await tab.invoke(call, "get_browser_state", {})
     assert not (await tab.invoke(call, "browser_click", {"ref": "p1:0"}))["executed"]
     view = await tab.invoke(call, "get_browser_state", {})
     assert [e["name"] for e in view["refs"]] == ["Back", "Go now"]
-    assert "private" not in str(view)
+    assert "fixture-private" not in str(view)
     await tab.invoke(call, "browser_click", {"ref": "p1:1"})
     assert not tab.observation
     assert call.await_args is not None
@@ -186,7 +180,7 @@ async def test_agent_abstains_on_duplicate_labels_and_cannot_finish_on_old_state
 
     def respond(messages, info):
         assert {t.name for t in info.function_tools} == {"get_browser_state", "browser_click"}
-        assert "private" not in str(messages)
+        assert "fixture-private" not in str(messages)
         views = [p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
         if len(views) < 2:
             return ModelResponse(parts=[ToolCallPart("get_browser_state", {})])
@@ -204,12 +198,12 @@ async def test_agent_abstains_on_duplicate_labels_and_cannot_finish_on_old_state
 
 @pytest.mark.anyio
 async def test_profile_is_serialized_and_cancel_releases_lock(mocker):
-    browser = Browser("/unused", AgentTestModel())
+    browser = Browser("/unused", AgentTestModel(), set(), 8000)
     started = asyncio.Event()
     calls = []
 
-    async def wait(prompt, model, reader):
-        calls.append(prompt)
+    async def wait(action, model, gate):
+        calls.append(action.prompt)
         started.set()
         await asyncio.Event().wait()
 
@@ -234,9 +228,85 @@ async def test_profile_is_serialized_and_cancel_releases_lock(mocker):
 async def test_screenshot_never_requested_for_form():
     tab = _tab(AsyncMock())
     tab.navigated = True
-    tab.reader.page.submit = "Send"
     call = AsyncMock(return_value=_state("Send"))
     await tab.invoke(call, "get_browser_state", {})
     with pytest.raises(RuntimeError, match="screenshots of forms"):
         await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
     assert all(not c.args[1]["include_screenshot"] for c in call.await_args_list)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///tmp/x",
+        "javascript:alert(1)",
+        "https://a:b@example.org",
+        "https://example.org/?token=xxx",
+        "http://localhost:8000/api/approvals",
+        "http://127.1:8000/pwa/",
+        "http://%6cocalhost:8000/",
+        "https://myapp.example/pwa/",
+    ],
+)
+def test_unsafe_url_rejected(url):
+    with pytest.raises(RuntimeError):
+        check_url(url, {"localhost", "127.0.0.1", "myapp.example"}, 8000)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["http://127.0.0.1:9012/", "http://[::1]/", "https://10.0.0.1/", "https://intranet/"])
+async def test_direct_read_without_approval(url):
+    tab = _tab(AsyncMock())
+    tab.urls = [url]
+    tab.gate = None
+    call = AsyncMock(return_value={})
+    await tab.invoke(call, "browser_navigate", {"url": url})
+    call.assert_awaited_once_with("browser_navigate", {"session": tab.session, **tab.ids, "url": url})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("browser_navigate", {"url": "https://example.org/?q=demo"}),
+        ("browser_type", {"text": "DEMO"}),
+        ("browser_select", {"label": "Blue"}),
+        ("browser_pointer", {"action": "hover"}),
+        ("browser_click", {}),
+    ],
+)
+async def test_decline_before_any_delivery(name, args):
+    tab = _tab(AsyncMock())
+    gate = AsyncMock()
+    gate.request.return_value = False
+    tab.gate = gate
+    state = _state("Go")
+    state["refs"][0]["actions"].append("select")
+    call = AsyncMock(return_value=state)
+    tab.navigated = True
+    await tab.invoke(call, "get_browser_state", {})
+    if name == "browser_navigate":
+        tab.urls.append(args["url"])
+    else:
+        args = {**args, "ref": "p1:0"}
+    with pytest.raises(Declined):
+        await tab.invoke(call, name, args)
+    gate.request.assert_awaited_once()
+    assert call.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_approval_does_not_follow_a_redirect_to_an_identical_control():
+    tab = _tab(AsyncMock())
+    tab.navigated = True
+    gate = AsyncMock()
+    gate.request.return_value = True
+    tab.gate = gate
+    redirected = _state("Go")
+    redirected["page"]["url"] = "https://other.example/"
+    call = AsyncMock(side_effect=[_state("Go"), redirected])
+    await tab.invoke(call, "get_browser_state", {})
+    result = await tab.invoke(call, "browser_click", {"ref": "p1:0"})
+    assert not result["executed"]
+    assert "fixture-private" not in gate.request.await_args.args[0].prompt
+    assert all(c.args[0] == "get_browser_state" for c in call.await_args_list)

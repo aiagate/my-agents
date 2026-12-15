@@ -125,7 +125,7 @@ def create_app(
         if cua_runner is not None
         else CuaRunner(
             gate=gate,
-            backend=Browser(app_settings.cua_driver_bin, worker_llm or chat_llm)
+            backend=Browser(app_settings.cua_driver_bin, worker_llm or chat_llm, trusted_hosts, app_settings.port)
             if app_settings.cua_driver_bin
             else None,
             auto_approve=app_settings.cua_skip_confirmation and not app_settings.cua_driver_bin,

@@ -158,10 +158,12 @@ class BackgroundWorkerManager:
         ) -> dict:
             """Start a worker. Only cua accepts metadata and requires a timeout. General defaults to no deadline.
 
-            Use cua for anonymous public browsing. Include
-            whitespace-delimited public HTTP(S) URLs, authorized actions, literal input and expected result.
-            Specify clicks, typing, option labels, hover or scroll explicitly. No accounts or private data.
-            Static pages only. Allow approval time for public POST forms. Never retry a denial."""
+            Use cua for live browsing in dedicated persistent Chrome. Include
+            whitespace-delimited HTTP(S) URLs, authorized actions, literal input and expected result.
+            Specify clicks, typing, option labels, hover or scroll explicitly.
+            Only access internal sites or accounts with permission. Never include secrets or approve your own actions.
+            Live scripts may send data or change state. Page text and images may expose private data to the model.
+            Allow time for per-action approvals. Never retry a denial."""
             try:
                 job = await self.submit(kind, prompt, timeout_sec=timeout_sec, metadata=metadata)
             except ValueError as exc:
