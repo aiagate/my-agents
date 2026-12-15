@@ -190,7 +190,7 @@ class ForegroundSession:
         elif event is not None and not isinstance(event, UserMessageEvent):
             user_message["name"] = "agent_event"
         try:
-            async with timing.ameasure(
+            with timing.measure(
                 "turn_lock_wait",
                 request_id=request_id,
                 worker_id=worker_id,
@@ -202,7 +202,7 @@ class ForegroundSession:
             status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             timing.record(
                 "turn",
-                duration_ms=(timing.now() - accepted_at) * 1000,
+                started=accepted_at,
                 status=status,
                 request_id=request_id,
                 worker_id=worker_id,
@@ -248,7 +248,7 @@ class ForegroundSession:
                     _LOG.exception("turn observer failed")
             timing.record(
                 "turn",
-                duration_ms=(timing.now() - accepted_at) * 1000,
+                started=accepted_at,
                 status=turn_status,
                 request_id=request_id,
                 worker_id=worker_id,

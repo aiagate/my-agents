@@ -199,7 +199,7 @@ class BackgroundWorkerManager:
         owner = self.jobs.checkpoint(job.job_id)
         timing_fields = _worker_timing(job)
         resumed = job.status == "running"
-        async with timing.ameasure("worker", resumed=resumed, **timing_fields) as item:
+        with timing.measure("worker", resumed=resumed, **timing_fields) as item:
             try:
                 # Retain the caller's timeout across restarts.
                 timeout = job.payload["timeout_sec"]
@@ -244,7 +244,7 @@ class BackgroundWorkerManager:
             "event_id": timing.public_id(event.event_id),
             "event_type": event.event_type,
         }
-        async with timing.ameasure("worker_finish", **fields) as item:
+        with timing.measure("worker_finish", **fields) as item:
             if event.status != "completed":
                 item.mark("failed")
             # Keep the same event ID across a crash on either side of publication.

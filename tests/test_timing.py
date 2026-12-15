@@ -399,6 +399,8 @@ async def test_delivery_span_correlates_with_turn(tmp_path: Path, timing_logs: l
     entries = _logs(timing_logs)
     turn = next(entry for entry in entries if entry["span"] == "turn")
     delivery = next(entry for entry in entries if entry["span"] == "delivery")
+    model = next(entry for entry in entries if entry["span"] == "model_request")
+    assert turn["at_ms"] <= model["at_ms"] < delivery["at_ms"]
     assert delivery["request_id"] == turn["request_id"]
     assert delivery["event_type"] == "ag_ui"
     assert delivery["status"] == "ok"

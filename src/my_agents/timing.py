@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Generator
+from contextlib import contextmanager
 from time import monotonic
 from typing import Any
 
@@ -60,9 +60,8 @@ def public_id(value: str | None) -> str | None:
 def record(
     span: str,
     *,
-    duration_ms: float,
+    started: float,
     status: str = "ok",
-    at_ms: float | None = None,
     request_id: str | None = None,
     worker_id: str | None = None,
     parent_id: str | None = None,
@@ -74,8 +73,8 @@ def record(
     event_type: str | None = None,
 ) -> None:
     try:
-        if at_ms is None:
-            at_ms = (now() - _PROCESS_START) * 1000
+        at_ms = (started - _PROCESS_START) * 1000
+        duration_ms = (monotonic() - started) * 1000
         payload: dict[str, Any] = {
             "event": "timing",
             "source": "server",
@@ -107,19 +106,14 @@ class _Measurement:
     def __init__(self, span: str, fields: dict[str, Any]) -> None:
         self.span, self.fields = span, fields
         self.status: str | None = None
-        try:
-            self.started = monotonic()
-            self.at_ms: float | None = (self.started - _PROCESS_START) * 1000
-        except BaseException:
-            self.started = None
-            self.at_ms = None
+        self.started = now()
 
     def mark(self, status: str) -> None:
         self.status = status
 
     def finish(self, exc_type: type[BaseException] | None) -> None:
         try:
-            if self.started is None:
+            if not self.started:
                 return
             if self.status is not None:
                 status = self.status
@@ -131,9 +125,8 @@ class _Measurement:
                 status = "ok"
             record(
                 self.span,
-                duration_ms=(monotonic() - self.started) * 1000,
+                started=self.started,
                 status=status,
-                at_ms=self.at_ms,
                 **self.fields,
             )
         except BaseException:
@@ -142,18 +135,6 @@ class _Measurement:
 
 @contextmanager
 def measure(span: str, **fields: Any) -> Generator[_Measurement]:
-    item = _Measurement(span, fields)
-    try:
-        yield item
-    except BaseException as exc:
-        item.finish(type(exc))
-        raise
-    else:
-        item.finish(None)
-
-
-@asynccontextmanager
-async def ameasure(span: str, **fields: Any) -> AsyncGenerator[_Measurement]:
     item = _Measurement(span, fields)
     try:
         yield item
@@ -201,7 +182,7 @@ def hooks(
             errors["model"] = False
         except BaseException:
             seq = None
-        async with ameasure("model_request", seq=seq, **base) as item:
+        with measure("model_request", seq=seq, **base) as item:
             try:
                 return await handler(request_context)
             except asyncio.CancelledError:
@@ -218,7 +199,7 @@ def hooks(
             errors["tool"] = False
         except BaseException:
             seq, tool = None, None
-        async with ameasure("tool", tool=tool, seq=seq, **base) as item:
+        with measure("tool", tool=tool, seq=seq, **base) as item:
             try:
                 result = await handler(args)
             except asyncio.CancelledError:

@@ -22,7 +22,7 @@ class EventConsumer:
             "event_type": event.event_type,
             "worker_id": timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None,
         }
-        async with timing.ameasure("event_handle", **fields) as item:
+        with timing.measure("event_handle", **fields) as item:
             try:
                 await self.bus.mark_in_progress(event.event_id)
                 await self.handle_event(event)

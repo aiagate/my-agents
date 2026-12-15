@@ -243,7 +243,7 @@ class AgUIService:
                     delivery_status = "ok"
                 timing.record(
                     "delivery",
-                    duration_ms=(timing.now() - turn.done_at) * 1000,
+                    started=turn.done_at,
                     status=delivery_status,
                     request_id=timing.public_id(turn.id),
                     actor="delivery",
