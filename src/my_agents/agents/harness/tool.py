@@ -22,11 +22,10 @@ def execution_tools(sandbox: BashExecutor, runner: CuaRunner | None) -> Function
         async def run_cua(ctx: RunContext, prompt: NonEmpty, timeout_sec: Timeout, metadata: dict | None = None) -> str:
             """Use dedicated persistent Chrome. Prefer dispatch_worker(kind="cua") when available.
 
-            Specify whitespace-delimited HTTP(S) URLs, authorized actions, literal input and expected result.
-            Specify clicks, typing, option labels, hover or scroll explicitly.
-            Only access internal sites or accounts with permission. Never include secrets or approve your own actions.
-            Live scripts may send data or change state. Page text and images may expose private data to the model.
-            Allow time for per-action approvals. Never retry a denial."""
+            Describe the goal and any relevant starting URL or page context. The browser agent chooses actions,
+            re-observes pages and decides when the task is done. Normal browsing and investigation are free;
+            sending data, changing pages and sharing screenshots require user approval. Never include secrets
+            or approve your own actions. Allow time for approvals and stop after a denial."""
             try:
                 return (await runner.run(ctx.run_id or uuid4().hex, prompt, metadata, timeout_sec=timeout_sec)).output
             except PermissionError as exc:

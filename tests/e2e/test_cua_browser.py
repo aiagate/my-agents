@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import BinaryImage, ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import BinaryImage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel as AgentTestModel
 
@@ -27,7 +27,9 @@ FORM = """
     <select id="color" aria-label="Color"><option>Red</option><option>Blue</option></select>
     <button>Go now!</button>`;
     document.querySelector("button").onclick = () => {
-        document.body.innerText = "Done " + msg.value + " " + color.value;
+        document.body.innerText =
+            "Done " + msg.value + " " + color.value +
+            " contact test@example.org price 123456 code abcdefghijklmnopqrstuvwxyz";
         document.body.insertAdjacentHTML("beforeend", '<input type="search" value="private-fixture">');
     };
     </script></body>"""
@@ -53,6 +55,16 @@ def _serve(html: str):
             thread.join()
 
 
+def _has_image(messages) -> bool:
+    return any(
+        isinstance(item, BinaryImage)
+        for m in messages
+        for p in m.parts
+        if isinstance(getattr(p, "content", None), list)
+        for item in p.content
+    )
+
+
 def _client(tmp_path: Path, binary: str, url: str):
     settings = Settings(
         obsidian_vault_path=tmp_path / "vault",
@@ -68,16 +80,6 @@ def _client(tmp_path: Path, binary: str, url: str):
             return ModelResponse(parts=[ToolCallPart(name, kwargs)])
 
         assert "private-fixture" not in str(messages)
-        if not info.function_tools:
-            return call(
-                info.output_tools[0].name,
-                authorized=True,
-                risky_navigation=False,
-                inputs=["DEMO"],
-                selections=["Blue"],
-                clicks=1,
-                pointers=["hover"],
-            )
         assert {tool.name for tool in info.function_tools} == {
             "get_browser_state",
             "browser_navigate",
@@ -87,36 +89,31 @@ def _client(tmp_path: Path, binary: str, url: str):
             "browser_pointer",
         }
         for tool in info.function_tools:
-            assert not {"session", "pid", "tab_id", "target_id", "x", "y"}.intersection(
-                tool.parameters_json_schema["properties"]
-            )
+            assert not {"session", "pid", "tab_id", "target_id"}.intersection(tool.parameters_json_schema["properties"])
         history = [part for m in messages for part in m.parts if isinstance(part, ToolReturnPart)]
         if not history:
             return call("browser_navigate", url=url)
         if history[-1].tool_name != "get_browser_state":
             return call("get_browser_state")
         view = history[-1].content
-        names = {e["name"]: e["ref"] for e in view["refs"]}
+        refs = view["refs"]
+        names = {e["name"]: e["ref"] for e in refs + view["content_refs"] if e["name"]}
         assert "Password" not in names
-        if "Done DEMO Blue" in names:
-            if not any(
-                isinstance(item, BinaryImage)
-                for m in messages
-                for p in m.parts
-                if isinstance(getattr(p, "content", None), list)
-                for item in p.content
-            ):
+        done = {p.tool_name for p in history if isinstance(p.content, dict) and p.content.get("status") == "ok"}
+        if any("Done DEMO Blue" in name for name in names):
+            if not _has_image(messages):
                 return call("get_browser_state", include_screenshot=True)
-            return call(info.output_tools[0].name, status="completed", observation=view["observation"])
+            return ModelResponse(
+                parts=[
+                    TextPart("Done DEMO Blue; contact test@example.org price 123456 code abcdefghijklmnopqrstuvwxyz")
+                ]
+            )
         if "Your message" not in names:
             return call("get_browser_state")
-        done = {p.tool_name for p in history if p.content.get("status") == "ok"}
         if "browser_type" not in done:
             return call("browser_type", ref=names["Your message"], text="DEMO")
         if "browser_select" not in done:
             return call("browser_select", ref=names["Color"], label="Blue")
-        if "browser_pointer" not in done:
-            return call("browser_pointer", ref=names["Go now!"], action="hover")
         if "browser_click" not in done:
             return call("browser_click", ref=names["Go now!"])
         return call("get_browser_state")
@@ -131,29 +128,37 @@ def _client(tmp_path: Path, binary: str, url: str):
     )
 
 
-def _job(client: TestClient, url: str, approve: bool):
-    prompt = f"{url} type DEMO in Message, select Blue, hover and click Go, verify Done DEMO Blue"
+def _job(client: TestClient, url: str, deny: str | None = None):
+    prompt = f"Open {url}, enter DEMO in Message, select Blue, click Go and verify Done DEMO Blue"
     response = client.post("/api/jobs", json={"kind": "cua", "prompt": prompt, "timeout_sec": 30})
     assert response.status_code == 202
     job_id = response.json()["job_id"]
     deadline = time.monotonic() + 30
     seen = []
+    expected = ["browser_type", "browser_select", "browser_click", "画像"]
     while time.monotonic() < deadline:
         if pending := client.get("/api/approvals").json():
             (request,) = pending
             summary = request["action_summary"]
             assert request["task_id"] == job_id
             assert url in summary
-            assert ["browser_type", "browser_select", "browser_pointer", "browser_click", "画像"][len(seen)] in summary
+            assert expected[len(seen)] in summary
             seen.append(request["request_id"])
+            approved = deny is None or deny not in summary
             assert client.post(
-                "/api/approvals",
-                json={"request_id": request["request_id"], "approved": approve or "browser_click" not in summary},
+                "/api/approvals", json={"request_id": request["request_id"], "approved": approved}
             ).json()["resolved"]
         job = client.get(f"/api/jobs/{job_id}").json()
         if job["status"] in ("failed", "completed"):
             assert job["status"] == "completed", job["result_summary"]
-            assert len(seen) == (5 if approve else 4)
+            if deny is None:
+                assert len(seen) == 4
+                assert "Done DEMO Blue" in job["result_summary"]
+                assert "test@example.org" in job["result_summary"]
+                assert "abcdefghijklmnopqrstuvwxyz" in job["result_summary"]
+            else:
+                assert len(seen) == 3
+                assert "stopped by user" in job["result_summary"]
             return job
         time.sleep(0.05)
     pytest.fail("job did not finish")
@@ -177,17 +182,18 @@ def test_isolated_browser(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("my_agents.execution.browser._PROFILE", profile)
     with _serve(FORM) as url:
         with _client(tmp_path, os.environ["TEST_CUA_DRIVER_BIN"], url) as client:
-            for approve in (False, True):
+            for deny in (None, "browser_click"):
                 calls.clear()
-                job = _job(client, url, approve)
+                job = _job(client, url, deny)
                 assert calls[-1][0] == "end_session"
                 actions = [(name, args) for name, args in calls if "tab_id" in args]
                 assert len({(a["session"], a["target_id"], a["tab_id"]) for _, a in actions}) == 1
                 assert all(a["url"] == url for n, a in actions if n == "browser_navigate")
-                if approve is False:
+                if deny is not None:
                     assert "stopped by user" in job["result_summary"]
                     assert not any(n == "browser_click" for n, a in actions)
                 else:
+                    assert any(n == "browser_click" for n, a in actions)
                     assert any(a.get("include_screenshot") for n, a in actions)
 
 
@@ -196,7 +202,7 @@ def test_isolated_browser(tmp_path: Path, monkeypatch):
 async def test_driver_owned_profile_keeps_only_dummy_marker_across_sessions(monkeypatch):
     import asyncio
 
-    from my_agents.execution.browser import Scope, _Tab, _transport
+    from my_agents.execution.browser import _Tab, _transport
 
     marker = """<body><script>
             const db = indexedDB.open("fixture", 1);
@@ -213,8 +219,7 @@ async def test_driver_owned_profile_keeps_only_dummy_marker_across_sessions(monk
     with _serve(marker) as url:
         for expected in ("fresh", "retained"):
             async with asyncio.timeout(30), MCPToolset(_transport(os.environ["TEST_CUA_DRIVER_BIN"])) as driver:
-                scope = Scope(authorized=True, risky_navigation=False, clicks=0, inputs=[], selections=[], pointers=[])
-                tab = _Tab(driver, [url], scope, "fixture", None, set(), 8000)
+                tab = _Tab(driver, "fixture", None, set(), 8000)
                 try:
                     await tab.call("start_session", capture_scope="window")
                     await tab.open()
