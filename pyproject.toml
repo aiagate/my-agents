@@ -21,6 +21,8 @@ dependencies = [
     "cryptography>=51.0.1",
     "requests>=2.34.2",
     "pydantic-ai-slim[ag-ui,mcp,openai]>=2.81,<3",
+    "aiohttp>=3.14.5",
+    "beautifulsoup4>=4.15.0",
 ]
 
 [dependency-groups]

@@ -45,17 +45,11 @@ class CuaRunner:
         if action.metadata.get("approval") == "block":
             raise PermissionError("CUA action blocked")
         async with asyncio.timeout(timeout_sec):
-            browser = isinstance(self.backend, Browser)
-            if browser or not self.auto_approve:
+            if isinstance(self.backend, Browser):
+                return await self.backend(action, self.gate)
+            if not self.auto_approve:
                 if self.gate is None:
                     raise RuntimeError("CUA approval required but no gate configured")
-                request = action
-                if browser:
-                    notice = (
-                        "専用 Chrome で操作し、表示中の操作要素の名前や本文を"
-                        "設定先の AI モデルに送信します。公開ページ専用です。"
-                    )
-                    request = CuaAction(task_id, f"{notice}\n{prompt}", action.metadata)
-                if not await self.gate.request(request):
+                if not await self.gate.request(action):
                     raise PermissionError("CUA action denied")
             return await self.backend(action)

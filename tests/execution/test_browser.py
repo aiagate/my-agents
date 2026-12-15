@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,6 +11,7 @@ from pydantic_ai.models.test import TestModel as AgentTestModel
 
 from my_agents.execution import CuaAction
 from my_agents.execution.browser import Browser, Scope, _process, _Tab, _transport
+from my_agents.execution.public_web import Reader
 
 
 def test_driver_has_no_inherited_profile_grant(monkeypatch):
@@ -18,7 +20,7 @@ def test_driver_has_no_inherited_profile_grant(monkeypatch):
     assert transport.command == "/usr/bin/env"
     assert transport.args[0] == "-i"
     assert "CUA_DRIVER_PERMISSION_MODE=standard" in transport.args
-    assert transport.args[-3:] == ["/driver", "mcp", "--text-only"]
+    assert transport.args[-2:] == ["/driver", "mcp"]
 
 
 @pytest.mark.anyio
@@ -47,7 +49,11 @@ async def test_unowned_profile_rejected_before_window_lookup():
     driver.direct_call_tool.assert_awaited_once()
     name, args = driver.direct_call_tool.await_args.args
     assert name == "browser_prepare"
-    assert args == {"session": args["session"], "allow_launch": True, "profile": {"mode": "isolated_new"}}
+    assert args == {
+        "session": args["session"],
+        "allow_launch": True,
+        "profile": {"mode": "isolated_named", "name": "my-agents-public"},
+    }
 
 
 @pytest.mark.anyio
@@ -61,7 +67,7 @@ async def test_changed_binding_never_exposed(change):
     else:
         state[f"{change}_id"] = "other"
     driver.direct_call_tool.return_value = state
-    with pytest.raises(RuntimeError, match="cross-origin|approved tab"):
+    with pytest.raises(RuntimeError, match="bound reader|approved tab"):
         await tab.snapshot(driver.direct_call_tool)
     driver.direct_call_tool.assert_awaited_once()
 
@@ -90,9 +96,10 @@ def _state(*names):
 
 def _tab(driver, *, bound=True):
     scope = Scope(public_task=True, clicks=1, inputs=["DEMO"], selections=["Blue"], pointers=["hover"])
-    tab = _Tab(driver, "https://example.org/", scope)
+    reader = Reader(CuaAction("job", "demo"), None)
+    tab = _Tab(driver, ["https://example.org/"], scope, reader)
     if bound:
-        tab.origin = ("https", "example.org", 443)
+        reader.view = "https://example.org/?private"
         tab.ids = {"tab_id": "tab", "target_id": "target"}
     return tab
 
@@ -105,7 +112,6 @@ async def test_recheck_changed_page_then_select_current_ref():
     fresh = _state("Back", "Go now")
     fresh["refs"][1]["ref"] = "p2:1"
     call.side_effect = [
-        {},
         _state(),
         _state("Go"),
         changed,
@@ -114,7 +120,16 @@ async def test_recheck_changed_page_then_select_current_ref():
         {"delivery": {"mode": "background"}},
         _state("Done"),
     ]
-    await tab.invoke(call, "browser_navigate", {"url": tab.url})
+    tab.navigated = True
+    tab.driver.direct_call_tool.return_value = {}
+    tab.reader.page.submit = "Go now"
+    tab.reader.page.destination = "https://example.org/send"
+
+    async def load(url, submit):
+        await submit()
+        return tab.reader.view
+
+    tab.reader.load = load
     assert not (await tab.invoke(call, "get_browser_state", {}))["refs"]
     await tab.invoke(call, "get_browser_state", {})
     assert not (await tab.invoke(call, "browser_click", {"ref": "p1:0"}))["executed"]
@@ -142,7 +157,7 @@ async def test_recheck_changed_page_then_select_current_ref():
         ("browser_click", {"x": 0, "y": 0}),
         ("browser_click", {"ref": "stale"}),
         ("browser_select", {"ref": "p1:0", "value": "hidden"}),
-        ("get_browser_state", {"include_screenshot": True}),
+        ("get_browser_state", {"screenshot_clip": {}}),
         ("get_browser_state", {"pid": 1}),
         ("end_session", {}),
     ],
@@ -185,3 +200,43 @@ async def test_agent_abstains_on_duplicate_labels_and_cannot_finish_on_old_state
     else:
         assert (await tab.interact("Click Go", FunctionModel(respond))).status == "ambiguous"
     assert [c.args[0] for c in direct.await_args_list] == ["get_browser_state", "get_browser_state"]
+
+
+@pytest.mark.anyio
+async def test_profile_is_serialized_and_cancel_releases_lock(mocker):
+    browser = Browser("/unused", AgentTestModel())
+    started = asyncio.Event()
+    calls = []
+
+    async def wait(prompt, model, reader):
+        calls.append(prompt)
+        started.set()
+        await asyncio.Event().wait()
+
+    mocker.patch.object(browser, "_run", side_effect=wait)
+    first = asyncio.create_task(browser(CuaAction("1", "first")))
+    await started.wait()
+    started.clear()
+    second = asyncio.create_task(browser(CuaAction("2", "second")))
+    await asyncio.sleep(0)
+    assert calls == ["first"]
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await asyncio.wait_for(started.wait(), 1)
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert calls == ["first", "second"]
+
+
+@pytest.mark.anyio
+async def test_screenshot_never_requested_for_form():
+    tab = _tab(AsyncMock())
+    tab.navigated = True
+    tab.reader.page.submit = "Send"
+    call = AsyncMock(return_value=_state("Send"))
+    await tab.invoke(call, "get_browser_state", {})
+    with pytest.raises(RuntimeError, match="screenshots of forms"):
+        await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
+    assert all(not c.args[1]["include_screenshot"] for c in call.await_args_list)
