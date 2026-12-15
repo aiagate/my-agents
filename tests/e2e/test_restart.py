@@ -247,3 +247,34 @@ async def test_accepted_turn_survives_shutdown_before_first_task_step(tmp_path):
     async with app.router.lifespan_context(app):
         await until(lambda: model.calls and not app.state.session.snapshot().busy)
         assert [m["content"] for m in app.state.history.load()] == ["accepted", "recovered"]
+
+
+@pytest.mark.anyio
+async def test_failed_worker_notifies_chat_before_followup_and_survives_stop(tmp_path):
+    parent = ScriptedModel()
+    entered = asyncio.Event()
+
+    async def wait_for_stop(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    parent.respond.side_effect = wait_for_stop
+    worker = ScriptedModel([TimeoutError("private provider details")])
+    app = app_for(tmp_path, parent, worker=worker)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        job = await app.state.workers.submit("general", "fixture")
+        await entered.wait()
+        session = app.state.session
+        [(_, notice)] = list(session.visible_messages())
+        assert notice["role"] == "assistant"
+        assert job.job_id in notice["content"]
+        assert "タイムアウト" in notice["content"]
+        assert "private provider details" not in str(parent.calls)
+        assert notice["content"] in str(parent.calls[0])
+        assert await session.stop_turn(session.snapshot().active_turn_id)
+
+    restarted = ScriptedModel()
+    app = app_for(tmp_path, restarted)
+    async with app.router.lifespan_context(app):
+        assert list(app.state.session.visible_messages()) == [(0, notice)]
+        assert not restarted.calls

@@ -530,3 +530,19 @@ async def test_reasoning_field_survives_pruning_and_next_turn(tmp_path: Path, bu
         assert assistant["tool_calls"][0]["id"] == "p"
         result = next(m for m in messages if m["role"] == "tool")
         assert result["tool_call_id"] == "p" and result["content"] == "pruned"
+
+
+@pytest.mark.anyio
+async def test_cua_failure_notice_precedes_followup_and_stays_in_context(tmp_path: Path, bus: EventBus) -> None:
+    model = ScriptedModel([reply("次の手順", ()), reply("了解", ())])
+    session = _session(tmp_path, bus, model)
+    event = WorkerCompletedEvent(
+        task_id="browser-1", kind="cua", status="failed", summary="ModelTimeoutError: private response"
+    )
+    await session.handle_event(event)
+    await session.run_turn("続きは？")
+    notice, followup, question, answer = [m for _, m in session.visible_messages()]
+    assert "ブラウザ操作" in notice["content"] and "モデルの応答" in notice["content"]
+    assert notice["content"] in str(model.calls[1])
+    assert "private response" not in str(model.calls)
+    assert [m["content"] for m in (followup, question, answer)] == ["次の手順", "続きは？", "了解"]

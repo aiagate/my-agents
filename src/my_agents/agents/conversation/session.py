@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -42,6 +43,18 @@ _LOG = logging.getLogger(__name__)
 
 type UserContent = str | list[dict[str, Any]]
 type MessageListener = Callable[[dict[str, Any]], None]
+
+
+def _worker_failure(event: WorkerCompletedEvent) -> str:
+    # Exception details can contain provider responses or page contents.
+    worker = "ブラウザ操作" if event.kind == "cua" else "一般"
+    task = f"（{event.task_id}）" if re.fullmatch(r"[a-zA-Z0-9_-]+", event.task_id) else ""
+    reason = {
+        "ModelTimeoutError": "モデルの応答がタイムアウトしました。",
+        "TimeoutError": "処理がタイムアウトしました。",
+        "ModelConnectionError": "モデルに接続できませんでした。",
+    }.get(event.summary.partition(":")[0], "")
+    return f"{worker}サブエージェント{task}の作業が失敗しました。{reason}"
 
 
 class History(Protocol):
@@ -100,7 +113,10 @@ class ForegroundSession:
 
     def visible_messages(self):
         for index, entry in enumerate(self.history.load()):
-            if entry["role"] in {"user", "assistant", "tool"} and entry.get("name") != "agent_event":
+            if entry.get("name") == "worker_failure":
+                # Show the event immediately, even if the follow-up model call never finishes.
+                yield index, {"role": "assistant", "content": entry["content"]}
+            elif entry["role"] in {"user", "assistant", "tool"} and entry.get("name") != "agent_event":
                 yield index, entry
 
     def resolve_approval(self, request_id: str, approved: bool) -> bool:
@@ -147,7 +163,10 @@ class ForegroundSession:
         turn_id: str,
     ) -> str:
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
-        if event is not None and not isinstance(event, UserMessageEvent):
+        if isinstance(event, WorkerCompletedEvent) and event.status == "failed":
+            user_message["name"] = "worker_failure"
+            user_message["content"] = _worker_failure(event)
+        elif event is not None and not isinstance(event, UserMessageEvent):
             user_message["name"] = "agent_event"
         await self._turn_lock.acquire()
         self._active_turn_id = turn_id
@@ -187,13 +206,18 @@ class ForegroundSession:
         on_delta: Callable[[str], None] | None,
         event: Event | None,
     ) -> str:
-        proactive = user_message.get("name") == "agent_event"
+        proactive = user_message.get("name") in {"agent_event", "worker_failure"}
         system_prompt = self.harness.instructions(
             foreground=True,
             proactive=proactive,
             scheduled=isinstance(event, ScheduledTaskEvent),
             can_dispatch=self.can_dispatch,
         )
+        if user_message.get("name") == "worker_failure":
+            system_prompt += (
+                "\nThe worker failure notice is already visible. Explain what remains unfinished and the next "
+                "step using the original delegation. Do not repeat the notice or automatically retry the work."
+            )
         if self.scheduler:
             now = self.scheduler.now()
             system_prompt += f"\n\nScheduler time: {now.isoformat()} ({now.tzinfo})."
