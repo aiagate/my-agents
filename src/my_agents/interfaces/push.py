@@ -15,7 +15,8 @@ import requests
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi import APIRouter, Body, HTTPException
-from pydantic import BaseModel, StrictBool, field_validator
+from py_vapid import Vapid
+from pydantic import BaseModel, HttpUrl, StrictBool, ValidationError, field_validator
 from pywebpush import WebPushException, webpush
 
 from my_agents.events import Event, HeartbeatEvent, McpNotificationEvent, ScheduledTaskEvent, WorkerCompletedEvent
@@ -39,6 +40,16 @@ _MESSAGES: dict[PushKind, str] = {
 
 def _encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _https_contact(subject: str) -> bool:
+    if not subject.lower().startswith("https://"):
+        return False
+    try:
+        url = HttpUrl(subject)
+    except ValidationError:
+        return False
+    return url.username is None and url.password is None
 
 
 class DisplayOptions(BaseModel):
@@ -101,9 +112,11 @@ class Push:
             secret = key.private_numbers().private_value.to_bytes(32)
             db.execute("INSERT OR IGNORE INTO push_key VALUES (1, ?)", (secret,))
             secret = db.execute("SELECT secret FROM push_key WHERE id=1").fetchone()[0]
-        self._secret = _encode(secret)
-        public = ec.derive_private_key(int.from_bytes(secret), ec.SECP256R1()).public_key()
-        self.public_key = _encode(public.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint))
+        private = ec.derive_private_key(int.from_bytes(secret), ec.SECP256R1())
+        # py-vapid 1.9.6 rejects HTTPS contacts with ports or paths. Validate those
+        # URLs here and sign the original sub, keeping strict checks for mailto.
+        self._vapid = Vapid(private_key=private, conf={"no-strict": _https_contact(subject)})
+        self.public_key = _encode(private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint))
 
     def remove(self, sub: Subscription):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -115,7 +128,7 @@ class Push:
                 webpush(
                     subscription_info=sub.model_dump(),
                     data=json.dumps({"body": body, "tag": tag}),
-                    vapid_private_key=self._secret,
+                    vapid_private_key=self._vapid,
                     vapid_claims={"sub": self.subject},
                     requests_session=session,
                     timeout=10,

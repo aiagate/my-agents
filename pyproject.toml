@@ -21,6 +21,7 @@ dependencies = [
     "cryptography>=51.0.1",
     "requests>=2.34.2",
     "pydantic-ai-slim[ag-ui,mcp,openai]>=2.81,<3",
+    "py-vapid>=1.9.6",
 ]
 
 [dependency-groups]

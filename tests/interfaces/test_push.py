@@ -1,9 +1,11 @@
 import base64
+import json
 from unittest.mock import patch
 
 import pytest
 import requests
 from fastapi.testclient import TestClient
+from py_vapid import Vapid
 
 from my_agents.config import Settings
 from my_agents.main import create_app
@@ -29,11 +31,13 @@ def device(client):
     }
 
 
-def test_subscription_and_encrypted_push(settings):
+@pytest.mark.parametrize("subject", ["https://example.com:8443", "https://example.com/contact", "mailto:a@example.com"])
+def test_subscription_and_encrypted_push(settings, subject):
     with TestClient(create_app(settings)) as client:
         sub = device(client)
         for _ in range(2):
             assert client.post("/api/push/subscriptions", json=sub).json() == []
+    settings.push_subject = subject
     with TestClient(create_app(settings)) as client, patch("requests.Session.post") as post:
         assert device(client) == sub
         response = requests.Response()
@@ -43,11 +47,27 @@ def test_subscription_and_encrypted_push(settings):
         post.assert_called_once()
         kwargs = post.call_args.kwargs
         assert kwargs["allow_redirects"] is False
-        assert kwargs["headers"]["authorization"].startswith("vapid ")
+        authorization = kwargs["headers"]["authorization"]
+        assert Vapid.verify(authorization)
+        assert authorization.endswith(",k=" + sub["keys"]["p256dh"])
+        payload = authorization.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+        assert claims["sub"] == subject
+        assert claims["aud"] == "https://web.push.apple.com"
         assert kwargs["headers"]["content-encoding"] == "aes128gcm"
         assert client.request("DELETE", "/api/push/subscriptions", json=sub).status_code == 204
         assert client.post("/api/push/test", json=sub).status_code == 404
         post.assert_called_once()
+
+
+@pytest.mark.parametrize("subject", ["https://example.com:99999", "http://example.com", "mailto:invalid"])
+def test_invalid_contact_fails_before_delivery(settings, subject):
+    from my_agents.interfaces.push import Push, Subscription
+
+    with TestClient(create_app(settings)) as client, patch("requests.Session.post") as post:
+        push = Push(settings.db_path, subject)
+        assert not push.send(Subscription.model_validate(device(client)), "dummy", "test")
+        post.assert_not_called()
 
 
 def test_reject_invalid_destination(settings):
@@ -118,7 +138,6 @@ async def test_approval_and_worker_notifications_exclude_content(settings):
 
 @pytest.mark.anyio
 async def test_preferences_per_device_survive_upgrade_and_registration(settings):
-    import json
     import sqlite3
     from contextlib import closing
 
