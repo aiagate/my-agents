@@ -134,16 +134,31 @@
   function fitViewport(node: HTMLElement) {
     const viewport = window.visualViewport;
     if (!viewport) return;
+    // A standalone PWA can report a shorter visual viewport even at rest.
+    // Use the fixed layout bounds until the keyboard shrinks that viewport.
+    let restingHeight = viewport.height;
     const fit = () => {
       if (viewport.scale !== 1) return;
+      // WebKit can scroll the document independently of the visual viewport.
+      if (window.scrollY !== 0) window.scrollTo(0, 0);
+      if (document.activeElement !== editor) restingHeight = viewport.height;
+      if (viewport.height >= restingHeight) {
+        node.style.removeProperty("top");
+        node.style.removeProperty("--view-height");
+        return;
+      }
       node.style.top = `${viewport.offsetTop}px`;
       node.style.setProperty("--view-height", `${viewport.height}px`);
     };
     fit();
+    node.addEventListener("focusout", fit);
+    window.addEventListener("scroll", fit);
     viewport.addEventListener("resize", fit);
     viewport.addEventListener("scroll", fit);
     return {
       destroy() {
+        node.removeEventListener("focusout", fit);
+        window.removeEventListener("scroll", fit);
         viewport.removeEventListener("resize", fit);
         viewport.removeEventListener("scroll", fit);
       },

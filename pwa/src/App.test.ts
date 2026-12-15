@@ -85,3 +85,43 @@ it("keeps multiline drafts editable during a turn and offline without sending on
   expect(editor.value).toBe("次の質問\n変換中");
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it("uses the full layout at rest and confines keyboard panning to the visual viewport", () => {
+  const viewport = Object.assign(new EventTarget(), { height: 780, offsetTop: 0, scale: 1 });
+  vi.stubGlobal("visualViewport", viewport);
+  const scrollTo = vi.fn();
+  vi.stubGlobal("scrollTo", scrollTo);
+  const { target, editor } = render();
+  const style = target.querySelector<HTMLElement>(".app")!.style;
+  const height = () => style.getPropertyValue("--view-height");
+  expect(height()).toBe("");
+
+  editor.focus();
+  viewport.height = 440;
+  viewport.offsetTop = 100;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(height()).toBe("440px");
+  expect(style.top).toBe("100px");
+
+  vi.stubGlobal("scrollY", 32);
+  window.dispatchEvent(new Event("scroll"));
+  expect(scrollTo).toHaveBeenCalledWith(0, 0);
+  viewport.scale = 2;
+  viewport.height = 220;
+  viewport.dispatchEvent(new Event("resize"));
+  window.dispatchEvent(new Event("scroll"));
+  expect(scrollTo).toHaveBeenCalledTimes(1);
+  expect(height()).toBe("440px");
+
+  viewport.scale = 1;
+  viewport.height = 780;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(height()).toBe("");
+  expect(style.top).toBe("");
+
+  viewport.height = 440;
+  viewport.dispatchEvent(new Event("resize"));
+  editor.blur();
+  expect(height()).toBe("");
+  expect(style.top).toBe("");
+});
