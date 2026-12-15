@@ -5,7 +5,7 @@ import pytest
 from mcp.types import Tool
 from pydantic_ai import ModelRetry
 from pydantic_ai.mcp import MCPToolset
-from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import BinaryImage, ModelResponse, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel as AgentTestModel
 
@@ -225,14 +225,71 @@ async def test_profile_is_serialized_and_cancel_releases_lock(mocker):
 
 
 @pytest.mark.anyio
-async def test_screenshot_never_requested_for_form():
+@pytest.mark.parametrize(("role", "value"), [("searchbox", ""), ("textbox", "dummy-input")])
+async def test_screenshot_of_form_requires_approval(role, value):
     tab = _tab(AsyncMock())
     tab.navigated = True
+    gate = AsyncMock()
+    gate.request.return_value = True
+    tab.gate = gate
+    state = _state("Search")
+    state["refs"][0].update(role=role, value=value)
+    image = BinaryImage(data=b"dummy", media_type="image/png")
+
+    async def driver(name, args):
+        if args["include_screenshot"]:
+            gate.request.assert_awaited_once()
+            assert args == {"session": tab.session, **tab.ids, "include_screenshot": True, "include_snapshot": False}
+            return [image]
+        return state
+
+    with pytest.raises(ModelRetry, match="Read the text"):
+        await tab.invoke(driver, "get_browser_state", {"include_screenshot": True})
+    view = await tab.invoke(driver, "get_browser_state", {})
+    assert "dummy-input" not in str(view)
+    result = await tab.invoke(driver, "get_browser_state", {"include_screenshot": True})
+    assert result.content == [image]
+    gate.request.assert_awaited_once()
+    prompt = gate.request.await_args.args[0].prompt
+    assert "入力内容" in prompt and "画像" in prompt
+    assert "dummy-input" not in prompt and "fixture-private" not in prompt
+
+
+@pytest.mark.anyio
+async def test_declined_form_screenshot_stops_without_capture(mocker):
+    tab = _tab(AsyncMock())
+    tab.navigated = True
+    gate = AsyncMock()
+    gate.request.return_value = False
+    tab.gate = gate
     call = AsyncMock(return_value=_state("Send"))
     await tab.invoke(call, "get_browser_state", {})
-    with pytest.raises(RuntimeError, match="screenshots of forms"):
-        await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
+
+    async def run(action, model, gate):
+        return await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
+
+    browser = Browser("/unused", AgentTestModel(), set(), 8000)
+    mocker.patch.object(browser, "_run", side_effect=run)
+    result = await browser(CuaAction("job", "capture"), gate)
+    assert "stopped by user" in result.output
+    gate.request.assert_awaited_once()
     assert all(not c.args[1]["include_screenshot"] for c in call.await_args_list)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("during_capture", [False, True])
+async def test_form_screenshot_discarded_on_page_change(during_capture):
+    tab = _tab(AsyncMock())
+    tab.navigated = True
+    state = _state("Send")
+    changed = _state("Send")
+    changed["page"]["url"] = "https://example.org/?changed"
+    capture = [state, [BinaryImage(data=b"dummy", media_type="image/png")]] if during_capture else []
+    call = AsyncMock(side_effect=[state, state, *capture, changed])
+    await tab.invoke(call, "get_browser_state", {})
+    with pytest.raises(RuntimeError, match="page changed"):
+        await tab.invoke(call, "get_browser_state", {"include_screenshot": True})
+    assert any(c.args[1]["include_screenshot"] for c in call.await_args_list) == during_capture
 
 
 @pytest.mark.parametrize(

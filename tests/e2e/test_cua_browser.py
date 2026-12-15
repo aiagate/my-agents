@@ -28,6 +28,7 @@ FORM = """
     <button>Go now!</button>`;
     document.querySelector("button").onclick = () => {
         document.body.innerText = "Done " + msg.value + " " + color.value;
+        document.body.insertAdjacentHTML("beforeend", '<input type="search" value="private-fixture">');
     };
     </script></body>"""
 

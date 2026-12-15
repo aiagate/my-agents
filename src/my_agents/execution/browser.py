@@ -178,7 +178,6 @@ class _Tab:
         self.app_hosts = app_hosts
         self.port = port
         self.url = ""
-        self.has_fields = False
         self.urls = urls
         self.scope = scope
         self.observation = ""
@@ -276,10 +275,6 @@ class _Tab:
             raise BrowserError("CUA lost the approved tab")
         self.url = state["page"]["url"]
         check_url(self.url, self.app_hosts, self.port)
-        self.has_fields = any(
-            "type" in r["actions"] or r["role"] in ("textbox", "searchbox", "combobox") or r.get("value")
-            for r in state["refs"]
-        )
         elements = []
         values = {r["value"] for r in state["refs"] if isinstance(r.get("value"), str) and r["value"]}
         for item in state["refs"] + state["content_refs"]:
@@ -345,12 +340,12 @@ class _Tab:
             self.elements = await self.snapshot(call)
             image = None
             if args.get("include_screenshot") is True:
-                if self.has_fields:
-                    raise BrowserError("CUA cannot share screenshots of forms")
-                await self.approve(f"対象ページの画像をモデルに共有します。\n{self.page_location}")
+                await self.approve(
+                    f"対象ページの画像をモデルに共有します。入力内容も画像に映る場合があります。\n{self.page_location}"
+                )
                 before = self.url
                 self.elements = await self.snapshot(call)
-                if self.has_fields or self.url != before:
+                if self.url != before:
                     raise BrowserError("CUA page changed before capture")
                 result = await call(
                     "get_browser_state", {**fixed, "include_screenshot": True, "include_snapshot": False}
@@ -359,7 +354,7 @@ class _Tab:
                     raise BrowserError("CUA tab capture unavailable")
                 image = result[0]
                 self.elements = await self.snapshot(call)
-                if self.has_fields or self.url != before:
+                if self.url != before:
                     raise BrowserError("CUA page changed during capture")
             self.observation = uuid4().hex
             view = {"observation": self.observation, "refs": self.elements}
