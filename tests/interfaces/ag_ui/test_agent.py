@@ -355,7 +355,7 @@ async def _next_event(stream, event_type: str) -> dict[str, Any]:
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "event",
-    [HeartbeatEvent(summary="internal prompt"), ScheduledTaskEvent(job_id="morning", prompt="internal prompt")],
+    [HeartbeatEvent(), ScheduledTaskEvent(job_id="morning", prompt="internal prompt")],
 )
 async def test_idle_subscription_pushes_proactive_assistant_and_reconnects(
     tmp_path: Path, event: HeartbeatEvent | ScheduledTaskEvent

@@ -18,6 +18,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from my_agents.agents.conversation import ForegroundSession, HistoryStore
 from my_agents.agents.harness import AgentHarness
+from my_agents.agents.harness.prompt import HEARTBEAT_SILENT
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.agents.worker.sqlite import SQLiteJobStore
 from my_agents.config import Settings
@@ -118,7 +119,7 @@ def _seed_prompt_notes(vault: Vault) -> None:
 @pytest.mark.parametrize(
     "event",
     [
-        HeartbeatEvent(summary="changed"),
+        HeartbeatEvent(),
         ScheduledTaskEvent(job_id="daily", prompt="daily brief"),
         McpNotificationEvent(source="calendar", event_name="changed", summary="new event"),
         WorkerCompletedEvent(task_id="lookup", kind="research", status="completed", summary="found"),
@@ -424,10 +425,76 @@ async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, b
 
 
 @pytest.mark.anyio
-async def test_heartbeat_history_contains_only_changes(tmp_path: Path, bus: EventBus) -> None:
-    session = _session(tmp_path, bus, ScriptedModel([reply("final")]))
-    await session.handle_event(HeartbeatEvent(modified=["USER.md"]))
-    assert json.loads(session.history.load()[0]["content"]) == {"event_type": "heartbeat", "modified": ["USER.md"]}
+@pytest.mark.parametrize("silent", [HEARTBEAT_SILENT, "   "])
+async def test_heartbeat_silent_check_leaves_history_chat_and_push_untouched(
+    tmp_path: Path, bus: EventBus, silent: str
+) -> None:
+    llm = ScriptedModel([reply(silent)])
+    session = _session(tmp_path, bus, llm)
+    previous = [
+        {"role": "user", "content": "previous question"},
+        {"role": "assistant", "content": "previous answer"},
+    ]
+    session.history.save(previous)
+    finished, changes = [], []
+    session.on_finish = lambda *args: finished.append(args)
+    session.on_change = lambda: changes.append(True)
+
+    assert await session.handle_event(HeartbeatEvent()) == ""
+
+    assert len(llm.calls) == 1
+    assert "periodic heartbeat" in llm.calls[0][0]["content"]
+    assert HEARTBEAT_SILENT in llm.calls[0][0]["content"]
+    assert session.history.load() == previous
+    assert finished == [] and changes == []
+
+
+@pytest.mark.anyio
+async def test_heartbeat_acts_with_tools_and_reports_only_when_useful(tmp_path: Path, bus: EventBus) -> None:
+    command = tool_call("check", "execute_bash", {"command": "date", "timeout_sec": 5})
+    llm = ScriptedModel([reply("", (command,)), reply("The time zone changed.")])
+    sandbox = FakeSandbox()
+    session = _session(tmp_path, bus, llm, sandbox=sandbox)
+    finished = []
+    session.on_finish = lambda *args: finished.append(args)
+    event = HeartbeatEvent()
+
+    assert await session.handle_event(event) == "The time zone changed."
+
+    assert sandbox.commands == ["date"]
+    assert json.loads(llm.calls[0][-1]["content"]) == {"event_type": "heartbeat"}
+    assert "periodic heartbeat" in llm.calls[0][0]["content"]
+    assert HEARTBEAT_SILENT in llm.calls[0][0]["content"]
+    history = session.history.load()
+    assert history[0]["name"] == "agent_event"
+    assert json.loads(history[0]["content"]) == {"event_type": "heartbeat"}
+    assert history[1]["role"] == "assistant" and history[1]["tool_calls"][0]["id"] == "check"
+    assert history[2]["role"] == "tool" and history[2]["tool_call_id"] == "check"
+    assert history[-1] == {"role": "assistant", "content": "The time zone changed."}
+    assert finished == [(event, event.event_id, "The time zone changed.")]
+
+
+@pytest.mark.anyio
+async def test_heartbeat_does_not_interrupt_an_active_user_turn(tmp_path: Path, bus: EventBus) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowModel(ScriptedModel):
+        async def answer(self, messages, info):
+            entered.set()
+            await release.wait()
+            return await super().answer(messages, info)
+
+    llm = SlowModel([reply("user reply")])
+    session = _session(tmp_path, bus, llm)
+    task = asyncio.create_task(session.run_turn("hello"))
+    await asyncio.wait_for(entered.wait(), 1)
+    try:
+        assert await session.handle_event(HeartbeatEvent()) == ""
+    finally:
+        release.set()
+        assert await task == "user reply"
+    assert len(llm.calls) == 1
+    assert session.history.load()[0]["content"] == "hello"
 
 
 @pytest.mark.anyio

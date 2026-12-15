@@ -1,4 +1,4 @@
-"""Scheduler registration/firing and heartbeat change detection."""
+"""Scheduler registration and firing."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -7,10 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from my_agents.events import EventBus, HeartbeatEvent, ScheduledTaskEvent
-from my_agents.execution.sandbox.watch import vault_snapshot
-from my_agents.memory import Vault
-from my_agents.scheduling import AgentScheduler, HeartbeatMonitor
+from my_agents.events import EventBus, ScheduledTaskEvent
+from my_agents.scheduling import AgentScheduler
 from my_agents.sessions.scheduler import _fire as fire
 
 
@@ -222,83 +220,3 @@ async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_pa
         assert new_calls == ["new"]
     finally:
         second.stop()
-
-
-@pytest.mark.anyio
-async def test_heartbeat_notifies_only_on_change(bus: EventBus) -> None:
-    values = iter(["alpha\nbeta", "alpha\nbeta", "alpha\ngamma"])
-    monitor = HeartbeatMonitor(bus.publish, lambda: next(values))
-
-    assert await monitor.check_once() is None
-    assert await monitor.check_once() is None
-
-    event = await monitor.check_once()
-    assert isinstance(event, HeartbeatEvent)
-    assert event.summary == "alpha\ngamma"
-    assert "-beta" in event.diff
-    assert "+gamma" in event.diff
-
-    published = await asyncio.wait_for(bus.next_event(), timeout=2)
-    assert published == event
-
-
-@pytest.mark.anyio
-async def test_heartbeat_optional_llm_classification(bus: EventBus) -> None:
-    values = iter(["one", "two"])
-    from models import ScriptedModel, reply
-
-    llm = ScriptedModel([reply("meaningful change")])
-    monitor = HeartbeatMonitor(bus.publish, lambda: next(values), model=llm)
-
-    assert await monitor.check_once() is None
-    event = await monitor.check_once()
-
-    assert event is not None
-    assert event.summary == "meaningful change"
-    assert len(llm.calls) == 1
-    assert "-one" in llm.calls[0][-1]["content"]
-    assert "+two" in llm.calls[0][-1]["content"]
-
-
-@pytest.mark.anyio
-async def test_heartbeat_supports_async_check(bus: EventBus) -> None:
-    values = iter(["before", "after"])
-
-    async def check():
-        return next(values)
-
-    monitor = HeartbeatMonitor(bus.publish, check)
-
-    assert await monitor.check_once() is None
-    event = await monitor.check_once()
-    assert event is not None
-    assert event.summary == "after"
-
-
-@pytest.mark.anyio
-async def test_heartbeat_tracks_only_mounted_notes(tmp_path: Path, bus: EventBus) -> None:
-    vault = Vault(tmp_path / "vault")
-    vault.ensure_initialized(create_prompt_notes=True)
-    monitor = HeartbeatMonitor(bus.publish, lambda: vault_snapshot(vault.root))
-    assert await monitor.check_once() is None
-
-    for name in ("PROACTIVE_PREFERENCES.md", "90_templates/a.md", "99_archive/a.md", "00_inbox/sub/a.md"):
-        path = vault.root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("hidden")
-    assert await monitor.check_once() is None
-
-    for name in ("00_inbox/a.md", "01_handoffs/b.md", "10_memory/daily/c.md", "MEMORY.md"):
-        (vault.root / name).write_text("abc")
-    event = await monitor.check_once()
-    assert event is not None
-    assert event.added == ["00_inbox/a.md", "01_handoffs/b.md", "10_memory/daily/c.md", "MEMORY.md"]
-    assert not event.summary and not event.diff
-
-    (vault.root / "00_inbox/a.md").write_text("edited")
-    (vault.root / "01_handoffs/b.md").unlink()
-    event = await monitor.check_once()
-    assert event is not None
-    assert event.modified == ["00_inbox/a.md"]
-    assert event.removed == ["01_handoffs/b.md"]
-    assert not event.added

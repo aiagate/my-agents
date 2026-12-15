@@ -3,7 +3,6 @@ import logging
 import shutil
 import tempfile
 import uuid
-from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
 from time import monotonic
@@ -21,7 +20,7 @@ from .process import (
     _validate_command,
     _validate_non_overlapping_mounts,
 )
-from .staging import VaultWriteCallback, _commit_staged, _read_staged_file, _stage_regular_files
+from .staging import _commit_staged, _read_staged_file, _stage_regular_files
 
 _DEFAULT_IMAGE = "python:3.13-slim"
 _VAULT_MOUNTS: tuple[tuple[str, str, str], ...] = (
@@ -32,19 +31,6 @@ _VAULT_MOUNTS: tuple[tuple[str, str, str], ...] = (
     ("TOOLS.md", "/vault/TOOLS.md", "ro"),
     ("USER.md", "/vault/USER.md", "rw"),
 )
-
-
-def mounted_vault_notes(root: Path) -> Iterator[Path]:
-    """Yield Markdown files in the shared sandbox view used by heartbeat."""
-    for name, _, mode in _VAULT_MOUNTS:
-        source = root / name
-        if name.endswith(".md"):
-            if source.is_file(follow_symlinks=False):
-                yield source
-        elif _is_mountable_dir(source):
-            # Writable directories are staged one level deep. Read-only mounts expose the tree.
-            paths = source.glob("*.md") if mode == "rw" else source.rglob("*.md")
-            yield from (path for path in paths if path.is_file(follow_symlinks=False))
 
 
 def _is_mountable_dir(path: Path) -> bool:
@@ -130,7 +116,6 @@ class _ContainerSandbox:
     ) -> None:
         self.workspace_path = workspace_path
         self.vault_path = vault_path
-        self.on_vault_write: VaultWriteCallback = lambda path, before, after: None
         self.docker_image = docker_image
         self.default_timeout_sec = default_timeout_sec
 
@@ -271,7 +256,6 @@ class _ContainerSandbox:
                     staged_user_note,
                     user_note_path,
                     original_user_bytes,
-                    self.on_vault_write,
                 )
                 return BashResult(
                     stdout=_decode(stdout),
@@ -314,7 +298,6 @@ class _ContainerSandbox:
                 staged_user_note,
                 user_note_path,
                 original_user_bytes,
-                self.on_vault_write,
             )
             return BashResult(
                 stdout=_decode(stdout),

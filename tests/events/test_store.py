@@ -28,7 +28,7 @@ EVENTS: list[Event] = [
     WorkerCompletedEvent(task_id="t1", kind="bash", status="completed", summary="done", inbox_path="inbox.md"),
     McpNotificationEvent(source="calendar", event_name="created", summary="new", payload={"id": "a"}),
     ScheduledTaskEvent(job_id="j1", prompt="report", payload={"hour": 3}),
-    HeartbeatEvent(summary="no changes", diff=""),
+    HeartbeatEvent(),
     ApprovalRequestEvent(request_id="r1", task_id="t1", action_summary="rm", reason="destructive"),
     ApprovalResponseEvent(request_id="r1", approved=False),
 ]
@@ -200,3 +200,15 @@ async def test_stopping_consumer_preserves_inflight_delivery(bus: EventBus, tmp_
     with sqlite3.connect(tmp_path / "data" / "bus.db") as conn:
         row = conn.execute("SELECT status FROM events WHERE event_id=?", (event.event_id,)).fetchone()
     assert row == ("in_progress",)
+
+
+@pytest.mark.anyio
+async def test_finished_heartbeat_trigger_is_not_retained(bus: EventBus, tmp_path: Path) -> None:
+    db_path = tmp_path / "data" / "bus.db"
+    event = HeartbeatEvent()
+
+    await bus.publish(event)
+    await bus.mark_processed(event.event_id)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT 1 FROM events WHERE event_id=?", (event.event_id,)).fetchone() is None

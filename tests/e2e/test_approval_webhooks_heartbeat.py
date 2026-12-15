@@ -1,5 +1,6 @@
 """E2E: CUA approvals, MCP webhooks and heartbeat integration."""
 
+import asyncio
 import functools
 import hashlib
 import hmac
@@ -10,8 +11,10 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from models import ScriptedModel, reply
 from pydantic_ai.models.test import TestModel as AgentTestModel
 
+from my_agents.agents.harness.prompt import HEARTBEAT_SILENT
 from my_agents.config import Settings
 from my_agents.events import HeartbeatEvent
 from my_agents.execution.sandbox import BashSandbox
@@ -191,5 +194,26 @@ def test_mcp_webhook_signature_is_checked_when_secret_is_set(tmp_path: Path) -> 
 
 def test_heartbeat_event_reaches_foreground(client) -> None:
     test_client, app = client
-    _portal(test_client).call(app.state.bus.publish, HeartbeatEvent(summary="vault changed", diff="+1 -0"))
+    _portal(test_client).call(app.state.bus.publish, HeartbeatEvent())
     assert _wait_for_assistant(test_client) == "handled"
+
+
+@pytest.mark.anyio
+async def test_builtin_heartbeat_starts_the_agent_and_stays_quiet_without_changes(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    llm = ScriptedModel([reply(HEARTBEAT_SILENT)])
+    app = create_app(
+        settings,
+        llm=llm,
+        bash_sandbox=BashSandbox(settings.workspace_path),
+    )
+    async with app.router.lifespan_context(app):
+        callback = app.state.scheduler._callbacks[("builtin", "heartbeat")]
+        await callback()
+        async with asyncio.timeout(3):
+            while not llm.calls or app.state.session.snapshot().busy:
+                await asyncio.sleep(0.01)
+
+        assert app.state.history.load() == []
+        assert "Scheduler time:" in llm.calls[0][0]["content"]
+        assert "periodic heartbeat" in llm.calls[0][0]["content"]

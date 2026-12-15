@@ -2,7 +2,6 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from difflib import unified_diff
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -14,9 +13,9 @@ from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
-from pydantic_ai import Agent, FunctionToolset
+from pydantic_ai import FunctionToolset
 
-from my_agents.events.models import HeartbeatEvent, ScheduledTaskEvent
+from my_agents.events.models import ScheduledTaskEvent
 from my_agents.validation import NonEmpty
 
 _LOG = logging.getLogger(__name__)
@@ -225,41 +224,3 @@ class AgentScheduler:
         if builtin is None:
             return self._scheduler.get_jobs()
         return self._scheduler.get_jobs(BUILTIN_JOBSTORE if builtin else DEFAULT_JOBSTORE)
-
-
-class HeartbeatMonitor:
-    def __init__(self, publish: Callable[[HeartbeatEvent], Awaitable[None]], check_fn, *, model=None):
-        self.publish, self.check_fn, self.model = publish, check_fn, model
-        self._previous = None
-
-    def record_write(self, name: str, before: tuple[int, int, int] | None, after: tuple[int, int, int]) -> None:
-        """Advance only the committed note, preserving unrelated changes between checks."""
-        if isinstance(self._previous, dict) and self._previous.get(name) == before:
-            self._previous[name] = after
-
-    async def check_once(self) -> HeartbeatEvent | None:
-        current = self.check_fn()
-        if inspect.isawaitable(current):
-            current = await current
-        previous = self._previous
-        if previous is None or current == previous:
-            self._previous = current
-            return None
-        if isinstance(current, dict):
-            event = HeartbeatEvent(
-                added=sorted(current.keys() - previous.keys()),
-                modified=sorted(key for key in current.keys() & previous.keys() if current[key] != previous[key]),
-                removed=sorted(previous.keys() - current.keys()),
-            )
-        else:
-            event = await self._text_event(previous, current)
-        await self.publish(event)
-        self._previous = current
-        return event
-
-    async def _text_event(self, previous: str, current: str) -> HeartbeatEvent:
-        diff = "\n".join(unified_diff(previous.splitlines(), current.splitlines(), lineterm=""))
-        summary = current
-        if self.model is not None:
-            summary = (await Agent(self.model, instructions="Summarize the change.").run(diff)).output
-        return HeartbeatEvent(summary=summary, diff=diff)

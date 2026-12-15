@@ -44,11 +44,6 @@ class ScheduledTaskEvent(_Event):
 
 
 class HeartbeatEvent(_Event):
-    added: list[str] = Field(default_factory=list)
-    modified: list[str] = Field(default_factory=list)
-    removed: list[str] = Field(default_factory=list)
-    summary: str = ""
-    diff: str = ""
     event_type: Literal["heartbeat", "heartbeat_alert"] = "heartbeat"
 
 

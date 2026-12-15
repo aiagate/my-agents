@@ -190,7 +190,7 @@ async def test_turn_notifications_by_source_and_outcome(settings):
     async with app.router.lifespan_context(app):
         session = app.state.session
         scheduled = ScheduledTaskEvent(job_id="daily", prompt="remind")
-        heartbeat = HeartbeatEvent(summary="changed")
+        heartbeat = HeartbeatEvent()
         mcp = McpNotificationEvent(source="fs", event_name="update", summary="updated")
         worker = WorkerCompletedEvent(task_id="job", kind="research", status="completed", summary="done")
         with patch("my_agents.interfaces.push.Push.notify") as notify:

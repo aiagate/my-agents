@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from my_agents.agents.harness import build_system_prompt
-from my_agents.agents.harness.prompt import resolve_agent_paths
+from my_agents.agents.harness.prompt import HEARTBEAT_SILENT, resolve_agent_paths
 from my_agents.config import Settings
 
 
@@ -144,3 +144,17 @@ def test_prompt_labels_preferences_without_exposing_note_names(tmp_path: Path) -
     assert "## Personality\nFriendly" in prompt
     assert "## Proactive preferences\nOnly urgent updates" in prompt
     assert "SOUL.md" not in prompt and "PROACTIVE_PREFERENCES.md" not in prompt
+
+
+def test_heartbeat_prompt_explains_quiet_checks_and_proactive_preferences(tmp_path: Path) -> None:
+    prompt = build_system_prompt(
+        tmp_path,
+        proactive=True,
+        heartbeat=True,
+        notes={"PROACTIVE_PREFERENCES.md": "Only urgent updates"},
+    )
+    assert "periodic heartbeat" in prompt
+    assert HEARTBEAT_SILENT in prompt
+    assert "background event" not in prompt
+    assert "## Proactive preferences\nOnly urgent updates" in prompt
+    assert "Check list_workers before delegating work" in prompt

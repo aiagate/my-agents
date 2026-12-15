@@ -30,19 +30,19 @@ from my_agents.config import Settings, load_settings
 from my_agents.events import (
     ApprovalRequestEvent,
     EventBus,
+    HeartbeatEvent,
 )
 from my_agents.events.consumer import EventConsumer
 from my_agents.execution import BashExecutor, CuaRunner
 from my_agents.execution.approval import ApprovalGate
 from my_agents.execution.browser import Browser
 from my_agents.execution.sandbox import create_bash_sandbox
-from my_agents.execution.sandbox.watch import observe_vault_writes, vault_snapshot
 from my_agents.interfaces.ag_ui import AgUIService
 from my_agents.interfaces.api import register_api
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.interfaces.push import Push
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
-from my_agents.scheduling import AgentScheduler, HeartbeatMonitor
+from my_agents.scheduling import AgentScheduler
 
 _DEFAULT_PWA_DIST = Path(__file__).resolve().parents[2] / "pwa" / "dist"
 
@@ -91,7 +91,6 @@ def create_app(
     cua_runner: CuaRunner | None = None,
     bus: EventBus | None = None,
     history: HistoryStore | None = None,
-    heartbeat_check_fn: Callable[[], Any] | None = None,
     worker_llm: Model | None = None,
     toolsets: tuple[AbstractToolset, ...] = (),
     allowed_hosts: set[str] | None = None,
@@ -163,10 +162,11 @@ def create_app(
 
     workers.on_status = worker_status
     mcp_receiver = MCPEventsReceiver(event_bus.publish)
-    monitor = HeartbeatMonitor(event_bus.publish, heartbeat_check_fn or (lambda: vault_snapshot(vault.root)))
 
-    if heartbeat_check_fn is None:
-        observe_vault_writes(bash, vault.root, monitor.record_write)
+    async def heartbeat() -> None:
+        # The trigger carries no state: the foreground session reads the current
+        # time, conversation and unfinished work when it starts its check.
+        await event_bus.publish(HeartbeatEvent())
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
@@ -185,7 +185,7 @@ def create_app(
             scheduler.add_interval_job(
                 _HEARTBEAT_SCHEDULE_ID,
                 seconds=app_settings.heartbeat_interval_sec,
-                callback=monitor.check_once,
+                callback=heartbeat,
                 builtin=True,
             )
             scheduler.start()
