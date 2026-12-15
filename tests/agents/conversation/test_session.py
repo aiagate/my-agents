@@ -6,11 +6,15 @@ import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import httpx2
 import pytest
 from models import ScriptedModel, reply
 from models import call as tool_call
+from openai import AsyncOpenAI
 from pydantic_ai import FunctionToolset, ModelResponse
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.models.function import DeltaThinkingPart, FunctionModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
 
 from my_agents.agents.conversation import ForegroundSession, HistoryStore
 from my_agents.agents.harness import AgentHarness
@@ -454,3 +458,75 @@ async def test_invalid_bash_timeout_never_executes(tmp_path: Path, bus: EventBus
     assert await session.run_turn("bad arguments") == "invalid"
     assert not sandbox.commands
     assert "timeout_sec" in model.calls[-1][-1]["content"]
+
+
+@pytest.mark.anyio
+async def test_reasoning_round_trips_without_becoming_a_chat_reply(tmp_path: Path, bus: EventBus) -> None:
+    async def stream(messages, info):
+        yield {0: DeltaThinkingPart(content="thinking")}
+        yield "answer"
+
+    session = _session(tmp_path, bus, FunctionModel(stream_function=stream))
+    received = []
+    await session.run_turn("first", on_message=received.append)
+    assert received == [{"role": "assistant", "content": "answer"}]
+    history = session.history.load()
+    assert [m["role"] for m in history] == ["user", "reasoning", "assistant"]
+    assert json.loads(session.history.backup_path.read_text()) == history
+    await session.run_turn("second")
+    assert [m["role"] for _, m in session.visible_messages()] == ["user", "assistant"] * 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+async def test_reasoning_field_survives_pruning_and_next_turn(tmp_path: Path, bus: EventBus, field: str) -> None:
+    tools = FunctionToolset()
+    requests = []
+
+    @tools.tool_plain
+    def prune() -> str:
+        session.history.save(session.history.load()[2:])
+        return "pruned"
+
+    def provider(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            call = {"index": 0, "id": "p", "type": "function", "function": {"name": "prune", "arguments": "{}"}}
+            deltas = [{"role": "assistant", field: "thinking"}, {"content": "intro"}, {"tool_calls": [call]}]
+            finish = "tool_calls"
+        else:
+            deltas = [{"role": "assistant", "content": "done"}]
+            finish = "stop"
+        stream = ""
+        for delta in [*deltas, {}]:
+            choice = {"index": 0, "delta": delta, "finish_reason": None if delta else finish}
+            chunk = {
+                "id": "test",
+                "created": 1,
+                "object": "chat.completion.chunk",
+                "model": "mock",
+                "choices": [choice],
+            }
+            stream += f"data: {json.dumps(chunk)}\n\n"
+        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream + "data: [DONE]\n\n")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(provider)) as http:
+        client = AsyncOpenAI(base_url="https://mock.invalid/v1", api_key="dummy", http_client=http, max_retries=0)
+        model = OpenAIChatModel("mock", provider=OpenAIProvider(openai_client=client))
+        session = _session(tmp_path, bus, model, registry=tools)
+        session.history.save(
+            [{"role": "user", "content": "old question"}, {"role": "assistant", "content": "old answer"}]
+        )
+        await session.run_turn("first")
+        await session.run_turn("second")
+
+    assert len(requests) == 3
+    assert any(m.get("content") == "old question" for m in requests[0])
+    for messages in requests[1:]:
+        assert all(m.get("content") != "old question" for m in messages)
+        assistant = next(m for m in messages if m["role"] == "assistant")
+        assert assistant["content"] == "intro"
+        assert assistant[field] == "thinking"
+        assert assistant["tool_calls"][0]["id"] == "p"
+        result = next(m for m in messages if m["role"] == "tool")
+        assert result["tool_call_id"] == "p" and result["content"] == "pruned"

@@ -11,7 +11,7 @@ from ag_ui import core
 from pydantic import TypeAdapter
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
-_messages = TypeAdapter(list[core.UserMessage | core.AssistantMessage | core.ToolMessage])
+_messages = TypeAdapter(list[core.UserMessage | core.AssistantMessage | core.ToolMessage | core.ReasoningMessage])
 
 
 class HistoryError(Exception):

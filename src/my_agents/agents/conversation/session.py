@@ -175,11 +175,13 @@ class ForegroundSession:
 
         def record(message):
             for item in AGUIAdapter.dump_messages([message]):
-                entry = item.model_dump(mode="json", exclude_none=True, exclude={"id", "encrypted_value"})
+                # AG-UI stores the original thinking field and provider in encrypted_value.
+                exclude = {"id"} if item.role == "reasoning" else {"id", "encrypted_value"}
+                entry = item.model_dump(mode="json", exclude_none=True, exclude=exclude)
                 self.history.append(entry)
                 history.append(entry)
                 self._notify_change()
-                if on_message:
+                if on_message and item.role != "reasoning":
                     on_message(entry)
 
         async def refresh(ctx, messages):
