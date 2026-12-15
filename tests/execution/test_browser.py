@@ -143,6 +143,8 @@ async def test_binding_arguments_and_unknown_tools_rejected():
     for name, args in [
         ("browser_click", {"ref": "p1:0", "tab_id": "other"}),
         ("browser_click", {"ref": "p1:0", "session": "other"}),
+        ("browser_pointer", {"action": "hover", "delivery_mode": "foreground"}),
+        ("browser_click", {"input_route": "native"}),
         ("end_session", {}),
         ("browser_dialog", {"action": "inspect"}),
     ]:
@@ -275,6 +277,8 @@ async def test_action_does_not_require_all_elements_to_match():
     assert await tab.invoke(call, "browser_click", {"ref": "p1:0"}) == {"status": "ok"}
     assert [name for name, _ in calls] == ["get_browser_state", "browser_click"]
     assert calls[1][1]["ref"] == "p2:1"
+    assert calls[1][1]["delivery_mode"] == "background"
+    assert calls[1][1]["input_route"] == "dom_event"
     assert calls[1][1]["target_id"] == "target" and calls[1][1]["tab_id"] == "tab"
 
 

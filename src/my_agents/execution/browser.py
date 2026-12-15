@@ -40,7 +40,7 @@ _TOOLS = {
     "browser_select",
     "browser_pointer",
 }
-_BINDING_ARGS = {"session", "target_id", "tab_id", "pid", "window_id"}
+_BINDING_ARGS = {"session", "target_id", "tab_id", "pid", "window_id", "delivery_mode", "input_route"}
 _SCREENSHOT_ARGS = {"screenshot_clip", "screenshot_format", "screenshot_quality", "max_image_dimension"}
 _STATE_ARGS = {"snapshot_format", "scope_ref", "query", "continuation"}
 
@@ -173,14 +173,7 @@ class _Tab:
         self.refs: dict[str, dict[str, Any]] = {}
 
     async def call(self, name: str, **args: Any) -> dict[str, Any]:
-        try:
-            result = await self.driver.direct_call_tool(name, {"session": self.session, **self.ids, **args})
-        except Exception:
-            # Driver errors may include page content. Never forward it to the parent model.
-            raise RuntimeError(f"CUA failed to execute {name}") from None
-        if not isinstance(result, dict) or "refusal" in result or result.get("status", "ok") != "ok":
-            raise RuntimeError(f"CUA refused {name}")
-        return result
+        return await self._call_tool(self.driver.direct_call_tool, name, args)
 
     async def open(self) -> None:
         prepared = await self.call(
@@ -254,144 +247,100 @@ class _Tab:
 
     async def _call_tool(self, call: CallToolFunc, name: str, args: dict[str, Any], *, image: bool = False) -> Any:
         full = {**args, "session": self.session, **self.ids}
+        if name in ("browser_click", "browser_pointer"):
+            full.update(input_route="dom_event", delivery_mode="background")
         try:
             result = await call(name, full)
         except Exception:
             raise ModelRetry(_TOOL_ERROR) from None
         if image:
-            if not isinstance(result, list) or not result or not isinstance(result[0], BinaryImage):
-                raise ModelRetry(_TOOL_ERROR)
-            return result[0]
+            if isinstance(result, list) and result and isinstance(result[0], BinaryImage):
+                return result[0]
+            raise ModelRetry(_TOOL_ERROR)
         if not isinstance(result, dict) or "refusal" in result or result.get("status", "ok") != "ok":
             raise ModelRetry(_TOOL_ERROR)
         return result
 
-    def _project(self, state: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(state, dict):
-            raise ModelRetry(_TOOL_ERROR)
+    async def _snapshot(self, call: CallToolFunc, *, expected_url: str = "", **options: Any) -> dict[str, Any]:
+        args = {"snapshot_format": "semantic_v2", **options, "include_screenshot": False}
+        state = await self._call_tool(call, "get_browser_state", args)
         if any(state.get(key) != value for key, value in self.ids.items()):
             raise BrowserError("CUA lost the dedicated tab")
-        raw_page = state.get("page")
-        page: dict[str, Any] = raw_page if isinstance(raw_page, dict) else {}
-        url = page.get("url")
-        if not isinstance(url, str):
-            raise ModelRetry(_TOOL_ERROR)
-        check_url(url, self.app_hosts, self.port)
-        self.url = url
-        title = page.get("title")
+        page = state["page"]
+        check_url(page["url"], self.app_hosts, self.port)
+        self.url = page["url"]
+        if expected_url and self.url != expected_url:
+            self.refs.clear()
+            raise ModelRetry("The page changed while waiting for approval or capture. Inspect the current page.")
 
-        refs = [item for item in state.get("refs", []) if isinstance(item, dict) and isinstance(item.get("ref"), str)]
-        content = [
-            item
-            for item in state.get("content_refs", [])
-            if isinstance(item, dict) and isinstance(item.get("ref"), str)
-        ]
+        # The driver can repeat an input value as a static text node.
         hidden = {
             item["value"]
-            for item in refs
-            if isinstance(item.get("value"), str)
-            and item["value"]
+            for item in state.get("refs", [])
+            if item.get("value")
             and ("type" in (item.get("actions") or []) or item.get("role") in ("textbox", "searchbox"))
         }
 
-        def project(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            projected = []
-            for item in items:
-                name = item.get("name")
-                if isinstance(name, str) and name in hidden:
-                    name = "[hidden input value]"
-                projected.append(
-                    {
-                        "ref": item["ref"],
-                        "role": item.get("role") or "",
-                        "name": name if isinstance(name, str) else "",
-                        "actions": list(item.get("actions") or []),
-                    }
-                )
-            return projected
+        def project(item: dict[str, Any]) -> dict[str, Any]:
+            name = item.get("name") or ""
+            return {
+                "ref": item["ref"],
+                "role": item.get("role") or "",
+                "name": "[hidden input value]" if name in hidden else name,
+                "actions": item.get("actions") or [],
+            }
 
-        refs = project(refs)
-        content = project(content)
+        refs = [project(item) for item in state.get("refs", [])]
+        content = [project(item) for item in state.get("content_refs", [])]
         self.refs = {item["ref"]: item for item in refs + content}
         return {
-            "page": {"url": self.page_location, "title": title if isinstance(title, str) else ""},
+            "page": {"url": self.page_location, "title": page.get("title") or ""},
             "refs": refs,
             "content_refs": content,
         }
 
-    async def _snapshot(self, call: CallToolFunc, args: dict[str, Any]) -> dict[str, Any]:
-        if "snapshot_format" not in args:
-            args = {**args, "snapshot_format": "semantic_v2"}
-        return self._project(await self._call_tool(call, "get_browser_state", args))
+    async def _observe(self, call: CallToolFunc, args: dict[str, Any]) -> dict[str, Any] | ToolReturn:
+        options = {k: v for k, v in args.items() if k in _STATE_ARGS}
+        state = await self._snapshot(call, **options)
+        if not args.get("include_screenshot"):
+            return state
 
-    def _targets(self, args: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        targets = {}
-        for key in ("ref", "destination_ref"):
-            ref = args.get(key)
-            if isinstance(ref, str):
-                target = self.refs.get(ref)
-                if target is None:
-                    raise ModelRetry("Inspect the current page and use a current ref before acting.")
-                targets[key] = target
-        return targets
-
-    def _remap(self, args: dict[str, Any], targets: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        remapped = dict(args)
-        for key, target in targets.items():
-            matches = [
-                ref
-                for ref, item in self.refs.items()
-                if (item["role"], item["name"], item["actions"]) == (target["role"], target["name"], target["actions"])
-            ]
-            if len(matches) != 1:
-                raise ModelRetry(
-                    "The approved target changed or became ambiguous. Inspect the current page and try again."
-                )
-            remapped[key] = matches[0]
-        return remapped
-
-    async def _screenshot(self, call: CallToolFunc, args: dict[str, Any]) -> ToolReturn:
-        state_args = {
-            key: value
-            for key, value in args.items()
-            if key not in _SCREENSHOT_ARGS and key not in ("include_screenshot", "include_snapshot")
-        }
-        state_args["include_screenshot"] = False
-        await self._snapshot(call, state_args)
-        before_url = self.url
+        url = self.url
         await self.approve(
             f"対象ページの画像をモデルに共有します。入力内容も画像に映る場合があります。\n{self.page_location}",
             "ページの画像には入力内容や個人情報が映る場合があります。",
         )
-        await self._snapshot(call, state_args)
-        if self.url != before_url:
-            raise ModelRetry("The page changed while waiting for approval. Inspect the current page and try again.")
-        capture_args = {
-            key: value
-            for key, value in args.items()
-            if key not in _STATE_ARGS and key not in ("include_screenshot", "include_snapshot")
-        }
-        capture_args["include_screenshot"] = True
-        capture_args["include_snapshot"] = False
-        image = await self._call_tool(call, "get_browser_state", capture_args, image=True)
-        after = await self._snapshot(call, state_args)
-        if self.url != before_url:
-            raise ModelRetry(
-                "The page changed during capture. Inspect the current page before requesting another image."
-            )
-        if args.get("include_snapshot", True) is False:
-            return ToolReturn({"status": "ok"}, content=[image])
-        return ToolReturn(after, content=[image])
+        await self._snapshot(call, expected_url=url)
+        capture = {k: v for k, v in args.items() if k in _SCREENSHOT_ARGS}
+        capture.update(include_screenshot=True, include_snapshot=False)
+        image = await self._call_tool(call, "get_browser_state", capture, image=True)
+        after = await self._snapshot(call, expected_url=url, **options)
+        return ToolReturn(after if args.get("include_snapshot", True) else {"status": "ok"}, content=[image])
+
+    async def _approve_action(self, call: CallToolFunc, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        keys = args.keys() & {"ref", "destination_ref"}
+        if any(args[k] not in self.refs for k in keys):
+            raise ModelRetry("Inspect the current page and use a current ref before acting.")
+        targets = {k: self.refs[args[k]] for k in keys}
+        detail = {**args, **{k: (v["role"], v["name"]) for k, v in targets.items()}}
+        url = self.url
+        await self.approve(f"{self.page_location}\n{name} {detail}")
+        await self._snapshot(call, expected_url=url)
+
+        # A new snapshot assigns new IDs. Only resolve the approved elements.
+        updated = dict(args)
+        for key, target in targets.items():
+            matches = [ref for ref, item in self.refs.items() if item == {**target, "ref": ref}]
+            if len(matches) != 1:
+                raise ModelRetry("The approved target changed or became ambiguous. Inspect the current page.")
+            updated[key] = matches[0]
+        return updated
 
     async def invoke(self, call: CallToolFunc, name: str, args: dict[str, Any]) -> Any:
         if name not in _TOOLS or args.keys() & _BINDING_ARGS:
             raise BrowserError("CUA tool call outside the dedicated tab")
         if name == "get_browser_state":
-            if args.get("include_screenshot") is True:
-                return await self._screenshot(call, args)
-            state_args = {**args, "include_screenshot": False}
-            state_args.pop("include_snapshot", None)
-            return await self._snapshot(call, state_args)
+            return await self._observe(call, args)
         if name == "browser_navigate":
             url = args.get("url")
             if not isinstance(url, str):
@@ -399,29 +348,14 @@ class _Tab:
             check_url(url, self.app_hosts, self.port)
             if _change_url(url):
                 await self.approve(f"送信・変更の可能性がある URL を開きます。\n{url}")
-            result = await self._call_tool(call, name, args)
-            final_url = result.get("url")
-            if isinstance(final_url, str):
-                check_url(final_url, self.app_hosts, self.port)
-                self.url = final_url
-            return {"status": "ok"}
+        elif name != "browser_pointer" or args.get("action") not in ("hover", "scroll"):
+            args = await self._approve_action(call, name, args)
 
-        if name == "browser_pointer" and args.get("action") in ("hover", "scroll"):
-            await self._call_tool(call, name, args)
-            return {"status": "ok"}
-
-        targets = self._targets(args)
-        target = self.refs.get(args.get("ref")) if isinstance(args.get("ref"), str) else None
-        label = ""
-        if target:
-            label = f" {target['role']}" + (f" {target['name']!r}" if target["name"] else "")
-        detail = {key: value for key, value in args.items() if key != "ref"}
-        await self.approve(f"{self.page_location}\n{name}{label}{f' {detail}' if detail else ''}".strip())
-        before_url = self.url
-        await self._snapshot(call, {"include_screenshot": False})
-        if before_url and self.url != before_url:
-            raise ModelRetry("The page changed while waiting for approval. Inspect the current page and try again.")
-        await self._call_tool(call, name, self._remap(args, targets))
+        result = await self._call_tool(call, name, args)
+        if name == "browser_navigate":
+            self.refs.clear()
+            self.url = result.get("url") or args["url"]
+            check_url(self.url, self.app_hosts, self.port)
         return {"status": "ok"}
 
 
