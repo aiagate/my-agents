@@ -3,7 +3,8 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 
-from my_agents.events.models import Event
+from my_agents import timing
+from my_agents.events.models import Event, WorkerCompletedEvent
 
 from .store import EventBus
 
@@ -16,13 +17,20 @@ class EventConsumer:
         self._handlers: set[asyncio.Task] = set()
 
     async def _process(self, event):
-        try:
-            await self.bus.mark_in_progress(event.event_id)
-            await self.handle_event(event)
-        except Exception:
-            await self.bus.mark_failed(event.event_id)
-        else:
-            await self.bus.mark_processed(event.event_id)
+        fields = {
+            "request_id": timing.public_id(event.event_id),
+            "event_type": event.event_type,
+            "worker_id": timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None,
+        }
+        async with timing.ameasure("event_handle", **fields) as item:
+            try:
+                await self.bus.mark_in_progress(event.event_id)
+                await self.handle_event(event)
+            except Exception:
+                item.mark("error")
+                await self.bus.mark_failed(event.event_id)
+            else:
+                await self.bus.mark_processed(event.event_id)
 
     async def _consume(self):
         while True:

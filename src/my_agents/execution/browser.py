@@ -16,7 +16,7 @@ from pydantic_ai.messages import BinaryImage, ToolReturn
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 
-from my_agents import recovery
+from my_agents import recovery, timing
 from my_agents.validation import NonEmpty
 
 from .approval import ApprovalGate
@@ -210,6 +210,7 @@ class _Tab:
             deps_type=_Tab,
             toolsets=[tools],
             tools=[self.request_approval],
+            capabilities=[timing.hooks(actor="cua", request_id=timing.public_id(self.task_id))],
             instructions=instructions
             + (
                 "Complete the browsing task in the dedicated Chrome tab. "

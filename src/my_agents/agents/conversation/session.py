@@ -20,7 +20,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
-from my_agents import recovery
+from my_agents import recovery, timing
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.prompt import HEARTBEAT_SILENT
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
@@ -161,10 +161,11 @@ class ForegroundSession:
         turn_id: str | None = None,
     ) -> Coroutine[Any, Any, str]:
         """Accept direct input durably before AG-UI schedules the coroutine or starts streaming."""
+        accepted_at = timing.now()
         turn_id = event.event_id if event else turn_id or uuid4().hex
         if self.bus and not event:
             self.bus.accept(UserMessageEvent(event_id=turn_id, text=user_text))
-        return self._run_accepted(user_text, on_message, on_delta, event, turn_id)
+        return self._run_accepted(user_text, on_message, on_delta, event, turn_id, accepted_at)
 
     async def _run_accepted(
         self,
@@ -173,8 +174,12 @@ class ForegroundSession:
         on_delta: Callable[[str], None] | None,
         event: Event | None,
         turn_id: str,
+        accepted_at: float,
     ) -> str:
         heartbeat = isinstance(event, HeartbeatEvent)
+        request_id = timing.public_id(turn_id)
+        worker_id = timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None
+        event_type = event.event_type if event is not None else "user_message"
         # A periodic self-check never interrupts or queues behind a user turn.
         if heartbeat and self._turn_lock.locked():
             return ""
@@ -184,11 +189,32 @@ class ForegroundSession:
             user_message["content"] = _worker_failure(event)
         elif event is not None and not isinstance(event, UserMessageEvent):
             user_message["name"] = "agent_event"
-        await self._turn_lock.acquire()
+        try:
+            async with timing.ameasure(
+                "turn_lock_wait",
+                request_id=request_id,
+                worker_id=worker_id,
+                actor="foreground",
+                event_type=event_type,
+            ):
+                await self._turn_lock.acquire()
+        except BaseException as exc:
+            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+            timing.record(
+                "turn",
+                duration_ms=(timing.now() - accepted_at) * 1000,
+                status=status,
+                request_id=request_id,
+                worker_id=worker_id,
+                actor="foreground",
+                event_type=event_type,
+            )
+            raise
         self._active_turn_id = turn_id
         self._active_task = asyncio.current_task()
         self._heartbeat_hidden = heartbeat
         result: str | None = None
+        turn_status = "ok"
         try:
             self._owner = self.bus.checkpoint(turn_id) if self.bus else None
             with self._owner.activate() if self._owner else nullcontext():
@@ -197,10 +223,12 @@ class ForegroundSession:
                 await self.bus.mark_processed(turn_id)
             return result
         except asyncio.CancelledError:
+            turn_status = "cancelled"
             if self.bus and self._owner and self._owner.data.get("stopped"):
                 await self.bus.mark_interrupted(turn_id)
             raise
         except Exception:
+            turn_status = "error"
             if self.bus and not event:
                 await self.bus.mark_failed(turn_id)
             raise
@@ -218,6 +246,15 @@ class ForegroundSession:
                     self.on_finish(event, turn_id, result)
                 except Exception:
                     _LOG.exception("turn observer failed")
+            timing.record(
+                "turn",
+                duration_ms=(timing.now() - accepted_at) * 1000,
+                status=turn_status,
+                request_id=request_id,
+                worker_id=worker_id,
+                actor="foreground",
+                event_type=event_type,
+            )
 
     async def _execute_turn(
         self,
@@ -364,7 +401,13 @@ class ForegroundSession:
                         record(ModelRequest(parts=[part]))
 
         denied = isinstance(event, WorkerCompletedEvent) and event.denied
+        worker_id = timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None
         hooks = approval_hooks(response_received, denied=denied, process_history=refresh)
+        timing_hooks = timing.hooks(
+            actor="foreground",
+            request_id=timing.public_id(self._active_turn_id),
+            worker_id=worker_id,
+        )
         try:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(
@@ -374,7 +417,7 @@ class ForegroundSession:
                     message_history=prior,
                     instructions=system_prompt,
                     toolsets=[] if proactive and not heartbeat else [*self.chat_tools, *self.harness.web_tools()],
-                    capabilities=[hooks],
+                    capabilities=[hooks, timing_hooks],
                     event_stream_handler=stream,
                 )
             if heartbeat:

@@ -3,7 +3,7 @@
   import ScheduleSettings from "./settings/ScheduleSettings.svelte";
   import AssistantMarkdown from "./chat/AssistantMarkdown.svelte";
   import MessageFeed from "./chat/MessageFeed.svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     randomUUID,
     type AgentSubscriber,
@@ -22,6 +22,7 @@
     ServerHistoryHttpAgent,
     extractToolResults,
   } from "./chat/agui";
+  import { emitTiming, newTimingId, nowMs, takeSnapshotReceived } from "./chat/timing";
 
   const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
   const DRAFT_KEY = "my-agents.draft";
@@ -113,6 +114,16 @@
   let isHydrating = $state(true);
   let errorText = $state<string | null>(null);
   let installPrompt = $state<BeforeInstallPromptEvent | null>(null);
+  let timingLocalId = "";
+  let sendStartedAt = 0;
+  let firstDisplayMeasured = false;
+
+  function measureReceiveToDisplay(startedAt: number, localId = timingLocalId || newTimingId()) {
+    const turnId = session.activeTurnId;
+    void tick()
+      .then(() => emitTiming("pwa_receive_to_display", startedAt, { local_id: localId, turn_id: turnId }))
+      .catch(() => {});
+  }
 
   const agent = new ServerHistoryHttpAgent({ url: AG_UI_URL, threadId: THREAD_ID });
   const blocked = $derived(isRunning || !connected || session.busy || approvals.length > 0 || reading || stopping);
@@ -185,6 +196,8 @@
     const subscriber: AgentSubscriber = {
       onMessagesChanged: ({ messages: nextMessages }) => {
         messages = [...nextMessages];
+        const snapshotAt = takeSnapshotReceived();
+        if (snapshotAt !== null) measureReceiveToDisplay(snapshotAt, newTimingId());
       },
       onRunErrorEvent: ({ event }) => {
         if (agent.abortController.signal.aborted || event.code === "turn_failed") return;
@@ -202,6 +215,11 @@
       onTextMessageStartEvent: ({ event }) => {
         streamingId = event.messageId;
         progress = "応答を受信中";
+      },
+      onTextMessageContentEvent: () => {
+        if (firstDisplayMeasured) return;
+        firstDisplayMeasured = true;
+        measureReceiveToDisplay(nowMs());
       },
       onTextMessageEndEvent: () => { streamingId = null; },
       onRunFinishedEvent: (result) => {
@@ -271,6 +289,9 @@
   const executeRun = async (parameters?: RunAgentParameters) => {
     const live = subscription;
     if (!live || isRunning) return;
+    timingLocalId = newTimingId();
+    sendStartedAt = nowMs();
+    firstDisplayMeasured = false;
     live.begin();
     errorText = null;
     isRunning = true;
@@ -279,6 +300,9 @@
       await agent.runAgent(parameters, {
         onRunStartedEvent: () => {
           accepted = true;
+          emitTiming("pwa_send_to_accept", sendStartedAt, {
+            local_id: timingLocalId, turn_id: session.activeTurnId,
+          });
           live.accepted();
         },
       });

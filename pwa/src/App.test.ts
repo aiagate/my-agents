@@ -135,3 +135,28 @@ it("uses the full layout at rest and confines keyboard panning to the visual vie
   expect(height()).toBe("");
   expect(style.top).toBe("");
 });
+
+it("logs local receive-to-display timing without message content", async () => {
+  const info = vi.spyOn(console, "info").mockImplementation(() => {});
+  onTestFinished(() => info.mockRestore());
+  const { source } = render();
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "STATE_SNAPSHOT",
+      snapshot: { busy: false, activeTurnId: "a".repeat(32), lastOutcome: null, interrupts: [], subagents: [] },
+    }),
+  });
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "MESSAGES_SNAPSHOT",
+      messages: [{ id: "m", role: "assistant", content: "SECRET_MESSAGE" }],
+    }),
+  });
+  flushSync();
+  await vi.waitFor(() => expect(info.mock.calls.some(([line]) => String(line).includes("my-agents-timing"))).toBe(true));
+  const lines = info.mock.calls.map(([line]) => String(line)).join("\n");
+  expect(lines).toContain("pwa_receive_to_display");
+  expect(lines).toContain('"clock":"performance"');
+  expect(lines).toContain('"turn_id":"' + "a".repeat(32) + '"');
+  expect(lines).not.toContain("SECRET_MESSAGE");
+});

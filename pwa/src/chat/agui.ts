@@ -9,6 +9,7 @@ import {
   type RunAgentParameters,
   type ToolMessage,
 } from "@ag-ui/client";
+import { noteSnapshotReceived, nowMs } from "./timing";
 
 export const THREAD_ID = "main";
 
@@ -92,11 +93,15 @@ export function subscribeSession(url: string, agent: ServerHistoryHttpAgent, han
     };
     current.onmessage = ({ data }) => {
       if (current !== source || closed) return;
+      const receivedAt = nowMs();
       try {
         const event: AGUIEvent = JSON.parse(data);
         switch (event.type) {
           case "MESSAGES_SNAPSHOT":
-            if (!run) agent.setMessages(event.messages);
+            if (!run) {
+              noteSnapshotReceived(receivedAt);
+              agent.setMessages(event.messages);
+            }
             handlers.connected(true);
             break;
           case "STATE_SNAPSHOT": {

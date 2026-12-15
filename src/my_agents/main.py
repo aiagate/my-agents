@@ -43,6 +43,7 @@ from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.interfaces.push import Push
 from my_agents.memory import DailyConsolidation, Vault, VaultRole
 from my_agents.scheduling import AgentScheduler
+from my_agents.timing import setup_local_logging
 
 _DEFAULT_PWA_DIST = Path(__file__).resolve().parents[2] / "pwa" / "dist"
 
@@ -305,6 +306,7 @@ def create_app(
 
 
 def main() -> None:
+    setup_local_logging()
     settings = load_settings()
     app = create_app(settings)
 

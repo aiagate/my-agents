@@ -11,6 +11,7 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
+from my_agents import timing
 from my_agents.agents.conversation import ForegroundSession, HistoryError
 from my_agents.events.models import ApprovalRequestEvent
 
@@ -34,10 +35,15 @@ class _Turn:
         self.id = uuid4().hex
         self.output: Output | None = None
         self.message_id: str | None = None
+        self.done_at: float | None = None
         self.task = asyncio.create_task(
             session.run_turn(content, on_message=self.message, on_delta=self.delta, turn_id=self.id)
         )
-        self.task.add_done_callback(lambda _: self.emit(None))
+        self.task.add_done_callback(self._finished)
+
+    def _finished(self, _task: asyncio.Task) -> None:
+        self.done_at = timing.now()
+        self.emit(None)
 
     def emit(self, event: core.BaseEvent | core.Interrupt | None) -> None:
         if self.output is not None:
@@ -228,6 +234,21 @@ class AgUIService:
                         turn.task.result()
                 yield progress("done")
                 yield encode(core.StepFinishedEvent(step_name="foreground"))
+            if turn is not None and turn.done_at is not None:
+                if turn.task.cancelled():
+                    delivery_status = "cancelled"
+                elif turn.task.exception() is not None:
+                    delivery_status = "error"
+                else:
+                    delivery_status = "ok"
+                timing.record(
+                    "delivery",
+                    duration_ms=(timing.now() - turn.done_at) * 1000,
+                    status=delivery_status,
+                    request_id=timing.public_id(turn.id),
+                    actor="delivery",
+                    event_type="ag_ui",
+                )
             yield encode(core.RunFinishedEvent(thread_id="main", run_id=run_id, outcome=outcome))
         except HistoryError as exc:
             yield encode(core.RunErrorEvent(code=exc.code, message=exc.message))

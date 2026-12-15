@@ -8,7 +8,7 @@ from uuid import uuid4
 from pydantic_ai import Agent, FunctionToolset, ModelRetry, RunContext, UsageLimits
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolReturn, ToolReturnPart
 
-from my_agents import recovery
+from my_agents import recovery, timing
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.events.models import WorkerCompletedEvent
@@ -19,6 +19,18 @@ from .jobs import JobRecord, JobStore
 
 _LOG = logging.getLogger(__name__)
 _WORKER_KINDS = ("general", "cua")
+
+
+def _worker_timing(job: JobRecord) -> dict[str, Any]:
+    worker_id = timing.public_id(job.job_id)
+    parent_raw = job.payload.get("parent")
+    parent = parent_raw[5:] if isinstance(parent_raw, str) and parent_raw.startswith("turn:") else None
+    parent_id = timing.public_id(parent)
+    return {
+        "request_id": parent_id or worker_id,
+        "worker_id": worker_id,
+        "parent_id": parent_id,
+    }
 
 
 def _job_timeout_sec(kind: str, timeout_sec: int | None) -> int | None:
@@ -164,6 +176,7 @@ class BackgroundWorkerManager:
             )
             return result
 
+        timing_fields = _worker_timing(job)
         instructions = self.harness.instructions(foreground=False, can_dispatch=False)
         if resuming:
             instructions += "\n" + owner.instructions()
@@ -175,7 +188,8 @@ class BackgroundWorkerManager:
                 toolsets=self.harness.web_tools(),
                 run_id=job.job_id,
                 capabilities=[
-                    approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished)
+                    approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished),
+                    timing.hooks(actor="worker", **timing_fields),
                 ],
                 usage_limits=UsageLimits(request_limit=None),
             )
@@ -183,35 +197,61 @@ class BackgroundWorkerManager:
 
     async def _run(self, job: JobRecord) -> None:
         owner = self.jobs.checkpoint(job.job_id)
-        try:
-            # Retain the caller's timeout across restarts.
-            timeout = job.payload["timeout_sec"]
-            if timeout is not None:
-                deadline = owner.data.get("deadline", time() + timeout)
-                owner.save(deadline=deadline)
-                timeout = deadline - time()
-                if timeout <= 0:
-                    raise TimeoutError
-            owner.save(resuming=job.status == "running")
-            self._notify_status(await self.jobs.update_job(job.job_id, status="running"))
-            with owner.activate():
-                async with asyncio.timeout(timeout):
-                    summary = await self._execute(job, owner)
-            status = "completed"
-        except Exception as exc:
-            status, summary = "failed", f"{type(exc).__name__}: {exc}"
-        event = WorkerCompletedEvent(
-            task_id=job.job_id, kind=job.kind, status=status, summary=summary, denied=owner.data.get("denied", False)
-        )
-        owner.save(completion=event.model_dump())
-        await self._finish(event)
+        timing_fields = _worker_timing(job)
+        resumed = job.status == "running"
+        async with timing.ameasure("worker", resumed=resumed, **timing_fields) as item:
+            try:
+                # Retain the caller's timeout across restarts.
+                timeout = job.payload["timeout_sec"]
+                if timeout is not None:
+                    deadline = owner.data.get("deadline", time() + timeout)
+                    owner.save(deadline=deadline)
+                    timeout = deadline - time()
+                    if timeout <= 0:
+                        raise TimeoutError
+                owner.save(resuming=job.status == "running")
+                self._notify_status(await self.jobs.update_job(job.job_id, status="running"))
+                with owner.activate():
+                    async with asyncio.timeout(timeout):
+                        summary = await self._execute(job, owner)
+                status = "completed"
+            except Exception as exc:
+                status, summary = "failed", f"{type(exc).__name__}: {exc}"
+            if status != "completed":
+                item.mark("failed")
+            event = WorkerCompletedEvent(
+                task_id=job.job_id,
+                kind=job.kind,
+                status=status,
+                summary=summary,
+                denied=owner.data.get("denied", False),
+            )
+            owner.save(completion=event.model_dump())
+            await self._finish(
+                event,
+                origin_request_id=timing_fields["request_id"],
+                parent_id=timing_fields["parent_id"],
+            )
 
-    async def _finish(self, event: WorkerCompletedEvent) -> None:
-        # Keep the same event ID across a crash on either side of publication.
-        status = "completed" if event.status == "completed" else "failed"
-        self._notify_status(await self.jobs.update_job(event.task_id, status=status, result_summary=event.summary))
-        await self.publish(event)
-        self.jobs.checkpoint(event.task_id).clear()
+    async def _finish(
+        self, event: WorkerCompletedEvent, *, origin_request_id: str | None = None, parent_id: str | None = None
+    ) -> None:
+        worker_id = timing.public_id(event.task_id)
+        fields = {
+            "request_id": origin_request_id or worker_id,
+            "worker_id": worker_id,
+            "parent_id": parent_id,
+            "event_id": timing.public_id(event.event_id),
+            "event_type": event.event_type,
+        }
+        async with timing.ameasure("worker_finish", **fields) as item:
+            if event.status != "completed":
+                item.mark("failed")
+            # Keep the same event ID across a crash on either side of publication.
+            status = "completed" if event.status == "completed" else "failed"
+            self._notify_status(await self.jobs.update_job(event.task_id, status=status, result_summary=event.summary))
+            await self.publish(event)
+            self.jobs.checkpoint(event.task_id).clear()
 
     async def get_job(self, task_id: str) -> JobRecord | None:
         try:

@@ -1,0 +1,406 @@
+"""Local interval timing: identifiable delays, correlation and redaction."""
+
+import asyncio
+import json
+import logging
+from collections.abc import Iterator
+from pathlib import Path
+
+import httpx
+import pytest
+from models import ScriptedModel, call, reply
+from pydantic_ai import FunctionToolset
+
+from my_agents import timing
+from my_agents.agents.conversation import ForegroundSession, HistoryStore
+from my_agents.agents.harness import AgentHarness
+from my_agents.agents.worker.manager import BackgroundWorkerManager
+from my_agents.agents.worker.sqlite import SQLiteJobStore
+from my_agents.config import Settings
+from my_agents.events import EventBus, WorkerCompletedEvent
+from my_agents.events.consumer import EventConsumer
+from my_agents.execution import BashResult
+from my_agents.interfaces.ag_ui import AgUIService
+
+_ALLOWED_KEYS = {
+    "event",
+    "source",
+    "clock",
+    "span",
+    "at_ms",
+    "duration_ms",
+    "status",
+    "request_id",
+    "worker_id",
+    "parent_id",
+    "event_id",
+    "actor",
+    "tool",
+    "seq",
+    "resumed",
+    "event_type",
+}
+
+
+class FakeSandbox:
+    async def execute(self, command: str, timeout_sec: int) -> BashResult:
+        return BashResult(stdout="SECRET_TOOL_OUTPUT", stderr="", exit_code=0, timed_out=False, duration_ms=1)
+
+
+class TimedScriptedModel(ScriptedModel):
+    def __init__(self, steps):
+        super().__init__()
+        self.steps = list(steps)
+        self.entered = asyncio.Event()
+        self.started = 0
+        self.respond.side_effect = self._respond
+
+    async def _respond(self, snapshot, **kwargs):
+        self.started += 1
+        if self.started == 1:
+            self.entered.set()
+        delay, response = self.steps.pop(0)
+        await asyncio.sleep(delay)
+        return response
+
+
+@pytest.fixture
+def timing_logs() -> Iterator[list[str]]:
+    records: list[str] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = Handler()
+    old_level = timing._LOG.level
+    timing._LOG.addHandler(handler)
+    timing._LOG.setLevel(logging.INFO)
+    try:
+        yield records
+    finally:
+        timing._LOG.removeHandler(handler)
+        timing._LOG.setLevel(old_level)
+
+
+def _logs(records: list[str]) -> list[dict]:
+    return [json.loads(line) for line in records]
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        workspace_path=tmp_path / "workspace",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "app.db",
+    )
+
+
+def _assert_redacted(records: list[str]) -> None:
+    text = "\n".join(records)
+    for sentinel in (
+        "SECRET_USER",
+        "SECRET_REPLY",
+        "SECRET_TOOL_OUTPUT",
+        "SECRET_QUERY",
+        "SECRET_URL",
+        "SECRET_PAGE",
+        "SECRET_PROVIDER_ERROR",
+        "SECRET_WORKER_PROMPT",
+        "SECRET_WORKER_OUTPUT",
+        "secret-token",
+    ):
+        assert sentinel not in text
+    for entry in _logs(records):
+        assert set(entry) <= _ALLOWED_KEYS
+        assert entry["source"] == "server"
+        assert entry["clock"] == "monotonic"
+
+
+@pytest.mark.anyio
+async def test_foreground_intervals_are_identifiable(tmp_path: Path, timing_logs: list[str]) -> None:
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    async def lookup(query: str):
+        await asyncio.sleep(0.06)
+        return "SECRET_TOOL_OUTPUT"
+
+    llm = TimedScriptedModel(
+        [
+            (0.05, reply("", (call("t1", "lookup", {"query": "SECRET_QUERY"}),))),
+            (0.04, reply("SECRET_REPLY", ())),
+            (0.03, reply("second", ())),
+        ]
+    )
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "history.json"),
+        toolsets=(toolset,),
+    )
+    first_id = "1" * 32
+    second_id = "2" * 32
+    first = asyncio.create_task(session.run_turn("SECRET_USER", turn_id=first_id))
+    await llm.entered.wait()
+    second = asyncio.create_task(session.run_turn("SECRET_USER", turn_id=second_id))
+    assert await first == "SECRET_REPLY"
+    assert await second == "second"
+
+    entries = _logs(timing_logs)
+    turns = {entry["request_id"]: entry for entry in entries if entry["span"] == "turn"}
+    assert turns[first_id]["duration_ms"] >= 100
+    assert turns[first_id]["status"] == "ok"
+    assert turns[second_id]["status"] == "ok"
+
+    waits = {entry["request_id"]: entry for entry in entries if entry["span"] == "turn_lock_wait"}
+    assert waits[first_id]["duration_ms"] < 50
+    assert waits[second_id]["duration_ms"] >= 50
+
+    models = [entry for entry in entries if entry["span"] == "model_request"]
+    assert [(entry["request_id"], entry["seq"]) for entry in models] == [
+        (first_id, 1),
+        (first_id, 2),
+        (second_id, 1),
+    ]
+    assert all(entry["duration_ms"] >= 20 for entry in models)
+    assert models[0]["duration_ms"] >= 40
+    assert models[1]["duration_ms"] >= 30
+
+    tools = [entry for entry in entries if entry["span"] == "tool"]
+    assert len(tools) == 1
+    assert tools[0]["tool"] == "lookup"
+    assert tools[0]["request_id"] == first_id
+    assert tools[0]["seq"] == 1
+    assert tools[0]["duration_ms"] >= 50
+    assert tools[0]["status"] == "ok"
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_web_tool_failures_have_status_without_content(tmp_path: Path, timing_logs: list[str], mocker) -> None:
+    post_calls = 0
+
+    async def slow_post(*args, **kwargs):
+        nonlocal post_calls
+        post_calls += 1
+        await asyncio.sleep(0.03)
+        if post_calls == 1:
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", "http://127.0.0.1:8888/search"),
+                json={
+                    "results": [
+                        {
+                            "url": "https://example.org/SECRET_URL",
+                            "title": "SECRET_TITLE",
+                            "content": "SECRET_SNIPPET",
+                        }
+                    ]
+                },
+            )
+        raise httpx.ConnectError("SECRET_PROVIDER_ERROR")
+
+    async def slow_download(url: str, **kwargs):
+        await asyncio.sleep(0.04)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<main>SECRET_PAGE</main>",
+        )
+
+    mocker.patch.object(httpx.AsyncClient, "post", side_effect=slow_post)
+    mocker.patch("my_agents.agents.harness.web.safe_download", side_effect=slow_download)
+    settings = _settings(tmp_path).model_copy(update={"searxng_port": 8888})
+    llm = TimedScriptedModel(
+        [
+            (0.01, reply("", (call("s1", "search", {"query": "SECRET_QUERY"}),))),
+            (0.01, reply("", (call("r1", "read_page", {"url": "https://example.org/SECRET_URL"}),))),
+            (0.01, reply("", (call("s2", "search", {"query": "SECRET_QUERY"}),))),
+            (0.01, reply("done", ())),
+        ]
+    )
+    session = ForegroundSession(
+        AgentHarness(settings, FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "history.json"),
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="3" * 32) == "done"
+
+    tools = [entry for entry in _logs(timing_logs) if entry["span"] == "tool"]
+    assert [(entry["tool"], entry["status"]) for entry in tools] == [
+        ("search", "ok"),
+        ("read_page", "ok"),
+        ("search", "error"),
+    ]
+    assert all(entry["duration_ms"] >= 20 for entry in tools)
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_worker_and_completion_turn_share_anonymous_ids(tmp_path: Path, timing_logs: list[str]) -> None:
+    settings = _settings(tmp_path)
+    harness = AgentHarness(settings, FakeSandbox())
+    bus = EventBus(tmp_path / "app.db")
+    store = SQLiteJobStore(tmp_path / "app.db")
+    await bus.start()
+    await store.start()
+    worker_model = TimedScriptedModel([(0.05, reply("SECRET_WORKER_OUTPUT", ()))])
+    manager = BackgroundWorkerManager(bus.publish, harness, worker_model, jobs=store)
+    parent_model = TimedScriptedModel(
+        [
+            (0.01, reply("", (call("d1", "dispatch_worker", {"kind": "general", "prompt": "SECRET_WORKER_PROMPT"}),))),
+            (0.02, reply("SEARCHING", ())),
+            (0.03, reply("FOLLOWUP", ())),
+        ]
+    )
+    session = ForegroundSession(
+        harness,
+        parent_model,
+        HistoryStore(tmp_path / "history.json"),
+        worker_manager=manager,
+        bus=bus,
+    )
+    seen: list[WorkerCompletedEvent] = []
+
+    async def handler(event):
+        if isinstance(event, WorkerCompletedEvent):
+            seen.append(event)
+        return await session.handle_event(event)
+
+    consumer = EventConsumer(bus, handler)
+    await manager.start()
+    await consumer.start()
+    try:
+        assert await session.run_turn("SECRET_USER", turn_id="4" * 32) == "SEARCHING"
+        async with asyncio.timeout(3):
+            while (
+                not seen or session.snapshot().busy or not any('"span":"event_handle"' in line for line in timing_logs)
+            ):
+                await asyncio.sleep(0.01)
+        assert len(parent_model.steps) == 0
+        event = seen[0]
+    finally:
+        await consumer.stop()
+        await manager.stop()
+        await store.close()
+        await bus.close()
+
+    entries = _logs(timing_logs)
+    origin = "4" * 32
+    worker_entries = [entry for entry in entries if entry["span"] == "worker"]
+    assert len(worker_entries) == 1
+    worker = worker_entries[0]
+    assert worker["request_id"] == origin
+    assert worker["parent_id"] == origin
+    assert worker["worker_id"]
+    assert worker["resumed"] is False
+    assert worker["duration_ms"] >= 40
+    assert worker["status"] == "ok"
+
+    dispatch = [entry for entry in entries if entry["span"] == "tool" and entry["tool"] == "dispatch_worker"]
+    assert len(dispatch) == 1
+    assert dispatch[0]["request_id"] == origin
+
+    worker_models = [entry for entry in entries if entry.get("actor") == "worker" and entry["span"] == "model_request"]
+    assert [(entry["request_id"], entry["worker_id"]) for entry in worker_models] == [(origin, worker["worker_id"])]
+
+    finish = next(entry for entry in entries if entry["span"] == "worker_finish")
+    assert finish["request_id"] == origin
+    assert finish["parent_id"] == origin
+    assert finish["worker_id"] == worker["worker_id"]
+    assert finish["event_id"] == event.event_id
+    assert finish["status"] == "ok"
+
+    event_handles = [entry for entry in entries if entry["span"] == "event_handle"]
+    assert len(event_handles) == 1
+    assert event_handles[0]["request_id"] == event.event_id
+    assert event_handles[0]["worker_id"] == worker["worker_id"]
+
+    turns = [entry for entry in entries if entry["span"] == "turn"]
+    followup = next(entry for entry in turns if entry["request_id"] == event.event_id)
+    assert followup["worker_id"] == worker["worker_id"]
+    assert followup["event_type"] == "worker_completed"
+    assert followup["duration_ms"] >= 20
+    assert followup["status"] == "ok"
+    followup_models = [
+        entry for entry in entries if entry.get("actor") == "foreground" and entry["request_id"] == event.event_id
+    ]
+    assert [entry["span"] for entry in followup_models] == ["turn_lock_wait", "model_request", "turn"]
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_worker_resume_is_marked(tmp_path: Path, timing_logs: list[str]) -> None:
+    settings = _settings(tmp_path)
+    harness = AgentHarness(settings, FakeSandbox())
+    store = SQLiteJobStore(tmp_path / "app.db")
+    await store.start()
+    bus = EventBus(tmp_path / "app.db")
+    await bus.start()
+    manager = BackgroundWorkerManager(bus.publish, harness, TimedScriptedModel([(0.02, reply("ok", ()))]), jobs=store)
+    job = await store.create_job(
+        "5" * 32, "general", {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running"
+    )
+    try:
+        await manager._run(job)
+    finally:
+        await store.close()
+        await bus.close()
+    worker = next(entry for entry in _logs(timing_logs) if entry["span"] == "worker")
+    assert worker["resumed"] is True
+    assert worker["status"] == "ok"
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_timing_failure_does_not_break_processing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timing_logs: list[str]
+) -> None:
+    def fail(*args, **kwargs):
+        raise RuntimeError("SECRET_PROVIDER_ERROR")
+
+    monkeypatch.setattr(timing._LOG, "info", fail)
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        TimedScriptedModel([(0.01, reply("SECRET_REPLY", ()))]),
+        HistoryStore(tmp_path / "history.json"),
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="6" * 32) == "SECRET_REPLY"
+    assert timing_logs == []
+
+
+@pytest.mark.anyio
+async def test_model_failure_marks_error_without_exception_text(tmp_path: Path, timing_logs: list[str]) -> None:
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        ScriptedModel([RuntimeError("SECRET_PROVIDER_ERROR")]),
+        HistoryStore(tmp_path / "history.json"),
+    )
+    with pytest.raises(RuntimeError):
+        await session.run_turn("SECRET_USER", turn_id="7" * 32)
+    entries = _logs(timing_logs)
+    model = next(entry for entry in entries if entry["span"] == "model_request")
+    turn = next(entry for entry in entries if entry["span"] == "turn")
+    assert model["status"] == "error"
+    assert turn["status"] == "error"
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_delivery_span_correlates_with_turn(tmp_path: Path, timing_logs: list[str]) -> None:
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        TimedScriptedModel([(0.03, reply("SECRET_REPLY", ()))]),
+        HistoryStore(tmp_path / "history.json"),
+    )
+    service = AgUIService(session)
+    chunks = [chunk async for chunk in service._stream("run-1", "SECRET_USER")]
+    assert chunks
+    entries = _logs(timing_logs)
+    turn = next(entry for entry in entries if entry["span"] == "turn")
+    delivery = next(entry for entry in entries if entry["span"] == "delivery")
+    assert delivery["request_id"] == turn["request_id"]
+    assert delivery["event_type"] == "ag_ui"
+    assert delivery["status"] == "ok"
+    assert delivery["duration_ms"] >= 0
+    _assert_redacted(timing_logs)
