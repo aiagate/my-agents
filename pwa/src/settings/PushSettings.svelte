@@ -4,11 +4,16 @@
 
   const kinds = [
     ["approval", "承認待ち"],
-    ["completed", "作業完了"],
-    ["failed", "作業失敗"],
+    ["completed", "バックグラウンド作業の完了"],
+    ["failed", "バックグラウンド作業の失敗"],
+    ["reply", "チャットの返信完了"],
+    ["scheduled", "リマインダー・定時タスク"],
+    ["proactive", "エージェントからの自発的な連絡"],
+    ["error", "エラー・処理の中断"],
   ] as const;
   type Kind = typeof kinds[number][0];
-  let muted = $state<Kind[]>([]);
+  type Preferences = { muted: Kind[]; display: { hide_visible: boolean; preview: boolean } };
+  let preferences = $state<Preferences>({ muted: [], display: { hide_visible: true, preview: false } });
   let open = $state(false);
   let busy = $state(true);
   let message = $state("");
@@ -16,7 +21,7 @@
   let registration: ServiceWorkerRegistration;
   let key = $state<Uint8Array<ArrayBuffer>>();
 
-  async function request(path: string, device?: PushSubscription | { sub: PushSubscription; muted: Kind[] }, method = "POST") {
+  async function request(path: string, device?: PushSubscription | ({ sub: PushSubscription } & Preferences), method = "POST") {
     const response = await fetch("/api/push/" + path, device ? {
       method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(device),
     } : {});
@@ -50,6 +55,42 @@
     });
   });
 
+  const hideVisible = $derived(preferences.display.hide_visible);
+  $effect(() => {
+    const sub = subscription;
+    if (!sub || !hideVisible) return;
+    const tab = crypto.randomUUID();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    function report(visible: boolean) {
+      void fetch("/api/push/visibility", {
+        method: "POST", keepalive: true, headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sub, tab, visible }),
+      }).catch(() => {});
+    }
+    function hide() {
+      if (timer === undefined) return;
+      clearInterval(timer);
+      timer = undefined;
+      report(false);
+    }
+    function sync() {
+      if (document.visibilityState !== "visible") return hide();
+      if (timer !== undefined) return;
+      report(true);
+      timer = setInterval(() => report(true), 30_000);
+    }
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    window.addEventListener("pagehide", hide);
+    window.addEventListener("pageshow", sync);
+    return () => {
+      hide();
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("pagehide", hide);
+      window.removeEventListener("pageshow", sync);
+    };
+  });
+
   async function enable() {
     if (await Notification.requestPermission() !== "granted") {
       throw new Error("端末の設定で my-agents の通知を許可してください");
@@ -59,20 +100,30 @@
   }
 
   async function register(device: PushSubscription) {
-    muted = await (await request("subscriptions", device)).json();
+    preferences = await (await request("subscriptions?settings=true", device)).json();
     subscription = device;
   }
 
-  async function toggle(kind: Kind) {
+  async function save(next: Preferences) {
     if (!subscription) return;
-    const previous = muted;
-    muted = muted.includes(kind) ? muted.filter(item => item !== kind) : [...muted, kind];
+    const previous = preferences;
+    preferences = next;
     try {
-      await request("preferences", { sub: subscription, muted }, "PUT");
+      await request("preferences", { sub: subscription, ...next }, "PUT");
     } catch (error) {
-      muted = previous;
+      preferences = previous;
       throw error;
     }
+  }
+
+  function toggle(kind: Kind) {
+    const { muted } = preferences;
+    return save({ ...preferences, muted: muted.includes(kind) ? muted.filter(item => item !== kind) : [...muted, kind] });
+  }
+
+  function toggleDisplay(option: keyof Preferences["display"]) {
+    const { display } = preferences;
+    return save({ ...preferences, display: { ...display, [option]: !display[option] } });
   }
 
   async function disable() {
@@ -99,15 +150,29 @@
         <legend>受け取る通知</legend>
         {#each kinds as [kind, label]}
           <label>
-            <input type="checkbox" checked={!muted.includes(kind)} onchange={() => run(() => toggle(kind))} />
+            <input type="checkbox" checked={!preferences.muted.includes(kind)} onchange={() => run(() => toggle(kind))} />
             {label}
           </label>
         {/each}
       </fieldset>
+      <fieldset disabled={busy}>
+        <legend>表示方法</legend>
+        <label>
+          <input type="checkbox" checked={preferences.display.hide_visible}
+            onchange={() => run(() => toggleDisplay("hide_visible"))} />
+          アプリを見ている間は通知しない
+        </label>
+        <label>
+          <input type="checkbox" checked={preferences.display.preview}
+            onchange={() => run(() => toggleDisplay("preview"))} />
+          通知に返信の本文を表示する
+        </label>
+        <p>オンにすると、チャット・定時タスク・自発的な連絡の冒頭がロック画面にも表示される場合があります。</p>
+      </fieldset>
       <button class="btn btn-primary" disabled={busy} onclick={() => run(test)}>テスト送信</button>
       <button class="btn" disabled={busy} onclick={() => run(disable)}>通知をオフ</button>
     {:else if key}
-      <p>承認待ち・作業完了・作業失敗の通知を個別に選べます。</p>
+      <p>通知を許可すると、受け取る通知と表示方法を選べます。</p>
       <button class="btn btn-primary" disabled={busy} onclick={() => run(enable)}>通知を許可</button>
     {/if}
     <p role="status">{message || (busy ? "確認中…" : "")}</p>
@@ -134,6 +199,7 @@
   legend { color: var(--muted); }
   label { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
   input { width: 18px; height: 18px; accent-color: var(--accent); }
+  fieldset p { margin: 0 0 0 28px; font-size: 12px; }
   p { line-height: 1.5; color: var(--muted); }
   p:empty { display: none; }
 </style>

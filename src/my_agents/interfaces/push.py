@@ -7,23 +7,30 @@ import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
 
 import requests
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, field_validator
+from fastapi import APIRouter, Body, HTTPException
+from pydantic import BaseModel, StrictBool, field_validator
 from pywebpush import WebPushException, webpush
+
+from my_agents.events import Event, HeartbeatEvent, McpNotificationEvent, ScheduledTaskEvent, WorkerCompletedEvent
 
 _LOG = logging.getLogger(__name__)
 # Browser-provided endpoints become outbound requests from the agent host.
 _PUSH_HOSTS = {"web.push.apple.com", "fcm.googleapis.com", "updates.push.services.mozilla.com"}
 
 
-type PushKind = Literal["approval", "completed", "failed"]
+type PushKind = Literal["approval", "completed", "failed", "reply", "scheduled", "proactive", "error"]
 _MESSAGES: dict[PushKind, str] = {
+    "reply": "チャットの返信が届きました",
+    "scheduled": "リマインダー・定時タスクのお知らせがあります",
+    "proactive": "エージェントから連絡があります",
+    "error": "処理が失敗または中断しました",
     "approval": "承認が必要です",
     "completed": "作業が完了しました",
     "failed": "作業に失敗しました",
@@ -32,6 +39,11 @@ _MESSAGES: dict[PushKind, str] = {
 
 def _encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+class DisplayOptions(BaseModel):
+    hide_visible: StrictBool = True
+    preview: StrictBool = False
 
 
 class Keys(BaseModel):
@@ -72,13 +84,17 @@ class Push:
     def __init__(self, path: Path, subject: str):
         self.path = path
         self.subject = subject
+        self.visible: dict[tuple[str, str], float] = {}
         self.tasks: set[asyncio.Task] = set()
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS push_devices (endpoint TEXT PRIMARY KEY, subscription TEXT NOT NULL)"
             )
-            if "muted" not in {row[1] for row in db.execute("PRAGMA table_info(push_devices)")}:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(push_devices)")}
+            if "display" not in columns:
+                db.execute("ALTER TABLE push_devices ADD COLUMN display TEXT NOT NULL DEFAULT '{}'")
+            if "muted" not in columns:
                 db.execute("ALTER TABLE push_devices ADD COLUMN muted TEXT NOT NULL DEFAULT '[]'")
             db.execute("CREATE TABLE IF NOT EXISTS push_key (id INTEGER PRIMARY KEY, secret BLOB NOT NULL)")
             key = ec.generate_private_key(ec.SECP256R1())
@@ -116,20 +132,42 @@ class Push:
             _LOG.warning("Push failed (%s)", type(exc).__name__)
         return False
 
-    async def broadcast(self, kind: PushKind, tag: str):
+    def turn_finished(self, event: Event | None, tag: str, result: str | None):
+        # Worker status already has a notification, including when its follow-up turn fails.
+        if isinstance(event, WorkerCompletedEvent):
+            return
+        if result is None:
+            self.notify("error", tag)
+        elif result.strip():
+            kind: PushKind = "reply"
+            if isinstance(event, ScheduledTaskEvent):
+                kind = "scheduled"
+            elif isinstance(event, (HeartbeatEvent, McpNotificationEvent)):
+                kind = "proactive"
+            self.notify(kind, tag, result)
+
+    async def broadcast(self, kind: PushKind, tag: str, text: str = ""):
         try:
+            now = monotonic()
+            visible = {device for (device, _), expiry in self.visible.items() if expiry > now}
+            deliveries = []
             with closing(sqlite3.connect(self.path)) as db:
-                devices = [
-                    Subscription.model_validate_json(subscription)
-                    for subscription, muted in db.execute("SELECT subscription, muted FROM push_devices")
-                    if kind not in json.loads(muted)
-                ]
-            await asyncio.gather(*(asyncio.to_thread(self.send, sub, _MESSAGES[kind], tag) for sub in devices))
+                for subscription, muted, display in db.execute("SELECT subscription, muted, display FROM push_devices"):
+                    options = DisplayOptions.model_validate_json(display)
+                    if kind in json.loads(muted) or (options.hide_visible and subscription in visible):
+                        continue
+                    sub = Subscription.model_validate_json(subscription)
+                    body = _MESSAGES[kind]
+                    if options.preview and text:
+                        # Keep escaped UTF-8 JSON inside the Web Push payload budget.
+                        body = text.strip()[:240]
+                    deliveries.append((sub, body))
+            await asyncio.gather(*(asyncio.to_thread(self.send, sub, body, tag) for sub, body in deliveries))
         except Exception as exc:
             _LOG.warning("Push dispatch failed (%s)", type(exc).__name__)
 
-    def notify(self, kind: PushKind, tag: str):
-        task = asyncio.create_task(self.broadcast(kind, tag))
+    def notify(self, kind: PushKind, tag: str, text: str = ""):
+        task = asyncio.create_task(self.broadcast(kind, tag, text))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
@@ -141,21 +179,35 @@ class Push:
             return {"key": self.public_key}
 
         @router.post("/subscriptions")
-        def subscribe(sub: Subscription):
+        def subscribe(sub: Subscription, settings: bool = False):
             with closing(sqlite3.connect(self.path)) as db, db:
                 row = db.execute(
                     "INSERT INTO push_devices (endpoint, subscription) VALUES (?, ?) "
-                    "ON CONFLICT(endpoint) DO UPDATE SET subscription=excluded.subscription RETURNING muted",
+                    "ON CONFLICT(endpoint) DO UPDATE SET subscription=excluded.subscription RETURNING muted, display",
                     (sub.endpoint, sub.model_dump_json()),
                 ).fetchone()
-                return json.loads(row[0])
+                muted = json.loads(row[0])
+                if settings:
+                    return {"muted": muted, "display": DisplayOptions.model_validate_json(row[1])}
+                return muted
+
+        @router.post("/visibility", status_code=204)
+        async def visibility(sub: Subscription, tab: str = Body(), visible: bool = Body()):
+            # Each visible tab renews every 30s. Expire stale tabs if a browser is killed.
+            now = monotonic()
+            self.visible = {key: expiry for key, expiry in self.visible.items() if expiry > now}
+            key = (sub.model_dump_json(), tab)
+            if visible:
+                self.visible[key] = now + 60
+            else:
+                self.visible.pop(key, None)
 
         @router.put("/preferences", status_code=204)
-        def preferences(sub: Subscription, muted: list[PushKind]):
+        def preferences(sub: Subscription, muted: list[PushKind], display: DisplayOptions | None = None):
             with closing(sqlite3.connect(self.path)) as db, db:
                 result = db.execute(
-                    "UPDATE push_devices SET muted=? WHERE subscription=?",
-                    (json.dumps(muted), sub.model_dump_json()),
+                    "UPDATE push_devices SET muted=?, display=COALESCE(?, display) WHERE subscription=?",
+                    (json.dumps(muted), display.model_dump_json() if display else None, sub.model_dump_json()),
                 )
                 if not result.rowcount:
                     raise HTTPException(404, "Device not registered")

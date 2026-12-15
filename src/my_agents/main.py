@@ -153,6 +153,8 @@ def create_app(
         ag_ui_service.live.worker_status(job.job_id, job.kind, status)
         if push and status in ("completed", "failed"):
             push.notify(status, job.job_id)
+        elif push and status == "cancelled" and not ag_ui_service.live.closing:
+            push.notify("error", job.job_id)
 
     workers.on_status = worker_status
     mcp_receiver = MCPEventsReceiver(event_bus.publish)
@@ -164,6 +166,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         ag_ui_service.live.closing = False
+        if push:
+            session.on_finish = push.turn_finished
         vault.ensure_initialized(create_prompt_notes=True)
         await event_bus.start()
         if enable_scheduler:
@@ -188,6 +192,7 @@ def create_app(
             # Stop new work first, then release waiters, then drain, then the bus.
             if enable_scheduler:
                 scheduler.stop()
+            session.on_finish = None
             await ag_ui_service.close()
             await consumer.stop()
             await workers.stop()
@@ -229,7 +234,7 @@ def create_app(
         app.add_middleware(
             CORSMiddleware,
             allow_origins=["*"],
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
             allow_headers=["*"],
         )
 

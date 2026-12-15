@@ -155,3 +155,85 @@ async def test_preferences_per_device_survive_upgrade_and_registration(settings)
             assert client.put("/api/push/preferences", json={"sub": sub, "muted": []}).status_code == 204
             await push.broadcast("completed", "id")
             assert send.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_turn_notifications_by_source_and_outcome(settings):
+    import asyncio
+    from unittest.mock import call
+
+    from models import ScriptedModel, reply
+
+    from my_agents.events import HeartbeatEvent, McpNotificationEvent, ScheduledTaskEvent, WorkerCompletedEvent
+
+    llm = ScriptedModel([reply("answer")] * 5 + [RuntimeError("private"), asyncio.CancelledError()])
+    app = create_app(settings, llm=llm, enable_scheduler=False)
+    async with app.router.lifespan_context(app):
+        session = app.state.session
+        scheduled = ScheduledTaskEvent(job_id="daily", prompt="remind")
+        heartbeat = HeartbeatEvent(summary="changed")
+        mcp = McpNotificationEvent(source="fs", event_name="update", summary="updated")
+        worker = WorkerCompletedEvent(task_id="job", kind="research", status="completed", summary="done")
+        with patch("my_agents.interfaces.push.Push.notify") as notify:
+            await session.run_turn("hi", turn_id="chat")
+            for event in (scheduled, heartbeat, mcp, worker):
+                await session.handle_event(event)
+            with pytest.raises(RuntimeError):
+                await session.run_turn("fail", turn_id="failed")
+            with pytest.raises(asyncio.CancelledError):
+                await session.run_turn("stop", turn_id="stopped")
+            assert notify.call_args_list == [
+                call("reply", "chat", "answer"),
+                call("scheduled", scheduled.event_id, "answer"),
+                call("proactive", heartbeat.event_id, "answer"),
+                call("proactive", mcp.event_id, "answer"),
+                call("error", "failed"),
+                call("error", "stopped"),
+            ]
+
+
+@pytest.mark.anyio
+async def test_visibility_and_previews_are_device_specific(settings):
+    from fastapi import FastAPI
+
+    from my_agents.interfaces.push import Push
+
+    push = Push(settings.db_path, settings.push_subject)
+    app = FastAPI()
+    app.include_router(push.router())
+    with TestClient(app) as client, patch.object(push, "send") as send:
+        sub = device(client)
+        other = {**sub, "endpoint": sub["endpoint"] + "2"}
+        url = "/api/push/subscriptions?settings=true"
+        assert client.post(url, json=sub).json() == {"muted": [], "display": {"hide_visible": True, "preview": False}}
+        client.post(url, json=other)
+        prefs = {"sub": other, "muted": ["error"], "display": {"hide_visible": False, "preview": True}}
+        assert client.put("/api/push/preferences", json=prefs).status_code == 204
+        assert client.post(url, json=other).json()["display"] == prefs["display"]
+
+        def visible(device, tab, value):
+            data = {"sub": device, "tab": tab, "visible": value}
+            assert client.post("/api/push/visibility", json=data).status_code == 204
+
+        visible(sub, "one", True)
+        visible(sub, "two", True)
+        visible(sub, "one", False)
+        visible(other, "three", True)
+        await push.broadcast("reply", "id", "private")
+        send.assert_called_once()
+        assert send.call_args.args[0].endpoint == other["endpoint"]
+        assert send.call_args.args[1] == "private"
+        send.reset_mock()
+        await push.broadcast("error", "id")
+        send.assert_not_called()
+        visible(sub, "two", False)
+        await push.broadcast("reply", "id", "private")
+        assert {c.args[0].endpoint: c.args[1] for c in send.call_args_list} == {
+            sub["endpoint"]: "チャットの返信が届きました",
+            other["endpoint"]: "private",
+        }
+        send.reset_mock()
+        visible(sub, "one", True)
+        with patch("my_agents.interfaces.push.monotonic", return_value=float("inf")):
+            await push.broadcast("error", "id")
+        send.assert_called_once()

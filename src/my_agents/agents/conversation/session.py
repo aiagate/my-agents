@@ -82,6 +82,7 @@ class ForegroundSession:
         if approval_gate is not None:
             approval_gate.on_change = self._notify_change
         self.on_change: Callable[[], None] | None = None
+        self.on_finish: Callable[[Event | None, str, str | None], None] | None = None
         self._turn_lock = asyncio.Lock()
         self._active_turn_id: str | None = None
         self._active_task: asyncio.Task | None = None
@@ -119,24 +120,30 @@ class ForegroundSession:
         *,
         on_message: MessageListener | None = None,
         on_delta: Callable[[str], None] | None = None,
-        synthetic: bool = False,
-        scheduled: bool = False,
+        event: Event | None = None,
         turn_id: str | None = None,
     ) -> str:
         """Deltas are transient. The message listener still sees each complete, persisted message."""
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
-        if synthetic:
+        if event is not None and not isinstance(event, UserMessageEvent):
             user_message["name"] = "agent_event"
         await self._turn_lock.acquire()
         self._active_turn_id = turn_id
         self._active_task = asyncio.current_task()
+        result = None
         try:
-            return await self._execute_turn(user_message, on_message, on_delta, scheduled)
+            result = await self._execute_turn(user_message, on_message, on_delta, isinstance(event, ScheduledTaskEvent))
+            return result
         finally:
             self._active_task = None
             self._active_turn_id = None
             self._turn_lock.release()
             self._notify_change()
+            if self.on_finish:
+                try:
+                    self.on_finish(event, event.event_id if event else turn_id or "", result)
+                except Exception:
+                    _LOG.exception("turn observer failed")
 
     async def _execute_turn(
         self,
@@ -245,7 +252,7 @@ class ForegroundSession:
                 self.resolve_approval(event.request_id, event.approved)
                 return None
             case UserMessageEvent():
-                return await self.run_turn(event.text)
+                return await self.run_turn(event.text, event=event)
             case ScheduledTaskEvent():
                 text = event.prompt
             case HeartbeatEvent():
@@ -255,4 +262,4 @@ class ForegroundSession:
                 text = event.model_dump_json(exclude={"event_id", "created_at"})
             case _:
                 return None
-        return await self.run_turn(text, synthetic=True, scheduled=isinstance(event, ScheduledTaskEvent))
+        return await self.run_turn(text, event=event)
