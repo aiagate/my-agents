@@ -2,7 +2,7 @@
 @layer theme, utilities;
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities) source(none);
-@source "../node_modules/streamdown-svelte/dist/**/*.{js,svelte}";
+@source "../../node_modules/streamdown-svelte/dist/**/*.{js,svelte}";
 
 @theme inline {
   --color-background: var(--surface);
