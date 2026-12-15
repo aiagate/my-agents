@@ -11,13 +11,44 @@ Python 3.13 以上、uv、Node.js、npm を用意し、`.env` に `LLM_BASE_URL`
 Docker のない Mac で Apple Container を使う場合は、次の手順で準備します。
 
 1. `container system status` で状態を確認し、停止中なら `container system start` を実行します。
-2. `container image ls` でイメージを確認します。既定の `python:3.13-slim` がなければ `container image pull python:3.13-slim` で取得するか、取得済みのタグを `DOCKER_IMAGE` に指定します。
-3. `.env` に `SANDBOX_MODE=apple_container` を設定します。次は取得済みの `python:3.12-slim` を使う例です。既定イメージを使う場合は2行目を省きます。
+2. `.env` に `SANDBOX_MODE=apple_container` を設定します。
+3. 既定イメージを使う場合は `container image pull python:3.13-slim` で取得します。
+
+#### CLI 入りのイメージを使う場合
+
+Bash は呼び出しごとに新しいコンテナで動くため、実行中に追加したパッケージは次回に残りません。
+専用イメージには Python 3.13 に加えて curl、wget、jq、rg、git、uv、zip、unzip、file、sqlite3 が入っています。
+
+リポジトリのルートで、使う環境に対応するコマンドを実行します。
+ビルド対象は `sandbox/image` のみに限定し、リポジトリのルートや Vault を指定しないでください。
+
+Docker + gVisor（既定）
+
+```sh
+docker build -t my-agents-sandbox:3.13-1 sandbox/image
+```
+
+Apple Container
+
+```sh
+container build -t my-agents-sandbox:3.13-1 sandbox/image
+```
+
+起動前に `.env` または起動プロセスの環境変数に次を設定します。
+launchd でデプロイとサーバーを別々に管理する場合は、両方に同じタグを設定して再読み込みします。
 
 ```dotenv
-SANDBOX_MODE=apple_container
-DOCKER_IMAGE=python:3.12-slim
+DOCKER_IMAGE=my-agents-sandbox:3.13-1
 ```
+
+起動後、エージェントに Bash で次のコマンドを実行させ、各ツールのパスが表示されることを確認します。
+
+```sh
+command -v curl wget jq rg git uv zip unzip file sqlite3
+```
+
+イメージを更新する場合は新しいタグでビルドし、`DOCKER_IMAGE` を切り替えて再起動します。
+前のタグに戻して再起動すると元の環境に戻せます。
 
 ### ビルドと起動
 
