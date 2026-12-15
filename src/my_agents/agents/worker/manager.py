@@ -91,6 +91,7 @@ class BackgroundWorkerManager:
             result = await self.agent.run(
                 args["prompt"],
                 instructions=self.harness.instructions(foreground=False, can_dispatch=False),
+                toolsets=self.harness.web_tools(),
                 run_id=job.job_id,
                 usage_limits=UsageLimits(request_limit=None),
             )

@@ -239,7 +239,7 @@ class ForegroundSession:
                     usage_limits=UsageLimits(request_limit=None),
                     message_history=prior,
                     instructions=system_prompt,
-                    toolsets=[] if proactive else self.chat_tools,
+                    toolsets=[] if proactive else [*self.chat_tools, *self.harness.web_tools()],
                     capabilities=[hooks],
                     event_stream_handler=stream,
                 )

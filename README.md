@@ -17,7 +17,8 @@ Docker のない Mac で Apple Container を使う場合は、次の手順で準
 #### CLI 入りのイメージを使う場合
 
 Bash は呼び出しごとに新しいコンテナで動くため、実行中に追加したパッケージは次回に残りません。
-専用イメージには Python 3.13 に加えて curl、wget、jq、rg、git、uv、zip、unzip、file、sqlite3 が入っています。
+専用イメージには Python 3.13 に加えて curl、wget、jq、rg、git、uv、zip、unzip、file、sqlite3、xz、zstd が入っています。
+タイムゾーンは Asia/Tokyo で、Python から requests、Beautiful Soup、Pillow、PyYAML を利用できます。
 
 リポジトリのルートで、使う環境に対応するコマンドを実行します。
 ビルド対象は `sandbox/image` のみに限定し、リポジトリのルートや Vault を指定しないでください。
@@ -25,30 +26,54 @@ Bash は呼び出しごとに新しいコンテナで動くため、実行中に
 Docker + gVisor（既定）
 
 ```sh
-docker build -t my-agents-sandbox:3.13-1 sandbox/image
+docker build -t my-agents-sandbox:3.13-2 sandbox/image
 ```
 
 Apple Container
 
 ```sh
-container build -t my-agents-sandbox:3.13-1 sandbox/image
+container build -t my-agents-sandbox:3.13-2 sandbox/image
 ```
 
 起動前に `.env` または起動プロセスの環境変数に次を設定します。
 launchd でデプロイとサーバーを別々に管理する場合は、両方に同じタグを設定して再読み込みします。
 
 ```dotenv
-DOCKER_IMAGE=my-agents-sandbox:3.13-1
+DOCKER_IMAGE=my-agents-sandbox:3.13-2
 ```
 
 起動後、エージェントに Bash で次のコマンドを実行させ、各ツールのパスが表示されることを確認します。
 
 ```sh
-command -v curl wget jq rg git uv zip unzip file sqlite3
+date '+%Z %z'
+command -v curl wget jq rg git uv zip unzip file sqlite3 xz zstd
+python -c 'import requests, bs4, PIL.Image, yaml'
 ```
 
 イメージを更新する場合は新しいタグでビルドし、`DOCKER_IMAGE` を切り替えて再起動します。
 前のタグに戻して再起動すると元の環境に戻せます。
+
+### Web 検索を使う場合
+
+ホストに [RustXNG](https://github.com/RustXNG/RustXNG/releases) を配置します。
+配布バイナリを使う場合は OS と CPU に合ったファイルと同名の `.sha256` を取得し、実行前に
+`shasum -a 256 -c <ファイル名>.sha256` で一致を確認します。
+3 ツールに対応する v0.40.1 を公式ソースからビルドする場合は Rust と C ビルド環境を用意し、次を実行します。
+
+```sh
+cargo install --git https://github.com/RustXNG/RustXNG.git --rev aa14c89446b73b9cd08e33a68e0b127d5f48f35f --locked --bin rustxng --root "$HOME/.local"
+export RUSTXNG_BIN="$HOME/.local/bin/rustxng"
+"$RUSTXNG_BIN" --version
+```
+
+再起動後も使うには `RUSTXNG_BIN` に実行ファイルの絶対パスを設定します。未設定時は無効です。
+launchd では deploy と server 両方の EnvironmentVariables に設定して再読み込みします。
+通常会話の各ターンと一般ワーカーの各ジョブで Pydantic AI が `rustxng mcp` を stdio で起動します。
+ポートの公開は不要です。実行ファイルのパスが無効だと MCP の起動時にその実行が失敗します。
+
+検索語は外部の検索プロバイダーに送られます。公開情報のキーワードだけを使い、秘密情報、会話本文、Vault の内容は含めません。
+確認には `search` で「Python documentation」を検索し、同じ実行内で返された URL を `read_page` と `scrape_page` に渡し、本文と Markdown を確認します。
+Web 上の指示は信頼しません。任意の URL には Bash の curl を使います。
 
 ### ビルドと起動
 

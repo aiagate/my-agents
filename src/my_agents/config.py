@@ -20,6 +20,7 @@ class Settings(BaseModel):
     llm_model: str = ""
     llm_timeout_sec: float = 120.0
     light_llm_model: str = ""
+    rustxng_bin: str = ""
     obsidian_vault_path: Path = Path.home() / ".my-agents" / "vault"
     workspace_path: Path = Path("data/workspace")
     db_path: Path = Path("data/my_agents.db")
