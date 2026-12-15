@@ -55,6 +55,9 @@
      - `DEV_ALLOW_INSECURE_HOST_ORIGIN`: 開発時に HTTP と WebSocket の Host/Origin 検査を無効化する。
      - `DEV_DUMMY_VAULT`: リポジトリ内のダミー Vault を許可する（テスト用）。
 
+## 起動・再起動
+- 起動・再起動を依頼されたら `.agents/skills/let-me-run/SKILL.md` を参照する。`uv run --env-file .env python -m my_agents.main` を使い、前回コマンドで個別に指定した公開ホスト、サンドボックス、イメージも引き継ぐ。HTTP 応答と LLM 設定・Bash 実行は別々に確認する。
+
 ## 開発の進め方
 - Phase 順や完了ゲートは設けない。ユーザー価値に直結する機能から実装する（機能優先）。
 - テスト追加を必須とするのは失敗時の影響が大きい処理（データ破壊・権限・課金・外部送信など）のみ。それ以外は変更ごとに判断する。

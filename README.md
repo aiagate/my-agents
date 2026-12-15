@@ -3,7 +3,23 @@
 ## 起動方法
 
 Python 3.13 以上、uv、Node.js、npm を用意し、`.env` に `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL` を設定します。
-サンドボックスは既定で Docker + gVisor を使います。Apple Container を使う場合は `SANDBOX_MODE=apple_container` を設定します。
+アプリはプロセスの環境変数を参照します。再起動時も `uv run --env-file .env` で読み込み、毎回使う設定は `.env` に残します。
+
+### Bash の実行環境を準備する
+
+既定は Docker + gVisor です。Docker と runsc が使えることを確認します。
+Docker のない Mac で Apple Container を使う場合は、次の手順で準備します。
+
+1. `container system status` で状態を確認し、停止中なら `container system start` を実行します。
+2. `container image ls` でイメージを確認します。既定の `python:3.13-slim` がなければ `container image pull python:3.13-slim` で取得するか、取得済みのタグを `DOCKER_IMAGE` に指定します。
+3. `.env` に `SANDBOX_MODE=apple_container` を設定します。次は取得済みの `python:3.12-slim` を使う例です。既定イメージを使う場合は2行目を省きます。
+
+```dotenv
+SANDBOX_MODE=apple_container
+DOCKER_IMAGE=python:3.12-slim
+```
+
+### ビルドと起動
 
 初回と PWA の更新時に、リポジトリのルートでビルドします。
 
@@ -19,6 +35,14 @@ PC だけで使う場合は、次のコマンドで起動し、[my-agents](http:
 uv run --env-file .env python -m my_agents.main
 ```
 
+### 起動後の確認
+
+PC・スマホとも、実際に使う URL で確認します。
+
+- `/health` の `{"status":"ok"}` は HTTP の応答だけを確認します。LLM や Bash が使えない場合も成功します。
+- `/pwa/` で画面を開きます。Tailscale 経由だけで 403 になる場合は、下記の `PUBLIC_HOST` と Serve の URL を照合します。
+- 会話履歴に記録してよい場合は「Bash で `pwd` を実行して」と送り、ツール実行結果が `/workspace` になり、回答が返ることを確認します。送信時に `llm_not_configured` が返る場合は `.env` の読み込みと LLM 設定を、Bash の実行で失敗する場合は上記の実行環境を確認します。
+
 ## スマホでチャットと通知を使う
 
 PC とスマホで同じチャット履歴、Vault、バックグラウンド作業を共有します。
@@ -28,7 +52,9 @@ PC とスマホで同じチャット履歴、Vault、バックグラウンド作
 
 PC とスマホを同じ Tailscale ネットワークに接続します。共有ネットワークの場合は、先に Tailscale のアクセス制御で本人だけに接続を制限してください。公開用の Funnel は使いません。
 
-**ターミナル 1：** Tailscale Serve を起動します。既存の 443 番ポートと分けるため、ここでは 8443 番を使います。
+まず `tailscale serve status` で既存の転送先を確認します。すでに `http://127.0.0.1:8000` に転送していれば、その HTTPS URL を使い、Serve の起動は省略します。
+
+**ターミナル 1：** 未設定の場合は Tailscale Serve を起動します。既存の 443 番ポートと分けるため、ここでは 8443 番を使います。
 
 ```sh
 tailscale serve --https=8443 http://127.0.0.1:8000
@@ -56,8 +82,8 @@ PUSH_SUBJECT=mailto:you@example.com
 uv run --env-file .env python -m my_agents.main
 ```
 
-両方のターミナルを開いたまま、スマホで Serve の URL に `/pwa/` を付けて開きます（例：`https://my-mac.example.ts.net:8443/pwa/`）。
-チャットが表示されない場合は、同じ URL の `/health` が `{"status":"ok"}` を返すか確認します。
+今回起動したターミナルを開いたまま、スマホで Serve の URL に `/pwa/` を付けて開きます（例：`https://my-mac.example.ts.net:8443/pwa/`）。
+[起動後の確認](#起動後の確認) を行います。
 終了時は各ターミナルで `Ctrl+C` を押します。
 
 ### PWA のインストールと通知
