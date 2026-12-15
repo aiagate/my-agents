@@ -133,7 +133,7 @@ def create_app(
     )
     harness = AgentHarness(app_settings, bash, vault, cua)
     jobs = SQLiteJobStore(app_settings.db_path)
-    workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs)
+    workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
 
     scheduler = AgentScheduler(
         event_bus.publish, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db")

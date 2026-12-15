@@ -285,10 +285,12 @@ async def test_worker_status_observer_is_isolated(
 
 
 async def computer_worker(messages, info):
-    assert {t.name for t in info.function_tools} == {"execute_bash", "run_cua"}
     last = messages[-1].parts[-1]
     if last.part_kind == "tool-return":
+        if last.content == "PermissionError: CUA action denied":
+            assert not info.function_tools
         return reply(last.content)
+    assert {t.name for t in info.function_tools} == {"execute_bash", "run_cua"}
     return reply("", [call("screen", "run_cua", {"prompt": last.content, "timeout_sec": 30})])
 
 

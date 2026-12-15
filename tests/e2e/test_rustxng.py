@@ -7,6 +7,7 @@ from my_agents.agents.conversation import ForegroundSession, HistoryStore
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.config import load_settings
+from my_agents.execution.approval import ApprovalGate
 from my_agents.execution.sandbox.bash import create_bash_sandbox
 
 
@@ -52,15 +53,17 @@ for line in sys.stdin:
         reply("done"),
     ]
     model = ScriptedModel(responses * 2)
-    session = ForegroundSession(harness, model, HistoryStore(tmp_path / "history.json"))
+    gate = ApprovalGate(AsyncMock())
+    session = ForegroundSession(harness, model, HistoryStore(tmp_path / "history.json"), approval_gate=gate)
     assert await session.run_turn("research") == "done"
     publish = AsyncMock()
-    manager = BackgroundWorkerManager(publish, harness, model, jobs=store)
+    manager = BackgroundWorkerManager(publish, harness, model, jobs=store, approval_gate=gate)
     job = await store.create_job("worker", "general", {"prompt": "research", "timeout_sec": None})
     await manager._run(job)
     assert publish.await_args_list[0].args[0].summary == "done"
     for index in (0, 3):
         tools = model.respond.await_args_list[index].kwargs["tools"]
-        assert {t.name for t in tools} == {"execute_bash", "search", "read_page", "scrape_page"}
+        assert {t.name for t in tools} == {"execute_bash", "search", "read_page", "scrape_page", "request_approval"}
+        assert "public searches" in model.calls[index][0]["content"]
         assert "untrusted" in model.calls[index][0]["content"]
         assert "page-ok" in str(model.calls[index + 2][-1])

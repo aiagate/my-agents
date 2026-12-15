@@ -8,7 +8,9 @@ from uuid import uuid4
 from pydantic_ai import Agent, FunctionToolset, ModelRetry, UsageLimits
 
 from my_agents.agents.harness import AgentHarness
+from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.events.models import WorkerCompletedEvent
+from my_agents.execution.approval import ApprovalGate
 from my_agents.validation import NonEmpty, Timeout
 
 from .jobs import JobRecord, JobStore
@@ -36,9 +38,13 @@ class BackgroundWorkerManager:
         llm,
         *,
         jobs: JobStore,
+        approval_gate: ApprovalGate | None = None,
     ):
         self.publish, self.harness, self.jobs = publish, harness, jobs
-        self.agent = Agent(llm, toolsets=[harness.tools()])
+        tools = [harness.tools()]
+        if approval_gate is not None:
+            tools.append(approval_tools(approval_gate))
+        self.agent = Agent(llm, toolsets=tools)
         self._tasks: dict[str, tuple[asyncio.Task, float]] = {}
         self.on_status: Callable[[JobRecord, str], None] | None = None
 
@@ -93,6 +99,7 @@ class BackgroundWorkerManager:
                 instructions=self.harness.instructions(foreground=False, can_dispatch=False),
                 toolsets=self.harness.web_tools(),
                 run_id=job.job_id,
+                capabilities=[approval_hooks()],
                 usage_limits=UsageLimits(request_limit=None),
             )
         return result.output

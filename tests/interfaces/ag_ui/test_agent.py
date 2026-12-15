@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -554,3 +555,42 @@ def test_chat_rejects_invalid_schedules(tmp_path: Path, args: dict) -> None:
         result = next(e["content"] for e in events if e["type"] == "TOOL_CALL_RESULT")
         assert result and '"created":true' not in result
         assert all(j["builtin"] for j in client.get("/api/schedules").json())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("approved", [True, False])
+async def test_scheduled_dispatch_worker_asks_once_at_commit(tmp_path: Path, approved: bool) -> None:
+    dispatch = tool_call("delegate", "dispatch_worker", {"prompt": "Prepare report and check before sending"})
+    parent = ScriptedModel([reply("", [dispatch]), reply("working"), reply("reported")])
+    prepare = tool_call("draft", "execute_bash", {"command": "prepare", "timeout_sec": 5})
+    ask = tool_call("ask", "request_approval", {"action": "Send report", "detail": "To Alice"})
+    send = tool_call("send", "execute_bash", {"command": "send", "timeout_sec": 5})
+    worker = ScriptedModel([reply("", [prepare]), reply("", [ask, send]), reply("finished")])
+    sandbox = AsyncMock()
+    sandbox.execute.return_value = "ok"
+    app = create_app(_settings(tmp_path), llm=parent, worker_llm=worker, bash_sandbox=sandbox, enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        event = ScheduledTaskEvent(job_id="daily", prompt="Prepare report")
+        assert await app.state.session.handle_event(event) == "working"
+        while not app.state.approvals.pending_requests():
+            await asyncio.sleep(0.01)
+        [job] = await app.state.workers.running_workers()
+        stream = app.state.ag_ui.live.subscribe()
+        state = (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"]
+        await stream.aclose()
+        [pending] = state["interrupts"]
+        assert pending["metadata"] == {"taskId": job["job_id"], "detail": "To Alice"}
+        assert pending["message"] == "Send report"
+        sandbox.execute.assert_awaited_once_with("prepare", 5)
+        entry = {"interruptId": pending["id"], "status": "resolved", "payload": {"approved": approved}}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.post("/ag-ui", json={**_payload(""), "messages": [], "resume": [entry]})
+            assert response.status_code == 200
+        while await app.state.workers.running_workers():
+            await asyncio.sleep(0.01)
+        assert (await app.state.workers.get_job(job["job_id"])).result_summary == "finished"
+        assert [c.args[0] for c in sandbox.execute.await_args_list] == (
+            ["prepare", "send"] if approved else ["prepare"]
+        )
+        assert bool(worker.respond.await_args_list[-1].kwargs["tools"]) == approved
+        assert not app.state.approvals.pending_requests()

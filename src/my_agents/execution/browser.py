@@ -111,7 +111,7 @@ class Browser:
             async with _PROFILE_LOCK:
                 return await self._run(action, self.model, gate)
         except Declined:
-            return CuaResult(output="CUA stopped by user. The declined action was not performed.")
+            return CuaResult(output="CUA stopped by user. The declined action was not performed.", denied=True)
         except BrowserError:
             raise
         except Exception:

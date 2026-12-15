@@ -21,3 +21,4 @@ class CuaAction:
 @dataclass(frozen=True)
 class CuaResult:
     output: str
+    denied: bool = False

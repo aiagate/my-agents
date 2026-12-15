@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pydantic_ai import Agent, UsageLimits
-from pydantic_ai.capabilities import Hooks
 from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ModelRequest,
@@ -19,7 +18,7 @@ from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
 from my_agents.agents.harness import AgentHarness
-from my_agents.agents.harness.tool import approval_tools
+from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.events.models import (
     ApprovalRequestEvent,
@@ -170,8 +169,7 @@ class ForegroundSession:
             current = model_history([user_message])[0].parts[0].content
         history = self.history.append(user_message)
         self._notify_change()
-        pending: dict[str, str] = {}
-        denied = False
+        pending: dict[str, None] = {}
 
         def record(message):
             for item in AGUIAdapter.dump_messages([message]):
@@ -197,23 +195,11 @@ class ForegroundSession:
             refreshed[-1].instructions = messages[-1].instructions
             return refreshed
 
-        async def response_received(ctx, *, request_context, response):
-            if denied and response.tool_calls:
-                raise PermissionError("tool calls after approval denial")
-            if len({call.tool_call_id for call in response.tool_calls}) != len(response.tool_calls):
-                raise ValueError("duplicate tool call ID")
-            for call in response.tool_calls:
-                pending[call.tool_call_id] = call.tool_name
+        def response_received(response):
+            pending.update(dict.fromkeys(call.tool_call_id for call in response.tool_calls))
             record(response)
-            return response
-
-        async def guarded_call(ctx, *, call, tool_def, args, handler):
-            if denied or ("request_approval" in pending.values() and call.tool_name != "request_approval"):
-                return "Skipped: approval not granted"
-            return await handler(args)
 
         async def stream(ctx, events):
-            nonlocal denied
             async for event in events:
                 match event:
                     case PartStartEvent(part=TextPart(content=text)) if on_delta and text:
@@ -221,16 +207,10 @@ class ForegroundSession:
                     case PartDeltaEvent(delta=TextPartDelta(content_delta=text)) if on_delta and text:
                         on_delta(text)
                     case FunctionToolResultEvent(part=part):
-                        if pending.pop(part.tool_call_id, None) == "request_approval":
-                            denied |= part.content != {"approved": True}
+                        pending.pop(part.tool_call_id, None)
                         record(ModelRequest(parts=[part]))
 
-        hooks = Hooks(
-            process_history=refresh,
-            after_model_request=response_received,
-            tool_execute=guarded_call,
-            prepare_tools=lambda ctx, tools: [] if denied else tools,
-        )
+        hooks = approval_hooks(response_received, process_history=refresh)
         try:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(
