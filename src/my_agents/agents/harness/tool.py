@@ -20,7 +20,11 @@ def execution_tools(sandbox: BashExecutor, runner: CuaRunner | None) -> Function
 
         @tools.tool
         async def run_cua(ctx: RunContext, prompt: NonEmpty, timeout_sec: Timeout, metadata: dict | None = None) -> str:
-            """Run a computer-use action through the approval gate."""
+            """Request one approved task in a fresh isolated browser. Prefer dispatch_worker(kind="cua") when available.
+
+            Specify the full public URL, exact visible labels, literal input and expected visible text.
+            Only click, type and verify are supported. Never include secrets, personal data or account tasks.
+            Allow time for approval. Stop on denial."""
             try:
                 return (await runner.run(ctx.run_id or uuid4().hex, prompt, metadata, timeout_sec=timeout_sec)).output
             except PermissionError as exc:

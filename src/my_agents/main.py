@@ -34,6 +34,7 @@ from my_agents.events import (
 from my_agents.events.consumer import EventConsumer
 from my_agents.execution import BashExecutor, CuaRunner
 from my_agents.execution.approval import ApprovalGate
+from my_agents.execution.browser import Browser
 from my_agents.execution.sandbox import create_bash_sandbox
 from my_agents.execution.sandbox.watch import observe_vault_writes, vault_snapshot
 from my_agents.interfaces.ag_ui import AgUIService
@@ -124,7 +125,10 @@ def create_app(
         if cua_runner is not None
         else CuaRunner(
             gate=gate,
-            auto_approve=app_settings.cua_skip_confirmation,
+            backend=Browser(app_settings.cua_driver_bin, worker_llm or chat_llm)
+            if app_settings.cua_driver_bin
+            else None,
+            auto_approve=app_settings.cua_skip_confirmation and not app_settings.cua_driver_bin,
         )
     )
     harness = AgentHarness(app_settings, bash, vault, cua)
