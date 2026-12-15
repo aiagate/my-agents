@@ -20,7 +20,7 @@ class Settings(BaseModel):
     llm_model: str = ""
     llm_timeout_sec: float = 120.0
     light_llm_model: str = ""
-    rustxng_bin: str = ""
+    searxng_port: int | None = None
     cua_driver_bin: str = ""
     obsidian_vault_path: Path = Path.home() / ".my-agents" / "vault"
     workspace_path: Path = Path("data/workspace")

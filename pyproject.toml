@@ -22,6 +22,8 @@ dependencies = [
     "requests>=2.34.2",
     "pydantic-ai-slim[ag-ui,mcp,openai]>=2.81,<3",
     "py-vapid>=1.9.6",
+    "markdownify>=1.2.4",
+    "beautifulsoup4>=4.15.0",
 ]
 
 [dependency-groups]

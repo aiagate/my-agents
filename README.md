@@ -55,21 +55,31 @@ python -c 'import requests, bs4, PIL.Image, yaml'
 
 ### Web 検索を使う場合
 
-ホストに [RustXNG](https://github.com/RustXNG/RustXNG/releases) を配置します。
-配布バイナリを使う場合は OS と CPU に合ったファイルと同名の `.sha256` を取得し、実行前に
-`shasum -a 256 -c <ファイル名>.sha256` で一致を確認します。
-3 ツールに対応する v0.40.1 を公式ソースからビルドする場合は Rust と C ビルド環境を用意し、次を実行します。
+ホストで [SearXNG](https://github.com/searxng/searxng) をループバックのみにバインドします。
+検証したリビジョンは `24d2ed53d4df3d2693700beae5c2db3a610e67e3` です。
+標準設定を使い、`settings.yml` で JSON を有効にします。`secret_key` には生成したランダムな値を使います。
 
-```sh
-cargo install --git https://github.com/RustXNG/RustXNG.git --rev aa14c89446b73b9cd08e33a68e0b127d5f48f35f --locked --bin rustxng --root "$HOME/.local"
-export RUSTXNG_BIN="$HOME/.local/bin/rustxng"
-"$RUSTXNG_BIN" --version
+```yaml
+use_default_settings: true
+server:
+  secret_key: "<生成した秘密鍵>"
+search:
+  formats: [html, json]
 ```
 
-再起動後も使うには `RUSTXNG_BIN` に実行ファイルの絶対パスを設定します。未設定時は無効です。
-launchd では deploy と server 両方の EnvironmentVariables に設定して再読み込みします。
-通常会話の各ターンと一般ワーカーの各ジョブで Pydantic AI が `rustxng mcp` を stdio で起動します。
-ポートの公開は不要です。実行ファイルのパスが無効だと MCP の起動時にその実行が失敗します。
+SearXNG のソースディレクトリで、Python 3.13 と本家の `requirements.txt`、`requirements-server.txt` を使う例です。
+
+```sh
+SEARXNG_SETTINGS_PATH=/absolute/path/to/settings.yml uv run --no-project --python 3.13 --with-requirements requirements.txt --with-requirements requirements-server.txt granian --interface wsgi --host 127.0.0.1 --port 8888 searx.webapp:app
+```
+
+my-agents 側で `SEARXNG_PORT=8888` を設定します。未設定時は無効です。
+macOS では SearXNG を別の LaunchAgent として起動し、deploy と server 両方の EnvironmentVariables に
+`SEARXNG_PORT` を設定して再読み込みします。`curl -fsS http://127.0.0.1:8888/healthz` が `OK` を返すことを確認します。
+
+通常会話の各ターンと一般ワーカーの各ジョブで、`search` は既定で日本語を指定します。
+`read_page`（本文）と `scrape_page`（リンク付き Markdown）は同じ実行で検索結果に返った直近 256 件の URL だけを受け付けます。
+ページ内のリンクは自動で取得対象に加わりません。リダイレクト先を含め、内部ネットワークへのアクセスを拒否します。
 
 検索語は外部の検索プロバイダーに送られます。公開情報のキーワードだけを使い、秘密情報、会話本文、Vault の内容は含めません。
 確認には `search` で「Python documentation」を検索し、同じ実行内で返された URL を `read_page` と `scrape_page` に渡し、本文と Markdown を確認します。
