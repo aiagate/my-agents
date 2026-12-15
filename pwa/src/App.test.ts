@@ -2,6 +2,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import App from "./App.svelte";
+import indexHtml from "../index.html?raw";
 
 class SessionSource {
   static instances: SessionSource[] = [];
@@ -84,6 +85,15 @@ it("keeps multiline drafts editable during a turn and offline without sending on
   editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, metaKey: true, isComposing: true }));
   expect(editor.value).toBe("次の質問\n変換中");
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("keeps the standalone viewport on the screen bottom with an opaque status bar and cover insets", () => {
+  // black-translucent makes iOS lay the fixed containing block out short of
+  // the screen bottom; black puts its bottom edge on the glass while cover
+  // still exposes env(safe-area-inset-bottom).
+  const meta = (name: string) => indexHtml.match(new RegExp(`<meta name="${name}" content="([^"]*)"`))?.[1];
+  expect(meta("viewport")).toContain("viewport-fit=cover");
+  expect(meta("apple-mobile-web-app-status-bar-style")).toBe("black");
 });
 
 it("uses the full layout at rest and confines keyboard panning to the visual viewport", () => {

@@ -6,7 +6,8 @@
     <meta name="theme-color" content="#0f1115" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <!-- black-translucent leaves an unreachable bottom strip in iOS standalone; black keeps the viewport on the glass. -->
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="my-agents" />
     <link rel="manifest" href="/pwa/manifest.webmanifest" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa/icons/icon-192.png" />
