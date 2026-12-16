@@ -3,6 +3,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import App from "./App.svelte";
 import indexHtml from "../index.html?raw";
+import stylesCss from "./styles.css?raw";
 
 class SessionSource {
   static instances: SessionSource[] = [];
@@ -116,6 +117,13 @@ it("keeps the standalone viewport on the screen bottom with an opaque status bar
   const meta = (name: string) => indexHtml.match(new RegExp(`<meta name="${name}" content="([^"]*)"`))?.[1];
   expect(meta("viewport")).toContain("viewport-fit=cover");
   expect(meta("apple-mobile-web-app-status-bar-style")).toBe("black");
+});
+
+it("sizes standalone layout to 100vh without losing the keyboard view height", () => {
+  const standalone = stylesCss.match(/@media \(display-mode: standalone\) \{([\s\S]*?)\n\}/)?.[1];
+  expect(standalone).toBeDefined();
+  expect(standalone).toMatch(/height:\s*100vh;/);
+  expect(standalone).toMatch(/height:\s*var\(--view-height,\s*100vh\);/);
 });
 
 it("uses the full layout at rest and confines keyboard panning to the visual viewport", () => {

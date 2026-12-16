@@ -45,6 +45,19 @@ body,
   background: var(--bg);
 }
 
+/* iOS standalone lays fixed/percent boxes out short of the bottom by safe-area-inset-top. */
+@media (display-mode: standalone) {
+  html,
+  body,
+  #root {
+    height: 100vh;
+  }
+
+  .app {
+    height: var(--view-height, 100vh);
+  }
+}
+
 .header {
   position: relative;
   display: flex;

@@ -1,9 +1,10 @@
 import tailwindcss from "@tailwindcss/vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   base: "/pwa/",
+  test: { css: { include: [/styles\.css/] } },
   resolve: { conditions: process.env.VITEST ? ["browser"] : undefined },
   plugins: [svelte(), tailwindcss()],
   server: {
