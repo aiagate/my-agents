@@ -77,3 +77,57 @@ async def test_openai_provider_streams_tool_round_trip(tmp_path: Path, monkeypat
         assert deltas == ["登録", "しました"]
         assert [job.id for job in app.state.scheduler.list_jobs(builtin=False)] == ["morning"]
     assert http.is_closed and len(requests) == 2
+
+
+@pytest.mark.anyio
+async def test_chat_model_retries_transient_429_and_uses_configured_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from functools import partial
+
+    import httpx2
+    from openai import AsyncOpenAI
+
+    from my_agents.agents.llm import chat_model
+    from my_agents.main import create_app
+
+    attempts = 0
+
+    def provider(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx2.Response(429, headers={"Retry-After": "0"}, json={"error": {"message": "rate limited"}})
+        chunks = [
+            {
+                "id": "test",
+                "created": 123,
+                "object": "chat.completion.chunk",
+                "model": "test-model",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None if delta else "stop"}],
+            }
+            for delta in [{"role": "assistant", "content": "recovered"}, {}]
+        ]
+        stream = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(provider))
+    monkeypatch.setattr("my_agents.agents.llm.AsyncOpenAI", partial(AsyncOpenAI, http_client=http))
+    settings = Settings(
+        llm_base_url="http://llm.local/v1",
+        llm_model="test-model",
+        llm_api_key="dummy",
+        workspace_path=tmp_path / "ws",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "db",
+    )
+    model = chat_model(settings)
+    assert model is not None
+    assert model.client.max_retries == 2
+    assert model.client.timeout == 300.0
+    app = create_app(settings, llm=model)
+    async with app.router.lifespan_context(app):
+        assert await app.state.session.run_turn("hello") == "recovered"
+    await model.client.close()
+    assert attempts == 2

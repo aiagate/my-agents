@@ -20,7 +20,14 @@ from .policy import (
     VaultRole,
 )
 
-_FOREGROUND_NOTES = ("SOUL.md", "IDENTITY.md", "AGENTS.md", "USER.md", MEMORY_INDEX_NAME)
+_FOREGROUND_NOTES = (
+    "SOUL.md",
+    "IDENTITY.md",
+    "AGENTS.md",
+    "USER.md",
+    MEMORY_INDEX_NAME,
+    "PROACTIVE_PREFERENCES.md",
+)
 # MEMORY.md remains owned by consolidation.
 _PROMPT_TEMPLATES = {
     "SOUL.md": "# Personality\n\n## Values\n\n## Tone\n",
@@ -54,10 +61,8 @@ def prompt_note_title(name: str) -> str:
     return _PROMPT_TEMPLATES[name].splitlines()[0].removeprefix("# ")
 
 
-def prompt_note_names(*, foreground: bool, proactive: bool = False) -> tuple[str, ...]:
-    if not foreground:
-        return ("AGENTS.md", "TOOLS.md")
-    return (*_FOREGROUND_NOTES, "PROACTIVE_PREFERENCES.md") if proactive else _FOREGROUND_NOTES
+def prompt_note_names(*, foreground: bool) -> tuple[str, ...]:
+    return _FOREGROUND_NOTES if foreground else ("AGENTS.md", "TOOLS.md")
 
 
 class Vault:
@@ -94,9 +99,9 @@ class Vault:
                     self._require_regular_file(path)
         return self._root
 
-    def read_prompt_notes(self, *, foreground: bool, proactive: bool = False) -> dict[str, str]:
+    def read_prompt_notes(self, *, foreground: bool) -> dict[str, str]:
         notes = {}
-        for name in prompt_note_names(foreground=foreground, proactive=proactive):
+        for name in prompt_note_names(foreground=foreground):
             try:
                 content = self.read_note(name)
             except FileNotFoundError:

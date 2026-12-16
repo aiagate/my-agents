@@ -10,6 +10,7 @@ def test_defaults() -> None:
 
     assert settings.llm_base_url == ""
     assert settings.llm_model == ""
+    assert settings.llm_timeout_sec == 300.0
     assert settings.workspace_path == Path("data/workspace")
     assert settings.obsidian_vault_path == Path.home() / ".my-agents" / "vault"
     assert settings.sandbox_mode == "gvisor"

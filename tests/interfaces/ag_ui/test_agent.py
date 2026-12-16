@@ -493,7 +493,8 @@ def test_chat_daily_schedule_shared_with_settings(tmp_path: Path) -> None:
         events = _events(client.post("/ag-ui", json=_payload("毎朝8時に今日の予定をまとめて")).text)
         first, second = llm.respond.await_args_list
         assert "schedule_task" in {tool.name for tool in first.kwargs["tools"]}
-        assert "Scheduler time:" in first.args[0][0]["content"]
+        assert "Scheduler time:" not in first.args[0][0]["content"]
+        assert "Scheduler time:" in first.args[0][-1]["content"]
         results = [json.loads(event["content"]) for event in events if event["type"] == "TOOL_CALL_RESULT"]
         assert results == [json.loads(message["content"]) for message in second.args[0][-2:]]
         (job,) = [j for j in client.get("/api/schedules").json() if not j["builtin"]]
@@ -520,8 +521,13 @@ async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> N
 
     async def chat(messages, *, tools):
         last = messages[-1]
-        if "scheduled task" in messages[0]["content"] and last["role"] == "user":
+        if last["role"] == "user" and "scheduled task" in last["content"]:
             fired.set()
+            return reply(
+                "",
+                (tool_call("re-schedule", "schedule_task", {"task": {"job_id": "dup", "prompt": prompt, "hour": 9}}),),
+            )
+        if last["role"] == "tool" and last["tool_call_id"] == "re-schedule":
             return reply("会議の準備の時間です", ())
         if last["role"] == "tool":
             return reply("登録しました", ())
@@ -536,10 +542,16 @@ async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> N
             result = next(json.loads(e["content"]) for e in _events(response.text) if e["type"] == "TOOL_CALL_RESULT")
             assert result["created"] and datetime.fromisoformat(result["next_run_time"]) == run_at
             await fired.wait()
-            call = llm.respond.await_args_list[-1]
-            assert call.args[0][-1]["content"] == prompt
-            assert "scheduled task" in call.args[0][0]["content"]
-            assert "schedule_task" not in {t.name for t in call.kwargs["tools"]}
+            while app.state.session.snapshot().busy:
+                await asyncio.sleep(0.01)
+            user_call = llm.respond.await_args_list[0]
+            scheduled_call = llm.respond.await_args_list[-2]
+            after_blocked = llm.respond.await_args_list[-1]
+            assert scheduled_call.args[0][0]["content"] == user_call.args[0][0]["content"]
+            assert [t.name for t in scheduled_call.kwargs["tools"]] == [t.name for t in user_call.kwargs["tools"]]
+            assert prompt in scheduled_call.args[0][-1]["content"]
+            assert "scheduled task" in scheduled_call.args[0][-1]["content"]
+            assert "Unavailable during background events" in after_blocked.args[0][-1]["content"]
             assert all(j["builtin"] for j in (await client.get("/api/schedules")).json())
 
 

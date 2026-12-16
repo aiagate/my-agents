@@ -72,7 +72,8 @@ async def test_worker_completed_followup_continues_once(tmp_path):
         assert app.state.history.load()[-1]["content"] == "delivered"
         assert sum(m.get("name") == "agent_event" for m in app.state.history.load()) == 1
         assert "saved progress" in str(resumed.calls[0])
-        assert "verify the outcome" in resumed.calls[0][0]["content"]
+        assert "verify the outcome" not in resumed.calls[0][0]["content"]
+        assert "verify the outcome" in resumed.calls[0][-1]["content"]
         assert sandbox.commands == ["read"]
 
     app = app_for(tmp_path, resumed)
@@ -175,7 +176,8 @@ async def test_crash_before_tool_result_or_after_final_reply(tmp_path, finished)
         else:
             assert messages[2]["content"] == "interrupted"
             assert messages[-1]["content"] == "checked records"
-            assert "explicit user confirmation" in model.calls[0][0]["content"]
+            assert "explicit user confirmation" not in model.calls[0][0]["content"]
+            assert "explicit user confirmation" in model.calls[0][-1]["content"]
 
 
 @pytest.mark.anyio

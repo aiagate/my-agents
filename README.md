@@ -13,7 +13,7 @@ Python 3.13 以上、uv、Node.js、npm を用意し、`.env` に `LLM_BASE_URL`
 | 変数 | 既定値 | 用途 |
 |---|---|---|
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | `""` | OpenAI 互換 LLM 接続先とモデル（未設定時はチャット・Heartbeat 無効） |
-| `LLM_TIMEOUT_SEC` | `120.0` | LLM HTTP タイムアウト（秒） |
+| `LLM_TIMEOUT_SEC` | `300.0` | LLM HTTP タイムアウト（秒） |
 | `OBSIDIAN_VAULT_PATH` | `~/.my-agents/vault` | 記憶の正本となる外部 Obsidian Vault（リポジトリ内は原則禁止） |
 | `WORKSPACE_PATH` | `data/workspace` | 作業ディレクトリ（会話履歴 `history.json` もここに保存） |
 | `DB_PATH` | `data/my_agents.db` | イベント・ワーカー・チェックポイント・Push 購読用 SQLite DB |

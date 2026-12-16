@@ -12,17 +12,20 @@ from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.messages import (
     FunctionToolResultEvent,
     ModelRequest,
+    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    UserPromptPart,
 )
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.ui.ag_ui import AGUIAdapter
 
 from my_agents import recovery, timing
 from my_agents.agents.harness import AgentHarness
-from my_agents.agents.harness.prompt import HEARTBEAT_SILENT
+from my_agents.agents.harness.prompt import HEARTBEAT_SILENT, event_instructions
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.events.models import (
@@ -88,16 +91,15 @@ class ForegroundSession:
         self.workers = worker_manager
         self._owner: recovery.Checkpoint | None = None
         self.can_dispatch = worker_manager is not None
-        shared = [harness.tools()]
+        shared = [harness.tools(), *toolsets]
         if worker_manager is not None:
             shared.append(worker_manager.toolset())
         if approval_gate is not None:
             shared.append(approval_tools(approval_gate))
+        if scheduler is not None:
+            shared.append(scheduler.toolset())
         self.agent = Agent(llm, toolsets=shared)
         self.agent.instrument = timing.INSTRUMENTATION
-        self.chat_tools = list(toolsets)
-        if scheduler:
-            self.chat_tools.append(scheduler.toolset())
         self.scheduler = scheduler
         self._approval_gate = approval_gate
         if approval_gate is not None:
@@ -270,21 +272,19 @@ class ForegroundSession:
     ) -> str:
         heartbeat = isinstance(event, HeartbeatEvent)
         proactive = user_message.get("name") in {"agent_event", "worker_failure"}
-        system_prompt = self.harness.instructions(
-            foreground=True,
+        system_prompt = self.harness.instructions(foreground=True, can_dispatch=self.can_dispatch)
+        turn_notes: list[str] = []
+        if note := event_instructions(
             proactive=proactive,
-            heartbeat=heartbeat,
             scheduled=isinstance(event, ScheduledTaskEvent),
+            heartbeat=heartbeat,
+            worker_failure=user_message.get("name") == "worker_failure",
             can_dispatch=self.can_dispatch,
-        )
-        if user_message.get("name") == "worker_failure":
-            system_prompt += (
-                "\nThe worker failure notice is already visible. Explain what remains unfinished and the next "
-                "step using the original delegation. Do not repeat the notice or automatically retry the work."
-            )
+        ):
+            turn_notes.append(note)
         if self.scheduler:
             now = self.scheduler.now()
-            system_prompt += f"\n\nScheduler time: {now.isoformat()} ({now.tzinfo})."
+            turn_notes.append(f"Scheduler time: {now.isoformat()} ({now.tzinfo}).")
 
         history = self.history.load()
         owner = self._owner
@@ -312,14 +312,15 @@ class ForegroundSession:
                     ):
                         # The worker owns execution and worker_completed owns the follow-up.
                         return ""
-                    system_prompt += " Do not repeat delegated work. Worker IDs and states: " + str(
-                        [(j.job_id, j.status) for j in children]
+                    turn_notes.append(
+                        "Do not repeat delegated work. Worker IDs and states: "
+                        + str([(j.job_id, j.status) for j in children])
                     )
 
         if owner and owner.data.get("resuming"):
-            system_prompt += "\n" + owner.instructions()
+            turn_notes.append(owner.instructions())
         prior = model_history(history)
-        current = None
+        current: Any = None
         # A quiet heartbeat must leave no chat history behind. Keep its trigger and
         # transcript in memory and commit them only once the model acts or reports.
         committed = not heartbeat or started
@@ -338,6 +339,26 @@ class ForegroundSession:
                 history = self.history.append(user_message)
                 if owner:
                     owner.save(started=True)
+        if turn_context := "\n".join(turn_notes):
+            if current is None:
+                if (
+                    prior
+                    and isinstance(prior[-1], ModelRequest)
+                    and prior[-1].parts
+                    and isinstance(prior[-1].parts[-1], UserPromptPart)
+                ):
+                    part = prior[-1].parts[-1]
+                    part.content = (
+                        f"{part.content}\n\n{turn_context}"
+                        if isinstance(part.content, str)
+                        else [*part.content, turn_context]
+                    )
+                else:
+                    current = turn_context
+            elif isinstance(current, str):
+                current = f"{current}\n\n{turn_context}"
+            else:
+                current = [*current, turn_context]
         if not heartbeat:
             self._notify_change()
         pending: dict[str, None] = {}
@@ -358,14 +379,14 @@ class ForegroundSession:
 
         def record(message):
             for item in AGUIAdapter.dump_messages([message]):
-                # AG-UI stores the original thinking field and provider in encrypted_value.
-                exclude = {"id"} if item.role == "reasoning" else {"id", "encrypted_value"}
-                entry = item.model_dump(mode="json", exclude_none=True, exclude=exclude)
+                if item.role == "reasoning":
+                    continue
+                entry = item.model_dump(mode="json", exclude_none=True, exclude={"id", "encrypted_value"})
                 assert committed
                 self.history.append(entry)
                 history.append(entry)
                 self._notify_change()
-                if on_message and item.role != "reasoning":
+                if on_message:
                     on_message(entry)
 
         async def refresh(ctx, messages):
@@ -378,6 +399,19 @@ class ForegroundSession:
             history = saved
             if not refreshed or not isinstance(refreshed[-1], ModelRequest):
                 raise HistoryError("history_invalid_schema", "expected a request after pruning")
+            # Keep in-turn thinking across pruning without persisting it for future turns.
+            thinking = {
+                call.tool_call_id: [part for part in msg.parts if isinstance(part, ThinkingPart)]
+                for msg in messages
+                if isinstance(msg, ModelResponse)
+                for call in msg.tool_calls
+            }
+            for msg in refreshed:
+                if isinstance(msg, ModelResponse) and msg.tool_calls:
+                    if parts := next(
+                        (thinking[c.tool_call_id] for c in msg.tool_calls if c.tool_call_id in thinking), None
+                    ):
+                        msg.parts = [*parts, *msg.parts]
             refreshed[-1].instructions = messages[-1].instructions
             return refreshed
 
@@ -403,7 +437,8 @@ class ForegroundSession:
 
         denied = isinstance(event, WorkerCompletedEvent) and event.denied
         worker_id = timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None
-        hooks = approval_hooks(response_received, denied=denied, process_history=refresh)
+        blocked_tools = frozenset({"schedule_task"}) if proactive and not heartbeat else frozenset()
+        hooks = approval_hooks(response_received, denied=denied, blocked_tools=blocked_tools, process_history=refresh)
         try:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(
@@ -412,11 +447,7 @@ class ForegroundSession:
                     usage_limits=UsageLimits(request_limit=None),
                     message_history=prior,
                     instructions=system_prompt,
-                    toolsets=(
-                        []
-                        if proactive and not heartbeat
-                        else [*self.chat_tools, *self.harness.web_tools(), *self.harness.mcp_toolsets()]
-                    ),
+                    toolsets=[*self.harness.web_tools(), *self.harness.mcp_toolsets()],
                     capabilities=[hooks, timing.supplement()],
                     event_stream_handler=stream,
                     metadata=timing.span_metadata(

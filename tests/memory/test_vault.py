@@ -56,7 +56,7 @@ def test_startup_adds_only_missing_templates(tmp_path: Path, tmp_vault: Path) ->
             "TOOLS.md",
             "PROACTIVE_PREFERENCES.md",
         }
-        assert vault.read_prompt_notes(foreground=True, proactive=True) == {}
+        assert vault.read_prompt_notes(foreground=True) == {}
         assert vault.read_prompt_notes(foreground=False) == {}
 
     existing = {path: f"custom {path}\n" for path in [*vault.list_notes(), Path(MEMORY_INDEX_NAME)]}
@@ -67,8 +67,8 @@ def test_startup_adds_only_missing_templates(tmp_path: Path, tmp_vault: Path) ->
 
 
 def test_prompt_notes_are_selected_before_reading(session: Vault) -> None:
-    foreground = {"SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "AGENTS.md"}
-    for name in foreground | {"TOOLS.md", "PROACTIVE_PREFERENCES.md"}:
+    foreground = {"SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "AGENTS.md", "PROACTIVE_PREFERENCES.md"}
+    for name in foreground | {"TOOLS.md"}:
         (session.root / name).write_text(f"content of {name}", encoding="utf-8")
         if name == "USER.md":
             session.write_note(name, "updated")
@@ -80,8 +80,7 @@ def test_prompt_notes_are_selected_before_reading(session: Vault) -> None:
             session.delete_note(name)
 
     assert set(session.read_prompt_notes(foreground=True)) == foreground
-    assert set(session.read_prompt_notes(foreground=True, proactive=True)) == foreground | {"PROACTIVE_PREFERENCES.md"}
-    assert set(session.read_prompt_notes(foreground=False, proactive=True)) == {"AGENTS.md", "TOOLS.md"}
+    assert set(session.read_prompt_notes(foreground=False)) == {"AGENTS.md", "TOOLS.md"}
 
     (session.root / "AGENTS.md").unlink()
     (session.root / "TOOLS.md").write_text(" \n", encoding="utf-8")

@@ -14,6 +14,6 @@ def chat_model(settings: Settings) -> OpenAIChatModel | None:
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key or "not-set",
         timeout=settings.llm_timeout_sec,
-        max_retries=0,
+        max_retries=2,
     )
     return OpenAIChatModel(settings.llm_model, provider=OpenAIProvider(openai_client=client))

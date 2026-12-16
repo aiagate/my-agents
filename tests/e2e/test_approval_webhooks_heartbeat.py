@@ -196,8 +196,10 @@ async def test_builtin_heartbeat_starts_the_agent_and_stays_quiet_without_change
                 await asyncio.sleep(0.01)
 
         assert app.state.history.load() == []
-        assert "Scheduler time:" in llm.calls[0][0]["content"]
-        assert "periodic heartbeat" in llm.calls[0][0]["content"]
+        assert "Scheduler time:" not in llm.calls[0][0]["content"]
+        assert "periodic heartbeat" not in llm.calls[0][0]["content"]
+        assert "Scheduler time:" in llm.calls[0][-1]["content"]
+        assert "periodic heartbeat" in llm.calls[0][-1]["content"]
 
 
 def test_mcp_toolsets_not_exposed_without_config(tmp_path: Path) -> None:

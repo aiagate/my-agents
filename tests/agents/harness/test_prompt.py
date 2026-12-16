@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from my_agents.agents.harness import build_system_prompt
-from my_agents.agents.harness.prompt import HEARTBEAT_SILENT, resolve_agent_paths
+from my_agents.agents.harness.prompt import HEARTBEAT_SILENT, event_instructions, resolve_agent_paths
 
 
 class _MountSandbox:
@@ -58,21 +58,18 @@ def test_build_system_prompt(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("foreground", "proactive", "expected"),
+    ("foreground", "expected"),
     [
-        (True, False, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY"]),
-        (True, True, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY", "PROACTIVE_PREFERENCES"]),
-        (False, False, ["AGENTS", "TOOLS"]),
+        (True, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY", "PROACTIVE_PREFERENCES"]),
+        (False, ["AGENTS", "TOOLS"]),
     ],
 )
-def test_prompt_keeps_notes_after_role_and_runtime(
-    tmp_path: Path, foreground: bool, proactive: bool, expected: list[str]
-) -> None:
+def test_prompt_keeps_notes_after_role_and_runtime(tmp_path: Path, foreground: bool, expected: list[str]) -> None:
     names = ["TOOLS", "USER", "MEMORY", "SOUL", "AGENTS", "IDENTITY", "PROACTIVE_PREFERENCES", "OTHER"]
     notes = {f"{name}.md": f"note-{name}" for name in names}
-    prompt = build_system_prompt(tmp_path, notes=notes, foreground=foreground, proactive=proactive)
+    prompt = build_system_prompt(tmp_path, notes=notes, foreground=foreground)
     assert prompt.startswith("## Conversation" if foreground else "## Background work")
-    assert ("agent_event" in prompt) is proactive
+    assert "agent_event" not in prompt
     assert [line for line in prompt.splitlines() if line.startswith("note-")] == [f"note-{name}" for name in expected]
     assert prompt.index("Workspace:") < prompt.index("note-")
 
@@ -116,7 +113,6 @@ def test_build_system_prompt_omits_delegation_without_dispatch_worker(tmp_path: 
 def test_prompt_labels_preferences_without_exposing_note_names(tmp_path: Path) -> None:
     prompt = build_system_prompt(
         tmp_path,
-        proactive=True,
         notes={
             "SOUL.md": "# Personality\nFriendly",
             "PROACTIVE_PREFERENCES.md": "Only urgent updates",
@@ -127,18 +123,26 @@ def test_prompt_labels_preferences_without_exposing_note_names(tmp_path: Path) -
     assert "SOUL.md" not in prompt and "PROACTIVE_PREFERENCES.md" not in prompt
 
 
-def test_heartbeat_prompt_explains_quiet_checks_and_proactive_preferences(tmp_path: Path) -> None:
-    prompt = build_system_prompt(
+def test_event_instructions_cover_heartbeat_scheduled_and_background_events(tmp_path: Path) -> None:
+    system = build_system_prompt(
         tmp_path,
-        proactive=True,
-        heartbeat=True,
         notes={"PROACTIVE_PREFERENCES.md": "Only urgent updates"},
     )
-    assert "periodic heartbeat" in prompt
-    assert HEARTBEAT_SILENT in prompt
-    assert "background event" not in prompt
-    assert "## Proactive preferences\nOnly urgent updates" in prompt
-    assert "Check list_workers before delegating work" in prompt
-    assert "Do not ask the user a question" not in prompt
-    assert "approval or missing information" in prompt
-    assert "tool use alone does not require a report" in prompt
+    assert "## Proactive preferences\nOnly urgent updates" in system
+    assert "periodic heartbeat" not in system
+    assert HEARTBEAT_SILENT not in system
+
+    heartbeat = event_instructions(proactive=True, heartbeat=True)
+    assert "periodic heartbeat" in heartbeat
+    assert HEARTBEAT_SILENT in heartbeat
+    assert "background event" not in heartbeat
+    assert "Check list_workers before delegating work" in heartbeat
+    assert "Do not ask the user a question" not in heartbeat
+    assert "approval or missing information" in heartbeat
+    assert "tool use alone does not require a report" in heartbeat
+
+    assert "scheduled task" in event_instructions(proactive=True, scheduled=True)
+    assert "background event" in event_instructions(proactive=True)
+    failure = event_instructions(proactive=True, worker_failure=True)
+    assert "background event" in failure and "already visible" in failure
+    assert event_instructions() == ""

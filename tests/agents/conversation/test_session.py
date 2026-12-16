@@ -177,14 +177,13 @@ async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_pa
 
     direct, proactive, next_turn = (call[0]["content"] for call in llm.calls)
     for prompt in (direct, proactive, next_turn):
-        for name in ("IDENTITY", "USER", "AGENTS", "MEMORY"):
+        for name in ("IDENTITY", "USER", "AGENTS", "MEMORY", "PROACTIVE_PREFERENCES"):
             assert f"sentinel-{name}" in prompt
         assert "sentinel-TOOLS" not in prompt
     assert "sentinel-SOUL" in direct
     assert "updated-persona" in proactive and "updated-persona" in next_turn
     assert "sentinel-SOUL" not in next_turn
-    assert "sentinel-PROACTIVE_PREFERENCES" in proactive
-    assert "sentinel-PROACTIVE_PREFERENCES" not in direct + next_turn
+    assert proactive == next_turn
     assert "sentinel-" not in json.dumps(session.history.load())
 
 
@@ -482,8 +481,10 @@ async def test_heartbeat_silent_check_leaves_history_chat_and_push_untouched(
     assert await session.handle_event(HeartbeatEvent()) == ""
 
     assert len(llm.calls) == 1
-    assert "periodic heartbeat" in llm.calls[0][0]["content"]
-    assert HEARTBEAT_SILENT in llm.calls[0][0]["content"]
+    assert "periodic heartbeat" not in llm.calls[0][0]["content"]
+    assert HEARTBEAT_SILENT not in llm.calls[0][0]["content"]
+    assert "periodic heartbeat" in llm.calls[0][-1]["content"]
+    assert HEARTBEAT_SILENT in llm.calls[0][-1]["content"]
     assert session.history.load() == previous
     assert finished == [] and changes == []
 
@@ -627,9 +628,11 @@ async def test_heartbeat_acts_with_tools_and_reports_only_when_useful(tmp_path: 
     assert await session.handle_event(event) == "The time zone changed."
 
     assert sandbox.commands == ["date"]
-    assert json.loads(llm.calls[0][-1]["content"]) == {"event_type": "heartbeat"}
-    assert "periodic heartbeat" in llm.calls[0][0]["content"]
-    assert HEARTBEAT_SILENT in llm.calls[0][0]["content"]
+    assert json.dumps({"event_type": "heartbeat"}) in llm.calls[0][-1]["content"]
+    assert "periodic heartbeat" not in llm.calls[0][0]["content"]
+    assert HEARTBEAT_SILENT not in llm.calls[0][0]["content"]
+    assert "periodic heartbeat" in llm.calls[0][-1]["content"]
+    assert HEARTBEAT_SILENT in llm.calls[0][-1]["content"]
     history = session.history.load()
     assert history[0]["name"] == "agent_event"
     assert json.loads(history[0]["content"]) == {"event_type": "heartbeat"}
@@ -722,7 +725,7 @@ async def test_reasoning_round_trips_without_becoming_a_chat_reply(tmp_path: Pat
     await session.run_turn("first", on_message=received.append)
     assert received == [{"role": "assistant", "content": "answer"}]
     history = session.history.load()
-    assert [m["role"] for m in history] == ["user", "reasoning", "assistant"]
+    assert [m["role"] for m in history] == ["user", "assistant"]
     assert json.loads(session.history.backup_path.read_text()) == history
     await session.run_turn("second")
     assert [m["role"] for _, m in session.visible_messages()] == ["user", "assistant"] * 2
@@ -730,7 +733,9 @@ async def test_reasoning_round_trips_without_becoming_a_chat_reply(tmp_path: Pat
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
-async def test_reasoning_field_survives_pruning_and_next_turn(tmp_path: Path, bus: EventBus, field: str) -> None:
+async def test_reasoning_field_stays_within_turn_across_pruning_and_drops_next_turn(
+    tmp_path: Path, bus: EventBus, field: str
+) -> None:
     tools = FunctionToolset()
     requests = []
 
@@ -773,14 +778,85 @@ async def test_reasoning_field_survives_pruning_and_next_turn(tmp_path: Path, bu
 
     assert len(requests) == 3
     assert any(m.get("content") == "old question" for m in requests[0])
-    for messages in requests[1:]:
-        assert all(m.get("content") != "old question" for m in messages)
-        assistant = next(m for m in messages if m["role"] == "assistant")
-        assert assistant["content"] == "intro"
-        assert assistant[field] == "thinking"
-        assert assistant["tool_calls"][0]["id"] == "p"
-        result = next(m for m in messages if m["role"] == "tool")
-        assert result["tool_call_id"] == "p" and result["content"] == "pruned"
+    # Same turn after pruning: keep the reasoning field for the in-progress tool call.
+    assert all(m.get("content") != "old question" for m in requests[1])
+    same_turn = next(m for m in requests[1] if m["role"] == "assistant")
+    assert same_turn["content"] == "intro"
+    assert same_turn[field] == "thinking"
+    assert same_turn["tool_calls"][0]["id"] == "p"
+    result = next(m for m in requests[1] if m["role"] == "tool")
+    assert result["tool_call_id"] == "p" and result["content"] == "pruned"
+    # Next turn: completed past turns must not resend reasoning fields.
+    assert all("reasoning" not in m and "reasoning_content" not in m for m in requests[2])
+    assert all(m["role"] != "reasoning" for m in session.history.load())
+
+
+@pytest.mark.anyio
+async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
+    from my_agents.scheduling import AgentScheduler
+
+    vault = Vault(tmp_path / "vault")
+    _seed_prompt_notes(vault)
+    settings = Settings(
+        workspace_path=tmp_path / "workspace",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "bus.db",
+        searxng_port=8888,
+    )
+    scheduler = AgentScheduler(bus.publish)
+    scheduler.start()
+    harness = AgentHarness(settings, FakeSandbox(), vault)
+    workers = BackgroundWorkerManager(bus.publish, harness, ScriptedModel([reply("bg")]), jobs=store)
+    gate = ApprovalGate(bus.publish)
+    llm = ScriptedModel(
+        [
+            reply("u1"),
+            reply(HEARTBEAT_SILENT),
+            reply("", (tool_call("sched", "schedule_task", {"task": {"job_id": "x", "prompt": "p", "hour": 8}}),)),
+            reply("sched-done"),
+            reply("worker-ok"),
+            reply("worker-fail"),
+            reply("mcp-ok"),
+            reply("u2"),
+        ]
+    )
+    session = ForegroundSession(
+        harness,
+        llm,
+        HistoryStore(tmp_path / "history.json"),
+        worker_manager=workers,
+        approval_gate=gate,
+        scheduler=scheduler,
+    )
+    try:
+        await session.handle_event(UserMessageEvent(text="first"))
+        await session.handle_event(HeartbeatEvent())
+        await session.handle_event(ScheduledTaskEvent(job_id="daily", prompt="brief"))
+        await session.handle_event(
+            WorkerCompletedEvent(task_id="w1", kind="general", status="completed", summary="done")
+        )
+        await session.handle_event(
+            WorkerCompletedEvent(task_id="w2", kind="general", status="failed", summary="TimeoutError: boom")
+        )
+        await session.handle_event(McpNotificationEvent(source="gh", event_name="push", summary="commit"))
+        await session.handle_event(UserMessageEvent(text="second"))
+    finally:
+        scheduler.stop()
+        await workers.stop()
+
+    systems = [call.args[0][0]["content"] for call in llm.respond.await_args_list]
+    assert len(set(systems)) == 1
+    assert "Scheduler time:" not in systems[0]
+    assert "sentinel-PROACTIVE_PREFERENCES" in systems[0]
+    tool_schemas = [
+        [(t.name, t.parameters_json_schema) for t in call.kwargs["tools"]] for call in llm.respond.await_args_list
+    ]
+    assert all(schema == tool_schemas[0] for schema in tool_schemas[1:])
+    assert scheduler.list_jobs(builtin=False) == []
+    assert "Unavailable during background events" in llm.calls[3][-1]["content"]
+    assert all("Scheduler time:" in llm.calls[i][-1]["content"] for i in (0, 1, 2, 4, 5, 6, 7))
 
 
 @pytest.mark.anyio
