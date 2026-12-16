@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -78,6 +79,7 @@ def test_mcp_config_loads_stdio_and_http_servers_with_env_expansion(
     assert local.prefix == "local"
     assert local.wrapped.client.transport.command == sys.executable
     assert local.wrapped.client.transport.args == [str(script)]
+    assert local.wrapped.client.transport.keep_alive is False
     assert isinstance(remote, PrefixedToolset)
     assert isinstance(remote.wrapped, MCPToolset)
     assert remote.prefix == "remote"
@@ -180,3 +182,29 @@ async def test_mcp_tools_work_with_approval_hooks(tmp_path: Path) -> None:
     assert events
     assert gate.pending_requests() == []
     assert llm.calls[-1][-1]["content"] == "hello"
+
+
+@pytest.mark.anyio
+async def test_stdio_mcp_subprocess_exits_after_toolset_context(tmp_path: Path) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    pid_file = tmp_path / "server.pid"
+    config = _config(tmp_path, {"srv": {"command": sys.executable, "args": [str(script), str(pid_file)]}})
+    [toolset] = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox()).mcp_toolsets()
+
+    assert isinstance(toolset, PrefixedToolset)
+    assert isinstance(toolset.wrapped, MCPToolset)
+    assert toolset.wrapped.client.transport.keep_alive is False
+
+    async with toolset:
+        assert set(await toolset.get_tools(_ctx())) == {"srv_echo", "srv_ping", "srv_hidden"}
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        os.kill(pid, 0)
+
+    for _ in range(100):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail(f"MCP stdio subprocess {pid} is still alive")

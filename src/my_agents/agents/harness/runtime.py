@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pydantic_ai import FunctionToolset
-from pydantic_ai.mcp import load_mcp_toolsets
+from pydantic_ai.mcp import MCPToolset, load_mcp_toolsets
 from pydantic_ai.tools import RunContext, ToolDefinition
-from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 
 from my_agents.config import Settings
 from my_agents.execution import BashExecutor
@@ -24,6 +24,15 @@ def _tool_list(server_name: str, key: str, value: object) -> list[str] | None:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"MCP server config {server_name!r}: `{key}` must be a list of strings")
     return value
+
+
+def _disable_keep_alive(toolset: AbstractToolset) -> None:
+    while isinstance(toolset, WrapperToolset):
+        toolset = toolset.wrapped
+    if isinstance(toolset, MCPToolset):
+        transport: Any = toolset.client.transport
+        if hasattr(transport, "keep_alive"):
+            transport.keep_alive = False
 
 
 def _tool_filter(
@@ -60,6 +69,8 @@ class AgentHarness:
         if config_path is None:
             return []
         toolsets = load_mcp_toolsets(config_path)
+        for toolset in toolsets:
+            _disable_keep_alive(toolset)
         servers = json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"]
         filtered: list[AbstractToolset] = []
         for server_name, toolset in zip(servers, toolsets, strict=True):

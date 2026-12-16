@@ -4,7 +4,14 @@ import sys
 from pathlib import Path
 
 _SCRIPT = """#!{python}
+import os
+import sys
+from pathlib import Path
+
 from mcp.server import MCPServer
+
+if len(sys.argv) > 1:
+    Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
 
 server = MCPServer("test-server")
 
