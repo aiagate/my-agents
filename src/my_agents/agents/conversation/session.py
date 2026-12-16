@@ -48,14 +48,13 @@ type MessageListener = Callable[[dict[str, Any]], None]
 
 def _worker_failure(event: WorkerCompletedEvent) -> str:
     # Exception details can contain provider responses or page contents.
-    worker = "ブラウザ操作" if event.kind == "cua" else "一般"
     task = f"（{event.task_id}）" if re.fullmatch(r"[a-zA-Z0-9_-]+", event.task_id) else ""
     reason = {
         "ModelTimeoutError": "モデルの応答がタイムアウトしました。",
         "TimeoutError": "処理がタイムアウトしました。",
         "ModelConnectionError": "モデルに接続できませんでした。",
     }.get(event.summary.partition(":")[0], "")
-    return f"{worker}サブエージェント{task}の作業が失敗しました。{reason}"
+    return f"一般サブエージェント{task}の作業が失敗しました。{reason}"
 
 
 class History(Protocol):
@@ -413,7 +412,11 @@ class ForegroundSession:
                     usage_limits=UsageLimits(request_limit=None),
                     message_history=prior,
                     instructions=system_prompt,
-                    toolsets=[] if proactive and not heartbeat else [*self.chat_tools, *self.harness.web_tools()],
+                    toolsets=(
+                        []
+                        if proactive and not heartbeat
+                        else [*self.chat_tools, *self.harness.web_tools(), *self.harness.cua_toolsets()]
+                    ),
                     capabilities=[hooks, timing.supplement()],
                     event_stream_handler=stream,
                     metadata=timing.span_metadata(

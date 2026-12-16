@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from time import monotonic, time
-from typing import Any, Literal
+from typing import Any
 from uuid import uuid4
 
 from pydantic_ai import Agent, FunctionToolset, ModelRetry, RunContext, UsageLimits
@@ -18,7 +18,6 @@ from my_agents.validation import NonEmpty, Timeout
 from .jobs import JobRecord, JobStore
 
 _LOG = logging.getLogger(__name__)
-_WORKER_KINDS = ("general", "cua")
 
 
 def _worker_timing(job: JobRecord) -> dict[str, Any]:
@@ -33,11 +32,9 @@ def _worker_timing(job: JobRecord) -> dict[str, Any]:
     }
 
 
-def _job_timeout_sec(kind: str, timeout_sec: int | None) -> int | None:
+def _job_timeout_sec(timeout_sec: int | None) -> int | None:
     """No fixed ceiling: only positivity is enforced, per call."""
     if timeout_sec is None:
-        if kind == "cua":
-            raise ValueError("timeout_sec is required for cua jobs")
         return None
     if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec <= 0:
         raise ValueError("timeout_sec must be a positive integer")
@@ -58,7 +55,7 @@ class BackgroundWorkerManager:
         tools = [harness.tools()]
         if approval_gate is not None:
             tools.append(approval_tools(approval_gate))
-        self.gate = approval_gate or (harness.cua.gate if harness.cua else None)
+        self.gate = approval_gate
         self.agent = Agent(llm, toolsets=tools)
         self.agent.instrument = timing.INSTRUMENTATION
         self._tasks: dict[str, tuple[asyncio.Task, float]] = {}
@@ -76,7 +73,7 @@ class BackgroundWorkerManager:
             await self._finish(event)
         for status in ("running", "queued"):
             for job in await self.jobs.list_jobs(status):
-                if job.kind in _WORKER_KINDS and job.job_id not in self._tasks:
+                if job.job_id not in self._tasks:
                     self._launch(job)
 
     async def stop(self) -> None:
@@ -88,22 +85,14 @@ class BackgroundWorkerManager:
 
     async def submit(
         self,
-        kind: str,
         prompt: str,
         *,
         task_id: str | None = None,
         dispatch_id: str | None = None,
-        metadata: dict[str, Any] | None = None,
         timeout_sec: int | None = None,
     ) -> JobRecord:
-        if kind not in _WORKER_KINDS:
-            raise ValueError(f"unknown worker kind: {kind}")
-        timeout_sec = _job_timeout_sec(kind, timeout_sec)
+        timeout_sec = _job_timeout_sec(timeout_sec)
         payload: dict[str, Any] = {"prompt": prompt, "timeout_sec": timeout_sec}
-        if kind == "cua":
-            payload["metadata"] = metadata or {}
-        elif metadata is not None:
-            raise ValueError("metadata is only supported for cua jobs; include task context in prompt")
         if parent := recovery.current.get():
             payload.update(parent=parent.owner, dispatch_id=dispatch_id)
             if parent.data.get("resuming"):
@@ -118,14 +107,12 @@ class BackgroundWorkerManager:
                 for previous in previous_jobs:
                     if (
                         previous.payload.get("parent") == parent.owner
-                        and previous.kind == kind
                         and previous.payload["prompt"] == prompt
-                        and previous.payload.get("metadata") == payload.get("metadata")
                         and previous.payload.get("timeout_sec") == timeout_sec
                         and previous.status in ("queued", "running", "completed")
                     ):
                         return previous
-        job = await self.jobs.create_job(task_id or uuid4().hex[:12], kind, payload)
+        job = await self.jobs.create_job(task_id or uuid4().hex[:12], "general", payload)
         self._launch(job)
         return job
 
@@ -141,10 +128,6 @@ class BackgroundWorkerManager:
         resuming = job.status == "running"
         if state.get("denied"):
             raise PermissionError("Approval denied. Stop and do not retry.")
-        if job.kind == "cua":
-            if "browser_result" in state:
-                return state["browser_result"]
-            return await self.harness.run_cua(job.job_id, args["prompt"], args["metadata"], args["timeout_sec"])
         if state.get("approval") and (not self.gate or not await self.gate.resume(owner)):
             raise PermissionError("Approval denied or unavailable. Stop and do not retry.")
 
@@ -195,7 +178,7 @@ class BackgroundWorkerManager:
                 None if history else args["prompt"],
                 message_history=history,
                 instructions=instructions,
-                toolsets=self.harness.web_tools(),
+                toolsets=[*self.harness.web_tools(), *self.harness.cua_toolsets()],
                 run_id=job.job_id,
                 capabilities=[
                     approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished),
@@ -311,19 +294,11 @@ class BackgroundWorkerManager:
         async def dispatch_worker(
             ctx: RunContext,
             prompt: NonEmpty,
-            kind: Literal["general", "cua"] = "general",
             timeout_sec: Timeout | None = None,
-            metadata: dict | None = None,
         ) -> dict:
-            """Start a worker. Only cua accepts metadata and requires a timeout. General defaults to no deadline.
-
-            Use cua for live browsing in dedicated persistent Chrome. Describe the goal and relevant page context.
-            CUA handles its own approvals for consequential actions. Routine browsing, form preparation and screenshots
-            are delegated. Never include secrets or retry a denial."""
+            """Start a background worker. Defaults to no deadline."""
             try:
-                job = await self.submit(
-                    kind, prompt, timeout_sec=timeout_sec, metadata=metadata, dispatch_id=ctx.tool_call_id
-                )
+                job = await self.submit(prompt, timeout_sec=timeout_sec, dispatch_id=ctx.tool_call_id)
             except ValueError as exc:
                 raise ModelRetry(str(exc)) from exc
             return {"job_id": job.job_id, "status": job.status}

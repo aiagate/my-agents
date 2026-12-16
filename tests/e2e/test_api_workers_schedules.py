@@ -89,7 +89,7 @@ def test_insecure_host_origin_flag_only_relaxes_that_check(tmp_path: Path) -> No
 
 def test_background_worker_is_submitted_and_listed(client) -> None:
     test_client, _, _ = client
-    response = test_client.post("/api/jobs", json={"kind": "general", "prompt": "say hello", "task_id": "chosen"})
+    response = test_client.post("/api/jobs", json={"prompt": "say hello", "task_id": "chosen"})
     assert response.status_code == 202
     job_id = response.json()["job_id"]
 
@@ -105,29 +105,22 @@ def test_background_worker_is_submitted_and_listed(client) -> None:
 
 def test_job_validation_and_lookup(client) -> None:
     test_client, _, _ = client
-    assert test_client.post("/api/jobs", json={"kind": "general"}).status_code == 400
-    assert test_client.post("/api/jobs", json={"kind": "nope", "prompt": "x"}).status_code == 400
+    assert test_client.post("/api/jobs", json={}).status_code == 400
+    assert test_client.post("/api/jobs", json={"prompt": " "}).status_code == 400
     assert test_client.get("/api/jobs/missing").status_code == 404
-    for legacy in ("bash", "research"):
-        assert test_client.post("/api/jobs", json={"kind": legacy, "prompt": "x"}).status_code == 400
-    invalid = test_client.post("/api/jobs", json={"kind": "general", "prompt": "x", "metadata": {"x": 1}})
-    assert invalid.status_code == 400
 
 
 def test_job_timeout_has_no_fixed_ceiling(client) -> None:
     test_client, _, _ = client
     # Any positive integer is accepted: no per-job upper bound.
-    accepted = test_client.post("/api/jobs", json={"kind": "general", "prompt": "long", "timeout_sec": 86_400 * 30})
+    accepted = test_client.post("/api/jobs", json={"prompt": "long", "timeout_sec": 86_400 * 30})
     assert accepted.status_code == 202
     assert accepted.json()["payload"]["timeout_sec"] == 86_400 * 30
 
     for bad in (0, -1, True, "60"):
-        rejected = test_client.post("/api/jobs", json={"kind": "general", "prompt": "x", "timeout_sec": bad})
+        rejected = test_client.post("/api/jobs", json={"prompt": "x", "timeout_sec": bad})
         assert rejected.status_code == 400
         assert rejected.json()["code"] == "invalid_job"
-
-    # CUA jobs must carry their per-call timeout.
-    assert test_client.post("/api/jobs", json={"kind": "cua", "prompt": "click"}).status_code == 400
 
 
 def test_user_schedules_survive_a_restart_with_builtins(tmp_path: Path) -> None:

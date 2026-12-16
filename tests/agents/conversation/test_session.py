@@ -170,7 +170,7 @@ async def test_delegation_keeps_chat_available_and_worker_context_scoped(
     manager = BackgroundWorkerManager(
         bus.publish, AgentHarness(_settings(tmp_path), FakeSandbox(), vault), worker, jobs=store
     )
-    dispatch = tool_call("lookup", "dispatch_worker", {"kind": "general", "prompt": "check notes"})
+    dispatch = tool_call("lookup", "dispatch_worker", {"prompt": "check notes"})
     llm = ScriptedModel([reply("", (dispatch,)), reply("checking", ()), reply("still here", ())])
     session = _session(tmp_path, bus, llm, worker_manager=manager)
     try:
@@ -213,7 +213,7 @@ async def test_turn_runs_bash_custom_and_worker_tools(tmp_path: Path, bus: Event
                 tool_calls=(
                     tool_call("1", "execute_bash", {"command": "echo hi", "timeout_sec": 5}),
                     tool_call("2", "custom", {"value": 7}),
-                    tool_call("3", "dispatch_worker", {"kind": "general", "prompt": "background work"}),
+                    tool_call("3", "dispatch_worker", {"prompt": "background work"}),
                 ),
             ),
             reply(content="all done", tool_calls=()),
@@ -748,16 +748,16 @@ async def test_reasoning_field_survives_pruning_and_next_turn(tmp_path: Path, bu
 
 
 @pytest.mark.anyio
-async def test_cua_failure_notice_precedes_followup_and_stays_in_context(tmp_path: Path, bus: EventBus) -> None:
+async def test_worker_failure_notice_precedes_followup_and_stays_in_context(tmp_path: Path, bus: EventBus) -> None:
     model = ScriptedModel([reply("次の手順", ()), reply("了解", ())])
     session = _session(tmp_path, bus, model)
     event = WorkerCompletedEvent(
-        task_id="browser-1", kind="cua", status="failed", summary="ModelTimeoutError: private response"
+        task_id="worker-1", kind="general", status="failed", summary="ModelTimeoutError: private response"
     )
     await session.handle_event(event)
     await session.run_turn("続きは？")
     notice, followup, question, answer = [m for _, m in session.visible_messages()]
-    assert "ブラウザ操作" in notice["content"] and "モデルの応答" in notice["content"]
+    assert "一般" in notice["content"] and "モデルの応答" in notice["content"]
     assert notice["content"] in str(model.calls[1])
     assert "private response" not in str(model.calls)
     assert [m["content"] for m in (followup, question, answer)] == ["次の手順", "続きは？", "了解"]

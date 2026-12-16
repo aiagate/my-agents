@@ -33,9 +33,8 @@ from my_agents.events import (
     HeartbeatEvent,
 )
 from my_agents.events.consumer import EventConsumer
-from my_agents.execution import BashExecutor, CuaRunner
+from my_agents.execution import BashExecutor
 from my_agents.execution.approval import ApprovalGate
-from my_agents.execution.browser import Browser
 from my_agents.execution.sandbox import create_bash_sandbox
 from my_agents.interfaces.ag_ui import AgUIService
 from my_agents.interfaces.api import register_api
@@ -89,7 +88,6 @@ def create_app(
     *,
     llm: Model | None = None,
     bash_sandbox: BashExecutor | None = None,
-    cua_runner: CuaRunner | None = None,
     bus: EventBus | None = None,
     history: HistoryStore | None = None,
     worker_llm: Model | None = None,
@@ -120,16 +118,7 @@ def create_app(
             push.notify("approval", event.request_id)
 
     gate = ApprovalGate(event_bus.publish, on_request=notify_approval)
-    if cua_runner is not None:
-        cua = cua_runner
-    elif app_settings.cua_driver_bin:
-        cua = CuaRunner(
-            gate=gate,
-            backend=Browser(app_settings.cua_driver_bin, worker_llm or chat_llm, trusted_hosts, app_settings.port),
-        )
-    else:
-        cua = None
-    harness = AgentHarness(app_settings, bash, vault, cua)
+    harness = AgentHarness(app_settings, bash, vault)
     jobs = SQLiteJobStore(app_settings.db_path)
     workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
 
@@ -219,7 +208,6 @@ def create_app(
     app.state.workers = workers
     app.state.session = session
     app.state.approvals = gate
-    app.state.cua_runner = cua
     app.state.mcp_receiver = mcp_receiver
     app.state.history = store
     app.state.ag_ui = ag_ui_service

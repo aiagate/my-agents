@@ -1,21 +1,17 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any, Protocol
+from dataclasses import dataclass
 from uuid import uuid4
 
 from my_agents import recovery
 from my_agents.events.models import ApprovalRequestEvent, ApprovalResponseEvent
 
-from .models import CuaAction
 
-
-class ApprovalAction(Protocol):
-    @property
-    def task_id(self) -> str: ...
-    @property
-    def prompt(self) -> str: ...
-    @property
-    def metadata(self) -> dict[str, Any]: ...
+@dataclass(frozen=True)
+class ApprovalAction:
+    task_id: str
+    action_summary: str
+    reason: str = ""
 
 
 class ApprovalGate:
@@ -39,8 +35,8 @@ class ApprovalGate:
         event = ApprovalRequestEvent(
             request_id=request_id,
             task_id=action.task_id,
-            action_summary=action.prompt,
-            reason=str(action.metadata.get("reason", "")),
+            action_summary=action.action_summary,
+            reason=action.reason,
         )
         if owner := recovery.current.get():
             owner.save(approval=event.model_dump())
@@ -75,9 +71,7 @@ class ApprovalGate:
         if owner.data.get("denied"):
             return False
         if pending := owner.data.get("approval"):
-            return await self.request(
-                CuaAction(pending["task_id"], pending["action_summary"], {"reason": pending["reason"]})
-            )
+            return await self.request(ApprovalAction(pending["task_id"], pending["action_summary"], pending["reason"]))
         return True
 
     def cancel_all(self) -> None:

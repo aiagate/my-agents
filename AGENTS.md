@@ -11,7 +11,7 @@
 - `interfaces/` は HTTP API、AG-UI、MCP、プッシュ通知を扱う。
 - `events/` はイベント定義（`models.py`）、キューと永続化（`store.py`）、配信（`consumer.py`）を扱う。
 - `scheduling.py` はスケジュールとハートビートを扱う。
-- `execution/` は承認、CUA、Bash 実行を扱う。`sandbox/` の実行環境選択は `bash.py`、コンテナは `container.py`、子プロセス管理は `process.py`。
+- `execution/` は承認と Bash 実行を扱う。CUA は `CUA_DRIVER_BIN` を Pydantic AI の `MCPToolset` として直接接続する。`sandbox/` の実行環境選択は `bash.py`、コンテナは `container.py`、子プロセス管理は `process.py`。
 - `memory/` は Vault と日次集約を扱う。書き込み権限を変更するときは `memory/policy.py` と `execution/sandbox/` のマウント設定・書き戻し処理（`staging.py`）を確認する。
 
 リポジトリ直下の `tests/` は機能別に探し、横断テストは `tests/e2e/` を見る。PWA は `pwa/src/App.svelte` を起点に、会話は `chat/`、設定は `settings/`、テストは対象の隣に置く。
@@ -51,7 +51,6 @@
    - 実行隔離を導入する場合の既定は `gvisor`（Docker+gVisor）。`local_dev` は非隔離（ホスト上で直接実行）なので使い捨て環境専用。
    - 開発用フラグ `DEV_*` は真偽値（`1/true/yes/on`）で、通常既定はすべて偽。
      - `DEV_DISPOSABLE`: 使い捨て環境。`SANDBOX_MODE` 未指定時の既定が `local_dev` になる。
-     - `DEV_NO_EXTERNAL_ACCOUNTS`: 外部アカウントを使わない前提。`DEV_DISPOSABLE` と両方真のときだけ CUA の確認を省略する。
      - `DEV_ALLOW_INSECURE_HOST_ORIGIN`: 開発時に HTTP と WebSocket の Host/Origin 検査を無効化する。
      - `DEV_DUMMY_VAULT`: リポジトリ内のダミー Vault を許可する（テスト用）。
 7. **後方互換のための古い実装を残さない:** 旧DBスキーマ・旧API別名・旧イベント名・旧パスなどの互換処理は残さない。

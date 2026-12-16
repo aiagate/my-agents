@@ -70,13 +70,11 @@ def register_api(
 
     @app.post("/api/jobs", status_code=202)
     async def create_job(payload: dict[str, Any]) -> Any:
-        kind = payload.get("kind")
         prompt = payload.get("prompt")
         timeout_sec = payload.get("timeout_sec")
-        metadata = payload.get("metadata")
-        if not isinstance(kind, str) or not isinstance(prompt, str) or not prompt.strip():
+        if not isinstance(prompt, str) or not prompt.strip():
             return JSONResponse(
-                {"code": "invalid_job", "message": "kind and prompt are required"},
+                {"code": "invalid_job", "message": "prompt is required"},
                 status_code=400,
             )
         if timeout_sec is not None and not (
@@ -88,10 +86,8 @@ def register_api(
             )
         try:
             job = await workers.submit(
-                kind,
                 prompt,
                 task_id=payload.get("task_id"),
-                metadata=metadata if isinstance(metadata, dict) else None,
                 timeout_sec=timeout_sec,
             )
         except ValueError as exc:

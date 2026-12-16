@@ -34,7 +34,6 @@ class Settings(BaseModel):
     # Development escape hatches: each one relaxes exactly one guardrail.
     dev_allow_insecure_host_origin: bool = False
     dev_disposable: bool = False
-    dev_no_external_accounts: bool = False
     dev_dummy_vault: bool = False
     heartbeat_interval_sec: int = 1800
 
@@ -51,11 +50,6 @@ class Settings(BaseModel):
         if not self.dev_dummy_vault and _is_inside_repo(self.obsidian_vault_path):
             raise ValueError("obsidian_vault_path must point outside the repository unless DEV_DUMMY_VAULT is set")
         return self
-
-    @property
-    def cua_skip_confirmation(self) -> bool:
-        """CUA confirmation may be skipped only on a disposable, offline sandbox."""
-        return self.dev_disposable and self.dev_no_external_accounts
 
 
 def _is_inside_repo(path: Path) -> bool:

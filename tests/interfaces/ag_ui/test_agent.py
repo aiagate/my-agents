@@ -16,7 +16,8 @@ from pydantic_ai.models.function import FunctionModel
 
 from my_agents.config import Settings, load_settings
 from my_agents.events import HeartbeatEvent, ScheduledTaskEvent
-from my_agents.execution import BashResult, CuaResult, CuaRunner
+from my_agents.execution import BashResult
+from my_agents.execution.approval import ApprovalAction
 from my_agents.execution.sandbox import BashSandbox
 from my_agents.main import create_app
 
@@ -398,7 +399,7 @@ async def test_subscription_reports_worker_lifecycle_and_result(tmp_path: Path) 
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         stream = app.state.ag_ui.live.subscribe()
         await _next_event(stream, "MESSAGES_SNAPSHOT")
-        job = await app.state.workers.submit("general", "investigate")
+        job = await app.state.workers.submit("investigate")
         events = []
         async for frame in stream:
             events.extend(_events(frame))
@@ -450,15 +451,10 @@ async def test_text_delta_delivered_before_turn_finishes(tmp_path: Path) -> None
 
 
 @pytest.mark.anyio
-async def test_pending_cua_approval_on_connect_and_denial(tmp_path: Path) -> None:
+async def test_pending_approval_on_connect_and_denial(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path), llm=ScriptedModel(), enable_scheduler=False)
-
-    async def backend(action):
-        return CuaResult(output="ran")
-
-    app.state.cua_runner = CuaRunner(app.state.approvals, backend)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
-        run = asyncio.create_task(app.state.cua_runner.run("t-replay", "step outside", timeout_sec=5))
+        run = asyncio.create_task(app.state.approvals.request(ApprovalAction("t-replay", "step outside")))
         while not app.state.approvals.pending_requests():
             await asyncio.sleep(0)
         stream = app.state.ag_ui.live.subscribe()
@@ -471,8 +467,7 @@ async def test_pending_cua_approval_on_connect_and_denial(tmp_path: Path) -> Non
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             response = await client.post("/ag-ui", json={**_payload(""), "messages": [], "resume": [entry]})
             assert response.status_code == 200
-        with pytest.raises(PermissionError):
-            await run
+        assert await run is False
         assert (await _next_event(stream, "STATE_SNAPSHOT"))["snapshot"]["interrupts"] == []
         await stream.aclose()
 

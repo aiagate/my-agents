@@ -24,12 +24,11 @@ class Sandbox:
         return BashResult("saved progress", "", 0, False, 1)
 
 
-def app_for(root: Path, model, *, sandbox=None, worker=None, cua_driver_bin=""):
+def app_for(root: Path, model, *, sandbox=None, worker=None):
     settings = Settings(
         workspace_path=root / "workspace",
         obsidian_vault_path=root / "vault",
         db_path=root / "db",
-        cua_driver_bin=cua_driver_bin,
     )
     return create_app(settings, llm=model, worker_llm=worker, bash_sandbox=sandbox or Sandbox(), enable_scheduler=False)
 
@@ -208,41 +207,6 @@ async def test_completion_survives_crash_on_either_side_of_publish(tmp_path, pub
 
 
 @pytest.mark.anyio
-async def test_cua_does_not_replay_unknown_backend_result(tmp_path):
-    from my_agents.execution import CuaResult
-
-    calls = []
-
-    async def send(action):
-        calls.append(action.prompt)
-        await asyncio.Event().wait()
-        return CuaResult("sent")
-
-    model = ScriptedModel([reply("stopped")])
-    app = app_for(tmp_path, model, cua_driver_bin="/unused")
-    app.state.cua_runner.backend = send
-    async with app.router.lifespan_context(app):
-        job = await app.state.workers.submit("cua", "send", timeout_sec=60)
-        await until(app.state.approvals.pending_requests)
-        [request] = app.state.approvals.pending_requests()
-        assert app.state.approvals.resolve(request.request_id, True)
-        await until(lambda: calls)
-
-    app = app_for(tmp_path, model, cua_driver_bin="/unused")
-    app.state.cua_runner.backend = send
-    async with app.router.lifespan_context(app):
-        await until(app.state.approvals.pending_requests)
-        [request] = app.state.approvals.pending_requests()
-        assert request.task_id == job.job_id
-        assert "outcome unknown" in request.action_summary
-        assert app.state.approvals.resolve(request.request_id, False)
-        await until(lambda: model.calls and not app.state.session.snapshot().busy)
-        assert calls == ["send"]
-        assert (await app.state.workers.get_job(job.job_id)).status == "failed"
-        assert not model.respond.call_args.kwargs["tools"]
-
-
-@pytest.mark.anyio
 async def test_accepted_turn_survives_shutdown_before_first_task_step(tmp_path):
     model = ScriptedModel([reply("recovered")])
     app = app_for(tmp_path, model)
@@ -270,7 +234,7 @@ async def test_failed_worker_notifies_chat_before_followup_and_survives_stop(tmp
     worker = ScriptedModel([TimeoutError("private provider details")])
     app = app_for(tmp_path, parent, worker=worker)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
-        job = await app.state.workers.submit("general", "fixture")
+        job = await app.state.workers.submit("fixture")
         await entered.wait()
         session = app.state.session
         [(_, notice)] = list(session.visible_messages())

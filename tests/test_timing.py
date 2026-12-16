@@ -259,7 +259,7 @@ async def test_worker_and_completion_turn_share_anonymous_ids(tmp_path: Path, ti
     manager = BackgroundWorkerManager(bus.publish, harness, worker_model, jobs=store)
     parent_model = TimedScriptedModel(
         [
-            (0.01, reply("", (call("d1", "dispatch_worker", {"kind": "general", "prompt": "SECRET_WORKER_PROMPT"}),))),
+            (0.01, reply("", (call("d1", "dispatch_worker", {"prompt": "SECRET_WORKER_PROMPT"}),))),
             (0.02, reply("SEARCHING", ())),
             (0.03, reply("FOLLOWUP", ())),
         ]

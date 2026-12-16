@@ -116,7 +116,7 @@ async def test_expired_device_removed_and_failure_isolated(settings):
 async def test_approval_and_worker_notifications_exclude_content(settings):
     import asyncio
 
-    from my_agents.execution import CuaAction
+    from my_agents.execution.approval import ApprovalAction
 
     app = create_app(settings, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
@@ -129,7 +129,7 @@ async def test_approval_and_worker_notifications_exclude_content(settings):
             notify.assert_called_once_with("completed", "job")
             state.workers.on_status(job, "failed")
             notify.assert_called_with("failed", "job")
-            pending = asyncio.create_task(state.approvals.request(CuaAction("job", "private")))
+            pending = asyncio.create_task(state.approvals.request(ApprovalAction("job", "private")))
             while notify.call_count < 3:
                 await asyncio.sleep(0.01)
             request_id = state.approvals.pending_requests()[0].request_id

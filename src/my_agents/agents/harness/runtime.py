@@ -1,13 +1,15 @@
 """Shared capabilities only. Each agent owns its run state and tool set."""
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Protocol
 
+from fastmcp.client.transports import StdioTransport
 from pydantic_ai import FunctionToolset
+from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.toolsets import AbstractToolset
 
 from my_agents.config import Settings
-from my_agents.execution import BashExecutor, CuaRunner
+from my_agents.execution import BashExecutor
 
 from .prompt import build_system_prompt, resolve_agent_paths
 from .tool import execution_tools
@@ -23,14 +25,17 @@ class AgentHarness:
     settings: Settings
     bash: BashExecutor
     notes: PromptNotes | None = None
-    cua: CuaRunner | None = None
 
     def tools(self) -> FunctionToolset:
-        return execution_tools(self.bash, self.cua)
+        return execution_tools(self.bash)
 
     def web_tools(self) -> list[AbstractToolset]:
         port = self.settings.searxng_port
         return [web_tools(port)] if port else []
+
+    def cua_toolsets(self) -> list[AbstractToolset]:
+        binary = self.settings.cua_driver_bin
+        return [MCPToolset(StdioTransport(binary, ["mcp"]))] if binary else []
 
     def instructions(
         self,
@@ -61,8 +66,3 @@ class AgentHarness:
             scheduled=scheduled,
             heartbeat=heartbeat,
         )
-
-    async def run_cua(self, task_id: str, prompt: str, metadata: dict[str, Any], timeout_sec: int) -> str:
-        if self.cua is None:
-            raise RuntimeError("CUA is not configured")
-        return (await self.cua.run(task_id, prompt, metadata, timeout_sec=timeout_sec)).output

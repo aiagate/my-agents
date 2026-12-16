@@ -14,7 +14,6 @@ def test_defaults() -> None:
     assert settings.obsidian_vault_path == Path.home() / ".my-agents" / "vault"
     assert settings.sandbox_mode == "gvisor"
     assert settings.docker_image == "python:3.13-slim"
-    assert settings.cua_skip_confirmation is False
     assert settings.dev_allow_insecure_host_origin is False
     assert settings.heartbeat_interval_sec == 1800
     assert load_settings(env={"HEARTBEAT_INTERVAL_SEC": "600"}).heartbeat_interval_sec == 600
@@ -29,24 +28,14 @@ def test_sandbox_mode_and_image_overrides() -> None:
         load_settings(env={"SANDBOX_MODE": "docker"})
 
 
-def test_disposable_defaults_to_local_dev_without_external_accounts() -> None:
+def test_disposable_defaults_to_local_dev() -> None:
     settings = load_settings(env={"DEV_DISPOSABLE": "1"})
 
     assert settings.sandbox_mode == "local_dev"
-    assert settings.dev_no_external_accounts is False
-    # Disposable alone is not enough to skip CUA confirmation.
-    assert settings.cua_skip_confirmation is False
     # An explicit mode still wins over the disposable default.
     assert load_settings(env={"DEV_DISPOSABLE": "1", "SANDBOX_MODE": "gvisor"}).sandbox_mode == "gvisor"
     assert Settings(dev_disposable=True).sandbox_mode == "local_dev"
     assert Settings(dev_disposable=True, sandbox_mode="gvisor").sandbox_mode == "gvisor"
-
-
-def test_cua_skip_confirmation_needs_both_dev_flags() -> None:
-    assert load_settings(env={"DEV_NO_EXTERNAL_ACCOUNTS": "1"}).cua_skip_confirmation is False
-    settings = load_settings(env={"DEV_DISPOSABLE": "1", "DEV_NO_EXTERNAL_ACCOUNTS": "true"})
-
-    assert settings.cua_skip_confirmation is True
 
 
 def test_repo_vault_requires_dummy_vault_flag() -> None:
