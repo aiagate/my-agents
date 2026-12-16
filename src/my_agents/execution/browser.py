@@ -210,7 +210,6 @@ class _Tab:
             deps_type=_Tab,
             toolsets=[tools],
             tools=[self.request_approval],
-            capabilities=[timing.hooks(actor="cua", request_id=timing.public_id(self.task_id))],
             instructions=instructions
             + (
                 "Complete the browsing task in the dedicated Chrome tab. "
@@ -226,8 +225,17 @@ class _Tab:
                 "answer or the unresolved blocker."
             ),
         )
+        agent.instrument = timing.INSTRUMENTATION
         with Agent.parallel_tool_call_execution_mode("sequential"):
-            return (await agent.run(prompt, deps=self, usage_limits=UsageLimits(request_limit=None))).output
+            return (
+                await agent.run(
+                    prompt,
+                    deps=self,
+                    usage_limits=UsageLimits(request_limit=None),
+                    capabilities=[timing.supplement()],
+                    metadata=timing.span_metadata(actor="cua", request_id=timing.public_id(self.task_id)),
+                )
+            ).output
 
     @property
     def page_location(self) -> str:

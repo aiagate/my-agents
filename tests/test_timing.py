@@ -9,7 +9,10 @@ from pathlib import Path
 import httpx
 import pytest
 from models import ScriptedModel, call, reply
+from opentelemetry import trace
 from pydantic_ai import FunctionToolset
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.usage import RequestUsage
 
 from my_agents import timing
 from my_agents.agents.conversation import ForegroundSession, HistoryStore
@@ -39,6 +42,9 @@ _ALLOWED_KEYS = {
     "seq",
     "resumed",
     "event_type",
+    "input_tokens",
+    "output_tokens",
+    "time_to_first_chunk_ms",
 }
 
 
@@ -107,6 +113,7 @@ def _assert_redacted(records: list[str]) -> None:
         "SECRET_PROVIDER_ERROR",
         "SECRET_WORKER_PROMPT",
         "SECRET_WORKER_OUTPUT",
+        "SECRET_TOOL_DEFINITION",
         "secret-token",
     ):
         assert sentinel not in text
@@ -122,6 +129,7 @@ async def test_foreground_intervals_are_identifiable(tmp_path: Path, timing_logs
 
     @toolset.tool_plain
     async def lookup(query: str):
+        """SECRET_TOOL_DEFINITION"""
         await asyncio.sleep(0.06)
         return "SECRET_TOOL_OUTPUT"
 
@@ -406,3 +414,97 @@ async def test_delivery_span_correlates_with_turn(tmp_path: Path, timing_logs: l
     assert delivery["status"] == "ok"
     assert delivery["duration_ms"] >= 0
     _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_streaming_first_chunk_time_is_recorded_not_first_text(tmp_path: Path, timing_logs: list[str]) -> None:
+    llm = TimedScriptedModel(
+        [
+            (0.05, reply("", (call("t1", "lookup", {"query": "SECRET_QUERY"}),))),
+            (0.03, reply("SECRET_REPLY", ())),
+        ]
+    )
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    async def lookup(query: str):
+        return "SECRET_TOOL_OUTPUT"
+
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "history.json"),
+        toolsets=(toolset,),
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="8" * 32) == "SECRET_REPLY"
+    models = [entry for entry in _logs(timing_logs) if entry["span"] == "model_request"]
+    assert len(models) == 2
+    assert models[0]["time_to_first_chunk_ms"] >= 40
+    assert models[0]["time_to_first_chunk_ms"] <= models[0]["duration_ms"] + 5
+    assert models[1]["time_to_first_chunk_ms"] >= 20
+    assert all("input_tokens" in entry and "output_tokens" in entry for entry in models)
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_tokens_are_recorded_and_non_streaming_has_no_first_chunk_time(
+    tmp_path: Path, timing_logs: list[str]
+) -> None:
+    settings = _settings(tmp_path)
+    harness = AgentHarness(settings, FakeSandbox())
+    store = SQLiteJobStore(tmp_path / "app.db")
+    bus = EventBus(tmp_path / "app.db")
+    await store.start()
+    await bus.start()
+    response = ModelResponse(
+        parts=[TextPart("SECRET_WORKER_OUTPUT")],
+        usage=RequestUsage(input_tokens=123, output_tokens=45),
+    )
+    manager = BackgroundWorkerManager(bus.publish, harness, ScriptedModel([response]), jobs=store)
+    job = await store.create_job(
+        "9" * 32, "general", {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running"
+    )
+    try:
+        await manager._run(job)
+    finally:
+        await store.close()
+        await bus.close()
+    model = next(entry for entry in _logs(timing_logs) if entry["span"] == "model_request")
+    assert model["status"] == "ok"
+    assert model["input_tokens"] == 123
+    assert model["output_tokens"] == 45
+    assert "time_to_first_chunk_ms" not in model
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_cancelled_model_request_is_marked_without_tokens(tmp_path: Path, timing_logs: list[str]) -> None:
+    llm = TimedScriptedModel([(1.0, reply("SECRET_REPLY", ()))])
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "history.json"),
+    )
+    task = asyncio.create_task(session.run_turn("SECRET_USER", turn_id="a" * 32))
+    await llm.entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    entries = _logs(timing_logs)
+    model = next(entry for entry in entries if entry["span"] == "model_request")
+    turn = next(entry for entry in entries if entry["span"] == "turn")
+    assert model["status"] == "cancelled"
+    assert turn["status"] == "cancelled"
+    assert "input_tokens" not in model
+    assert "output_tokens" not in model
+    assert "time_to_first_chunk_ms" not in model
+    _assert_redacted(timing_logs)
+
+
+def test_otel_instrumentation_is_local_and_content_free() -> None:
+    settings = timing.INSTRUMENTATION
+    assert settings.include_content is False
+    assert settings.include_binary_content is False
+    assert settings.include_model_request_parameters is False
+    assert settings.include_message_history is False
+    assert timing._TRACER_PROVIDER is not trace.get_tracer_provider()

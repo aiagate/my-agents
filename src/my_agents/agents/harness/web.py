@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import FunctionToolset
 from pydantic_ai.models import safe_download
 
+from my_agents import timing
 from my_agents.validation import NonEmpty
 
 PageSize = Annotated[int, Field(ge=1, le=20000)]
@@ -39,6 +40,11 @@ def _extract(body: bytes, encoding: str | None, url: str, markdown: bool) -> str
     return main.get_text("\n", strip=True)
 
 
+def _failure(message: str) -> str:
+    timing.mark_failure()
+    return message
+
+
 def web_tools(port: int) -> FunctionToolset:
     tools = FunctionToolset()
     returned: OrderedDict[str, None] = OrderedDict()
@@ -63,7 +69,7 @@ def web_tools(port: int) -> FunctionToolset:
                 if item.url
             ]
         except (httpx.HTTPError, ValueError):
-            return "Search failed. Check the local SearXNG service and JSON format."
+            return _failure("Search failed. Check the local SearXNG service and JSON format.")
         for hit in hits:
             url = hit["url"]
             returned[url] = None
@@ -74,18 +80,18 @@ def web_tools(port: int) -> FunctionToolset:
 
     async def fetch(url: str, offset: int, max_chars: int, markdown: bool) -> dict | str:
         if url not in returned:
-            return "URL not returned by search in this run. Search again first."
+            return _failure("URL not returned by search in this run. Search again first.")
         try:
             response = await safe_download(url, max_bytes=4 * 1024 * 1024, max_redirects=5)
             media_type = response.headers.get("content-type", "").split(";")[0].lower()
             if media_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
-                return "Not a text page."
+                return _failure("Not a text page.")
             if media_type == "text/plain":
                 text = response.text
             else:
                 text = await asyncio.to_thread(_extract, response.content, response.charset_encoding, url, markdown)
         except (httpx.HTTPError, ValueError, OSError, RecursionError):
-            return "Page unavailable or blocked."
+            return _failure("Page unavailable or blocked.")
         end = offset + max_chars
         return {"markdown" if markdown else "text": text[offset:end], "next_offset": end if end < len(text) else None}
 

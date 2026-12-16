@@ -95,6 +95,7 @@ class ForegroundSession:
         if approval_gate is not None:
             shared.append(approval_tools(approval_gate))
         self.agent = Agent(llm, toolsets=shared)
+        self.agent.instrument = timing.INSTRUMENTATION
         self.chat_tools = list(toolsets)
         if scheduler:
             self.chat_tools.append(scheduler.toolset())
@@ -403,11 +404,6 @@ class ForegroundSession:
         denied = isinstance(event, WorkerCompletedEvent) and event.denied
         worker_id = timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None
         hooks = approval_hooks(response_received, denied=denied, process_history=refresh)
-        timing_hooks = timing.hooks(
-            actor="foreground",
-            request_id=timing.public_id(self._active_turn_id),
-            worker_id=worker_id,
-        )
         try:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(
@@ -417,8 +413,13 @@ class ForegroundSession:
                     message_history=prior,
                     instructions=system_prompt,
                     toolsets=[] if proactive and not heartbeat else [*self.chat_tools, *self.harness.web_tools()],
-                    capabilities=[hooks, timing_hooks],
+                    capabilities=[hooks, timing.supplement()],
                     event_stream_handler=stream,
+                    metadata=timing.span_metadata(
+                        actor="foreground",
+                        request_id=timing.public_id(self._active_turn_id),
+                        worker_id=worker_id,
+                    ),
                 )
             if heartbeat:
                 if not committed:

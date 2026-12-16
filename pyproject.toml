@@ -24,6 +24,7 @@ dependencies = [
     "py-vapid>=1.9.6",
     "markdownify>=1.2.4",
     "beautifulsoup4>=4.15.0",
+    "opentelemetry-sdk>=1.46.1",
 ]
 
 [dependency-groups]

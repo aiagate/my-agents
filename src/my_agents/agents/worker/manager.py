@@ -60,6 +60,7 @@ class BackgroundWorkerManager:
             tools.append(approval_tools(approval_gate))
         self.gate = approval_gate or (harness.cua.gate if harness.cua else None)
         self.agent = Agent(llm, toolsets=tools)
+        self.agent.instrument = timing.INSTRUMENTATION
         self._tasks: dict[str, tuple[asyncio.Task, float]] = {}
         self.on_status: Callable[[JobRecord, str], None] | None = None
 
@@ -189,9 +190,10 @@ class BackgroundWorkerManager:
                 run_id=job.job_id,
                 capabilities=[
                     approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished),
-                    timing.hooks(actor="worker", **timing_fields),
+                    timing.supplement(),
                 ],
                 usage_limits=UsageLimits(request_limit=None),
+                metadata=timing.span_metadata(actor="worker", **timing_fields),
             )
         return result.output
 
