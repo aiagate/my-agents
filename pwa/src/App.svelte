@@ -117,6 +117,7 @@
   let timingLocalId = "";
   let sendStartedAt = 0;
   let firstDisplayMeasured = false;
+  let pendingFirstChunkAt: number | null = null;
 
   function measureReceiveToDisplay(startedAt: number, localId = timingLocalId || newTimingId()) {
     const turnId = session.activeTurnId;
@@ -197,7 +198,14 @@
       onMessagesChanged: ({ messages: nextMessages }) => {
         messages = [...nextMessages];
         const snapshotAt = takeSnapshotReceived();
-        if (snapshotAt !== null) measureReceiveToDisplay(snapshotAt, newTimingId());
+        if (snapshotAt !== null) {
+          measureReceiveToDisplay(snapshotAt, newTimingId());
+        } else if (pendingFirstChunkAt !== null) {
+          const startedAt = pendingFirstChunkAt;
+          pendingFirstChunkAt = null;
+          firstDisplayMeasured = true;
+          measureReceiveToDisplay(startedAt);
+        }
       },
       onRunErrorEvent: ({ event }) => {
         if (agent.abortController.signal.aborted || event.code === "turn_failed") return;
@@ -217,9 +225,8 @@
         progress = "応答を受信中";
       },
       onTextMessageContentEvent: () => {
-        if (firstDisplayMeasured) return;
-        firstDisplayMeasured = true;
-        measureReceiveToDisplay(nowMs());
+        if (firstDisplayMeasured || pendingFirstChunkAt !== null) return;
+        pendingFirstChunkAt = nowMs();
       },
       onTextMessageEndEvent: () => { streamingId = null; },
       onRunFinishedEvent: (result) => {
@@ -292,6 +299,7 @@
     timingLocalId = newTimingId();
     sendStartedAt = nowMs();
     firstDisplayMeasured = false;
+    pendingFirstChunkAt = null;
     live.begin();
     errorText = null;
     isRunning = true;

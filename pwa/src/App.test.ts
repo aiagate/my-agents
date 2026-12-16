@@ -136,6 +136,43 @@ it("uses the full layout at rest and confines keyboard panning to the visual vie
   expect(style.top).toBe("");
 });
 
+it("measures streamed text only after the reply is rendered", async () => {
+  const displayed: string[] = [];
+  const info = vi.spyOn(console, "info").mockImplementation((line) => {
+    if (String(line).includes('"span":"pwa_receive_to_display"')) {
+      displayed.push(document.body.textContent ?? "");
+    }
+  });
+  onTestFinished(() => info.mockRestore());
+  const { fetch, editor, button, source } = render();
+  source().sync();
+  await vi.waitFor(() => expect(displayed).toHaveLength(1));
+  displayed.length = 0;
+  info.mockClear();
+  fetch.mockImplementation(async (url, init) => {
+    if (url !== "/ag-ui" || init?.method !== "POST") return new Response(null, { status: 204 });
+    const body = JSON.parse(String(init.body));
+    const ids = { threadId: body.threadId, runId: body.runId };
+    const events = [
+      { type: "RUN_STARTED", ...ids, protocolVersion: "1.0" },
+      { type: "TEXT_MESSAGE_START", messageId: "reply", role: "assistant" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "reply", delta: "STREAMED_REPLY" },
+      { type: "TEXT_MESSAGE_END", messageId: "reply" },
+      { type: "RUN_FINISHED", ...ids, outcome: { type: "success" } },
+    ];
+    return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  });
+  editor.value = "hello";
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  button("送信")!.click();
+  await vi.waitFor(() => expect(displayed).toHaveLength(1));
+  expect(displayed[0]).toContain("STREAMED_REPLY");
+});
+
 it("logs local receive-to-display timing without message content", async () => {
   const info = vi.spyOn(console, "info").mockImplementation(() => {});
   onTestFinished(() => info.mockRestore());

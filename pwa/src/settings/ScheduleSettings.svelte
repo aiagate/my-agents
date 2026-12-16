@@ -184,7 +184,7 @@
 <style>
   dialog {
     width: min(480px, calc(100% - 24px));
-    max-height: calc(var(--view-height) - 32px);
+    max-height: calc(var(--view-height, 100dvh) - 32px);
     overflow-y: auto;
     overscroll-behavior: contain;
     background: var(--surface);

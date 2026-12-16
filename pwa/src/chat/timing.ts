@@ -1,6 +1,4 @@
 // Local, monotonic browser timing. Never mixes `performance.now()` with server timestamps.
-export type TimingStatus = "ok" | "error" | "cancelled";
-
 const SAFE_ID = /^[0-9a-f]{8,64}$/;
 let snapshotReceivedAt: number | null = null;
 
@@ -25,27 +23,19 @@ export function newTimingId(): string {
 }
 
 export function noteSnapshotReceived(at = nowMs()): void {
-  try {
-    snapshotReceivedAt = at;
-  } catch {
-    // Measurement must never affect the UI.
-  }
+  snapshotReceivedAt = at;
 }
 
 export function takeSnapshotReceived(): number | null {
-  try {
-    const value = snapshotReceivedAt;
-    snapshotReceivedAt = null;
-    return value;
-  } catch {
-    return null;
-  }
+  const value = snapshotReceivedAt;
+  snapshotReceivedAt = null;
+  return value;
 }
 
 export function emitTiming(
   span: string,
   startedAt: number,
-  options: { status?: TimingStatus; local_id?: string; turn_id?: string | null; seq?: number } = {},
+  options: { local_id?: string; turn_id?: string | null } = {},
 ): void {
   try {
     const endedAt = nowMs();
@@ -56,11 +46,10 @@ export function emitTiming(
       span,
       at_ms: roundMs(startedAt),
       duration_ms: roundMs(endedAt - startedAt),
-      status: options.status ?? "ok",
+      status: "ok",
     };
     if (options.local_id && SAFE_ID.test(options.local_id)) payload.local_id = options.local_id;
     if (options.turn_id && SAFE_ID.test(options.turn_id)) payload.turn_id = options.turn_id;
-    if (options.seq !== undefined) payload.seq = options.seq;
     console.info(`my-agents-timing ${JSON.stringify(payload)}`);
   } catch {
     // Measurement must never affect the UI.

@@ -185,7 +185,7 @@
     top: 100%;
     right: 10px;
     width: min(330px, calc(100% - 20px));
-    max-height: calc(var(--view-height) - 100%);
+    max-height: calc(var(--view-height, 100dvh) - 100%);
     overflow-y: auto;
     z-index: 5;
     border: 1px solid var(--border);
