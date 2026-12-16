@@ -480,3 +480,87 @@ async def test_restart_observes_fresh_tab_with_only_safe_progress(store):
 
     with restored.activate():
         assert await _tab(driver).interact("check", FunctionModel(respond)) == "check receipts"
+
+
+def _interaction_driver():
+    tools = [
+        Tool(
+            name=name,
+            input_schema={"type": "object", "properties": {"ref": {"type": "string"}}},
+        )
+        for name in ("get_browser_state", "browser_click")
+    ]
+    return MCPToolset(_transport("/unused"), tools=tools, process_tool_call=_process)
+
+
+@pytest.mark.anyio
+async def test_browser_click_batched_with_approval_waits_for_gate(mocker):
+    driver = _interaction_driver()
+    call = AsyncMock(return_value={"status": "ok"})
+    mocker.patch.object(driver, "direct_call_tool", call)
+    gate = AsyncMock()
+    gate.request.return_value = True
+    tab = _tab(driver, gate)
+
+    def respond(messages, info):
+        history = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if not history:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("browser_click", {"ref": "p1:0"}),
+                    ToolCallPart("request_approval", {"action": "Send message"}),
+                ]
+            )
+        return ModelResponse(parts=[TextPart("done")])
+
+    assert await tab.interact("Send the form", FunctionModel(respond)) == "done"
+    gate.request.assert_awaited_once()
+    call.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_browser_denial_stops_later_tool_calls(mocker):
+    driver = _interaction_driver()
+    call = AsyncMock(return_value={"status": "ok"})
+    mocker.patch.object(driver, "direct_call_tool", call)
+    gate = AsyncMock()
+    gate.request.return_value = False
+    tab = _tab(driver, gate)
+    responses = 0
+
+    def respond(messages, info):
+        nonlocal responses
+        responses += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart("request_approval", {"action": "Send message"}),
+                ToolCallPart("browser_click", {"ref": "p1:0"}),
+            ]
+        )
+
+    with pytest.raises(Declined):
+        await tab.interact("Send the form", FunctionModel(respond))
+    assert responses == 1
+    call.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_routine_browser_click_needs_no_approval(mocker):
+    driver = _interaction_driver()
+    call = AsyncMock(return_value={"status": "ok"})
+    mocker.patch.object(driver, "direct_call_tool", call)
+    gate = AsyncMock()
+    gate.request.return_value = True
+    tab = _tab(driver, gate)
+
+    def respond(messages, info):
+        history = [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+        if not history:
+            return ModelResponse(parts=[ToolCallPart("browser_click", {"ref": "p1:0"})])
+        return ModelResponse(parts=[TextPart("done")])
+
+    assert await tab.interact("Click the next page", FunctionModel(respond)) == "done"
+    call.assert_awaited_once()
+    assert call.await_args is not None
+    assert call.await_args.args[0] == "browser_click"
+    gate.request.assert_not_awaited()

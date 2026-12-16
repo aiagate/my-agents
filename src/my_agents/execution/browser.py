@@ -226,13 +226,16 @@ class _Tab:
             ),
         )
         agent.instrument = timing.INSTRUMENTATION
+        # Import here: harness tools import my_agents.execution at module load.
+        from my_agents.agents.harness.tool import approval_hooks
+
         with Agent.parallel_tool_call_execution_mode("sequential"):
             return (
                 await agent.run(
                     prompt,
                     deps=self,
                     usage_limits=UsageLimits(request_limit=None),
-                    capabilities=[timing.supplement()],
+                    capabilities=[approval_hooks(), timing.supplement()],
                     metadata=timing.span_metadata(actor="cua", request_id=timing.public_id(self.task_id)),
                 )
             ).output
@@ -242,12 +245,12 @@ class _Tab:
         # Redirects may introduce session data that must not enter approval history.
         return urlsplit(self.url)._replace(query="", fragment="").geturl() if self.url else "about:blank"
 
-    async def request_approval(self, action: NonEmpty, detail: str = "") -> bool:
+    async def request_approval(self, action: NonEmpty, detail: str = "") -> dict:
         """Ask before a consequential action. Describe its destination and effect without including secrets."""
         request = CuaAction(self.task_id, f"{self.page_location}\n{action}", {"reason": detail})
         if not self.gate or not await self.gate.request(request):
             raise Declined
-        return True
+        return {"approved": True}
 
     async def _call_tool(self, call: CallToolFunc, name: str, args: dict[str, Any], *, image: bool = False) -> Any:
         full = {**args, "session": self.session, **self.ids}

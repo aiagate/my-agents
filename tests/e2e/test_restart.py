@@ -21,8 +21,13 @@ class Sandbox:
         return BashResult("saved progress", "", 0, False, 1)
 
 
-def app_for(root: Path, model, *, sandbox=None, worker=None):
-    settings = Settings(workspace_path=root / "workspace", obsidian_vault_path=root / "vault", db_path=root / "db")
+def app_for(root: Path, model, *, sandbox=None, worker=None, cua_driver_bin=""):
+    settings = Settings(
+        workspace_path=root / "workspace",
+        obsidian_vault_path=root / "vault",
+        db_path=root / "db",
+        cua_driver_bin=cua_driver_bin,
+    )
     return create_app(settings, llm=model, worker_llm=worker, bash_sandbox=sandbox or Sandbox(), enable_scheduler=False)
 
 
@@ -211,7 +216,7 @@ async def test_cua_does_not_replay_unknown_backend_result(tmp_path):
         return CuaResult("sent")
 
     model = ScriptedModel([reply("stopped")])
-    app = app_for(tmp_path, model)
+    app = app_for(tmp_path, model, cua_driver_bin="/unused")
     app.state.cua_runner.backend = send
     async with app.router.lifespan_context(app):
         job = await app.state.workers.submit("cua", "send", timeout_sec=60)
@@ -220,7 +225,7 @@ async def test_cua_does_not_replay_unknown_backend_result(tmp_path):
         assert app.state.approvals.resolve(request.request_id, True)
         await until(lambda: calls)
 
-    app = app_for(tmp_path, model)
+    app = app_for(tmp_path, model, cua_driver_bin="/unused")
     app.state.cua_runner.backend = send
     async with app.router.lifespan_context(app):
         await until(app.state.approvals.pending_requests)

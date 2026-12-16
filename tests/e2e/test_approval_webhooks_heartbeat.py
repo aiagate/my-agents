@@ -217,3 +217,9 @@ async def test_builtin_heartbeat_starts_the_agent_and_stays_quiet_without_change
         assert app.state.history.load() == []
         assert "Scheduler time:" in llm.calls[0][0]["content"]
         assert "periodic heartbeat" in llm.calls[0][0]["content"]
+
+
+def test_cua_tool_not_exposed_without_driver(tmp_path: Path) -> None:
+    test_client, app = _client(tmp_path)
+    assert "run_cua" not in app.state.workers.harness.tools().tools
+    assert app.state.cua_runner is not None

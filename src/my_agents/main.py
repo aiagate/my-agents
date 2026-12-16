@@ -131,7 +131,12 @@ def create_app(
             auto_approve=app_settings.cua_skip_confirmation and not app_settings.cua_driver_bin,
         )
     )
-    harness = AgentHarness(app_settings, bash, vault, cua)
+    harness = AgentHarness(
+        app_settings,
+        bash,
+        vault,
+        cua if cua_runner is not None or app_settings.cua_driver_bin else None,
+    )
     jobs = SQLiteJobStore(app_settings.db_path)
     workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
 
