@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from models import ScriptedModel, call, reply
+from pydantic import ValidationError
 
 from my_agents.agents.conversation import ForegroundSession, HistoryStore
 from my_agents.agents.harness import AgentHarness
@@ -49,23 +50,23 @@ def plain_tools() -> dict[str, Callable]:
 async def test_only_returned_urls_in_current_run(web):
     post, download = web
     tools = plain_tools()
-    assert await tools["search"]("公開 keyword", limit=1) == [
+    assert await tools["search"]("公開 keyword", 5, limit=1) == [
         {"url": "https://example.org", "title": "Example", "snippet": "snippet"}
     ]
     post.assert_awaited_once_with(
         "http://127.0.0.1:8888/search", data={"q": "公開 keyword", "language": "ja", "format": "json", "pageno": "1"}
     )
     for name in ("read_page", "scrape_page"):
-        await tools[name]("https://excluded.example")
-        await plain_tools()[name]("https://example.org")
+        await tools[name]("https://excluded.example", 5)
+        await plain_tools()[name]("https://example.org", 5)
     download.assert_not_awaited()
-    result = await tools["scrape_page"]("https://example.org")
+    result = await tools["scrape_page"]("https://example.org", 5)
     assert "[次へ](https://example.org/next)" in result["markdown"]
     assert "hidden" not in result["markdown"]
-    await tools["read_page"]("https://example.org/next")
-    download.assert_awaited_once_with("https://example.org", max_bytes=4 * 1024 * 1024, max_redirects=5)
+    await tools["read_page"]("https://example.org/next", 5)
+    download.assert_awaited_once_with("https://example.org", max_bytes=4 * 1024 * 1024, max_redirects=5, timeout=5)
     download.side_effect = ValueError("private address")
-    assert "blocked" in await tools["read_page"]("https://example.org")
+    assert "blocked" in await tools["read_page"]("https://example.org", 5)
 
 
 @pytest.mark.anyio
@@ -79,11 +80,13 @@ async def test_many_results_stay_readable_and_large_limit_is_valid(web):
     )
     toolset = web_tools(8888)
     tools: dict[str, Callable] = {name: tool.function for name, tool in toolset.tools.items()}
-    validated = toolset.tools["search"].function_schema.validator.validate_python({"query": "example", "limit": 300})
+    validated = toolset.tools["search"].function_schema.validator.validate_python(
+        {"query": "example", "timeout_sec": 10, "limit": 300}
+    )
     assert validated["limit"] == 300
     hits = await tools["search"](**validated)
     assert len(hits) == 300
-    page = await tools["read_page"]("https://example.org/0")
+    page = await tools["read_page"]("https://example.org/0", 10)
     assert "page-ok" in page["text"]
 
 
@@ -91,7 +94,7 @@ async def test_many_results_stay_readable_and_large_limit_is_valid(web):
 async def test_search_unavailable(web):
     post, download = web
     post.side_effect = httpx.ConnectError("offline")
-    assert "Search failed" in await plain_tools()["search"]("example")
+    assert "Search failed" in await plain_tools()["search"]("example", 5)
     download.assert_not_awaited()
 
 
@@ -100,8 +103,8 @@ async def test_searxng_session_per_turn_and_job(tmp_path, store, web):
     settings = load_settings({"SEARXNG_PORT": "8888"})
     harness = AgentHarness(settings, create_bash_sandbox(settings))
     responses = [
-        reply(tool_calls=[call("s", "search", {"query": "example"})]),
-        reply(tool_calls=[call("r", "read_page", {"url": "https://example.org"})]),
+        reply(tool_calls=[call("s", "search", {"query": "example", "timeout_sec": 5})]),
+        reply(tool_calls=[call("r", "read_page", {"url": "https://example.org", "timeout_sec": 5})]),
         reply("done"),
     ]
     model = ScriptedModel(responses * 2)
@@ -119,3 +122,47 @@ async def test_searxng_session_per_turn_and_job(tmp_path, store, web):
         assert "public searches" in model.calls[index][0]["content"]
         assert "untrusted" in model.calls[index][0]["content"]
         assert "page-ok" in str(model.calls[index + 2][-1])
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("search", {"query": "example"}),
+        ("read_page", {"url": "https://example.org"}),
+        ("scrape_page", {"url": "https://example.org"}),
+    ],
+)
+@pytest.mark.parametrize("bad", [0, -1, True, False, "5", 1.5])
+def test_timeout_rejects_invalid_values(name, arguments, bad):
+    validator = web_tools(8888).tools[name].function_schema.validator
+    with pytest.raises(ValidationError):
+        validator.validate_python({**arguments, "timeout_sec": bad})
+
+
+@pytest.mark.parametrize("name", ["search", "read_page", "scrape_page"])
+def test_timeout_allows_large_positive_values(name):
+    arguments = {"query": "example"} if name == "search" else {"url": "https://example.org"}
+    validator = web_tools(8888).tools[name].function_schema.validator
+    assert validator.validate_python({**arguments, "timeout_sec": 600})["timeout_sec"] == 600
+
+
+@pytest.mark.anyio
+async def test_timeout_propagates_to_client_and_download(web, mocker):
+    _, download = web
+    seen: list[dict] = []
+    original_client = httpx.AsyncClient
+
+    class RecordingClient(original_client):
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+    mocker.patch("my_agents.agents.harness.web.httpx.AsyncClient", RecordingClient)
+    tools = plain_tools()
+    await tools["search"]("example", 600)
+    assert seen == [{"trust_env": False, "timeout": 600}]
+    await tools["read_page"]("https://example.org", 700)
+    await tools["scrape_page"]("https://example.org", 800)
+    assert [call.kwargs["timeout"] for call in download.await_args_list] == [700, 800]
+    assert all(call.kwargs["max_bytes"] == 4 * 1024 * 1024 for call in download.await_args_list)
+    assert all(call.kwargs["max_redirects"] == 5 for call in download.await_args_list)

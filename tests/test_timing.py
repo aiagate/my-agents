@@ -222,9 +222,9 @@ async def test_web_tool_failures_have_status_without_content(tmp_path: Path, tim
     settings = _settings(tmp_path).model_copy(update={"searxng_port": 8888})
     llm = TimedScriptedModel(
         [
-            (0.01, reply("", (call("s1", "search", {"query": "SECRET_QUERY"}),))),
-            (0.01, reply("", (call("r1", "read_page", {"url": "https://example.org/SECRET_URL"}),))),
-            (0.01, reply("", (call("s2", "search", {"query": "SECRET_QUERY"}),))),
+            (0.01, reply("", (call("s1", "search", {"query": "SECRET_QUERY", "timeout_sec": 5}),))),
+            (0.01, reply("", (call("r1", "read_page", {"url": "https://example.org/SECRET_URL", "timeout_sec": 5}),))),
+            (0.01, reply("", (call("s2", "search", {"query": "SECRET_QUERY", "timeout_sec": 5}),))),
             (0.01, reply("done", ())),
         ]
     )

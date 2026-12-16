@@ -12,7 +12,7 @@ from pydantic_ai import FunctionToolset
 from pydantic_ai.models import safe_download
 
 from my_agents import timing
-from my_agents.validation import NonEmpty
+from my_agents.validation import NonEmpty, Timeout
 
 PageSize = Annotated[int, Field(ge=1, le=20000)]
 
@@ -51,14 +51,15 @@ def web_tools(port: int) -> FunctionToolset:
     @tools.tool_plain
     async def search(
         query: NonEmpty,
+        timeout_sec: Timeout,
         language: str = "ja",
         limit: Annotated[int, Field(ge=1)] = 5,
         page: Annotated[int, Field(ge=1)] = 1,
     ) -> list[dict[str, str]] | str:
-        """Search public keywords only. Returns ranked URLs, titles and snippets."""
+        """Search public keywords only with a positive timeout in seconds, without an upper limit."""
         params = {"q": query, "language": language, "format": "json", "pageno": str(page)}
         try:
-            async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+            async with httpx.AsyncClient(trust_env=False, timeout=timeout_sec) as client:
                 response = await client.post(f"http://127.0.0.1:{port}/search", data=params)
                 response.raise_for_status()
                 results = _SearchResponse.model_validate_json(response.content).results
@@ -73,11 +74,11 @@ def web_tools(port: int) -> FunctionToolset:
             returned.add(hit["url"])
         return hits
 
-    async def fetch(url: str, offset: int, max_chars: int, markdown: bool) -> dict | str:
+    async def fetch(url: str, timeout_sec: int, offset: int, max_chars: int, markdown: bool) -> dict | str:
         if url not in returned:
             return _failure("URL not returned by search in this run. Search again first.")
         try:
-            response = await safe_download(url, max_bytes=4 * 1024 * 1024, max_redirects=5)
+            response = await safe_download(url, max_bytes=4 * 1024 * 1024, max_redirects=5, timeout=timeout_sec)
             media_type = response.headers.get("content-type", "").split(";")[0].lower()
             if media_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
                 return _failure("Not a text page.")
@@ -91,13 +92,20 @@ def web_tools(port: int) -> FunctionToolset:
         return {"markdown" if markdown else "text": text[offset:end], "next_offset": end if end < len(text) else None}
 
     @tools.tool_plain
-    async def read_page(url: str, offset: Annotated[int, Field(ge=0)] = 0, max_chars: PageSize = 4000) -> dict | str:
-        """Read text from a search result in this run. Continue with next_offset."""
-        return await fetch(url, offset, max_chars, False)
+    async def read_page(
+        url: str, timeout_sec: Timeout, offset: Annotated[int, Field(ge=0)] = 0, max_chars: PageSize = 4000
+    ) -> dict | str:
+        """Read text from a search result in this run with a positive timeout in seconds, without an upper limit."""
+        return await fetch(url, timeout_sec, offset, max_chars, False)
 
     @tools.tool_plain
-    async def scrape_page(url: str, offset: Annotated[int, Field(ge=0)] = 0, max_chars: PageSize = 4000) -> dict | str:
-        """Read Markdown including links from a search result in this run. Continue with next_offset."""
-        return await fetch(url, offset, max_chars, True)
+    async def scrape_page(
+        url: str, timeout_sec: Timeout, offset: Annotated[int, Field(ge=0)] = 0, max_chars: PageSize = 4000
+    ) -> dict | str:
+        """Read Markdown with links from a search result in this run.
+
+        timeout_sec is a positive number of seconds without an upper limit.
+        """
+        return await fetch(url, timeout_sec, offset, max_chars, True)
 
     return tools
