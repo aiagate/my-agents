@@ -238,22 +238,6 @@ def test_interrupted_run_archives_without_reingesting(vault: Vault, batch: Daily
     assert len(vault.list_notes("10_memory")) == 1
 
 
-def test_memory_note_without_digest_dedupes_by_body(vault: Vault, batch: DailyConsolidation) -> None:
-    vault.create_memory_note(
-        "10_memory/rules/2025-01-01-testing-rule.md",
-        "---\nid: 2025-01-01-testing-rule\ntype: rule\narea: testing\ncreated: 2025-01-01\n"
-        "source: 00_inbox/rule.md\n---\n# Test rule\n\n## Why\nBecause.\n\n"
-        "## How to apply\nAlways.\n",
-    )
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-
-    report = asyncio.run(batch.run())
-
-    assert report.promoted == ()
-    assert report.archived == ("99_archive/rule.md",)
-    assert len(vault.list_notes("10_memory")) == 1
-
-
 _HAND_WRITTEN_INDEX = "# Memory\n\n- hand-written rule: ship small changes\n"
 
 

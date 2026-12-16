@@ -122,7 +122,7 @@ def _seed_prompt_notes(vault: Vault) -> None:
         HeartbeatEvent(),
         ScheduledTaskEvent(job_id="daily", prompt="daily brief"),
         McpNotificationEvent(source="calendar", event_name="changed", summary="new event"),
-        WorkerCompletedEvent(task_id="lookup", kind="research", status="completed", summary="found"),
+        WorkerCompletedEvent(task_id="lookup", kind="general", status="completed", summary="found"),
     ],
 )
 async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_path: Path, bus: EventBus, event) -> None:
@@ -249,7 +249,7 @@ async def test_handle_event_dispatches_by_type(tmp_path: Path, bus: EventBus) ->
     assert gate.resolved == [("r-1", True)]
     assert len(llm.calls) == 1
 
-    worker_event = WorkerCompletedEvent(task_id="t-1", kind="bash", status="completed", summary="ok")
+    worker_event = WorkerCompletedEvent(task_id="t-1", kind="general", status="completed", summary="ok")
     assert await session.handle_event(worker_event) == "worker reply"
     assert worker_event.model_dump_json(exclude={"event_id", "created_at"}) in llm.calls[-1][-1]["content"]
 

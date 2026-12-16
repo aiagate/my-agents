@@ -486,23 +486,13 @@
               {/each}
             </div>
           {/if}
-        {:else if message.role === "reasoning"}
-          {@const text = renderMessageText(message.content)}
-          {#if text.trim()}
-            <div class="tool-card">
-              <details class="tool-details" style="margin-top: 0">
-                <summary>思考プロセス</summary>
-                <pre class="tool-pre">{text}</pre>
-              </details>
-            </div>
-          {/if}
         {/if}
       {/each}
     {/if}
     {#each approvals as request (request.id)}
       <div class="approval-card">
         <div class="approval-label">
-          承認リクエスト {request.metadata?.taskId === "foreground" ? "" : request.metadata?.taskId}
+          承認リクエスト {session.activeTurnId && request.metadata?.taskId === session.activeTurnId ? "" : request.metadata?.taskId}
         </div>
         <div class="approval-action">{request.message}</div>
         {#if request.metadata?.detail}<pre class="tool-pre">{request.metadata.detail}</pre>{/if}

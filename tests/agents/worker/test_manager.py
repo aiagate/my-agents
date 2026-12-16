@@ -90,7 +90,6 @@ async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: Event
 
         assert done.status == "completed"
         assert done.result_summary == "worker done"
-        assert done.inbox_path == ""
         assert not (tmp_path / "workspace" / "00_inbox").exists()
 
         event = await asyncio.wait_for(bus.next_event(), timeout=2)

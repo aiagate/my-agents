@@ -100,7 +100,7 @@
   }
 
   async function register(device: PushSubscription) {
-    preferences = await (await request("subscriptions?settings=true", device)).json();
+    preferences = await (await request("subscriptions", device)).json();
     subscription = device;
   }
 

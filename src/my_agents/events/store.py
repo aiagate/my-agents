@@ -89,7 +89,7 @@ class EventBus:
                     # successful periodic check would grow the event table without retaining
                     # chat history; failures stay recorded for the error notification path.
                     self._conn.execute(
-                        "DELETE FROM events WHERE event_id=? AND event_type IN ('heartbeat','heartbeat_alert')",
+                        "DELETE FROM events WHERE event_id=? AND event_type='heartbeat'",
                         (event_id,),
                     )
                 self._enqueued_ids.discard(event_id)

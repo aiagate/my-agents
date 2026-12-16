@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from my_agents.events import EventBus, ScheduledTaskEvent
-from my_agents.scheduling import AgentScheduler
-from my_agents.sessions.scheduler import _fire as fire
+from my_agents.scheduling import DEFAULT_JOBSTORE, AgentScheduler
+from my_agents.scheduling import _fire as fire
 
 
 @pytest.fixture
@@ -146,9 +146,9 @@ async def test_cron_job_rejects_invalid_arguments(scheduler: AgentScheduler) -> 
 @pytest.mark.anyio
 async def test_fire_skips_missing_service_and_callback(scheduler: AgentScheduler) -> None:
     # A job can fire after a restart, before its service or callback is back.
-    await fire("unregistered", "job", "prompt", {}, True)
-    await fire("unregistered", "job", "prompt", {}, False)
-    await fire(scheduler._key, "missing-callback", "prompt", {}, True)
+    await fire("unregistered", "job", "prompt", {}, True, DEFAULT_JOBSTORE)
+    await fire("unregistered", "job", "prompt", {}, False, DEFAULT_JOBSTORE)
+    await fire(scheduler._key, "missing-callback", "prompt", {}, True, DEFAULT_JOBSTORE)
 
     assert [job.id for job in scheduler.list_jobs()] == []
 
@@ -161,8 +161,6 @@ async def test_restart_keeps_user_jobs_while_builtins_are_transient(tmp_path: Pa
     try:
         # The user owns these ids in the persistent store.
         first.add_cron_job("daily_consolidation", hour=1, prompt="mine")
-        # Simulate a row serialized before Scheduling moved out of sessions.
-        first.list_jobs()[0].modify(func="my_agents.sessions.scheduler:_fire")
         first.add_interval_job("heartbeat", seconds=120, prompt="mine")
     finally:
         first.stop()
@@ -188,35 +186,20 @@ async def test_restart_keeps_user_jobs_while_builtins_are_transient(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_legacy_persisted_harness_jobs_are_dropped_and_never_refire(tmp_path: Path, bus: EventBus) -> None:
+async def test_callbacks_are_scoped_by_jobstore(tmp_path: Path, bus: EventBus) -> None:
     db_path = tmp_path / "scheduler.db"
-    old_calls: list[str] = []
+    calls: list[str] = []
     first = AgentScheduler(bus.publish, db_path=db_path)
     first.start()
     try:
-        # Older versions persisted harness callbacks in the user store.
-        first.add_interval_job("heartbeat", seconds=60, callback=lambda: old_calls.append("old"))
-        legacy = first.list_jobs()[0]
-        legacy.modify(args=legacy.args[:5])
-        first.add_interval_job("custom", seconds=120, callback=lambda: None)
-        first.add_cron_job("daily_consolidation", hour=3, prompt="old prompt")
+        first.add_interval_job("heartbeat", seconds=120, prompt="mine")
+        first.add_interval_job("heartbeat", seconds=60, callback=lambda: calls.append("builtin"), builtin=True)
+
+        assert {job.id for job in first.list_jobs(builtin=False)} == {"heartbeat"}
+
+        await fire(first._key, "heartbeat", "", {}, True, DEFAULT_JOBSTORE)
+        assert calls == []
+        await fire(first._key, "heartbeat", "", {}, True, "builtin")
+        assert calls == ["builtin"]
     finally:
         first.stop()
-
-    new_calls: list[str] = []
-    second = AgentScheduler(bus.publish, db_path=db_path)
-    second.start()
-    try:
-        second.add_interval_job("heartbeat", seconds=60, callback=lambda: new_calls.append("new"), builtin=True)
-
-        # The legacy callback row is gone; the prompt-based user row survives.
-        assert {job.id for job in second.list_jobs(builtin=False)} == {"daily_consolidation", "custom"}
-
-        # A default-store fire cannot reach the built-in callback, so it cannot
-        # double-fire next to the memory-store job.
-        await fire(second._key, "heartbeat", "", {}, True)
-        assert new_calls == [] and old_calls == []
-        await fire(second._key, "heartbeat", "", {}, True, "builtin")
-        assert new_calls == ["new"]
-    finally:
-        second.stop()

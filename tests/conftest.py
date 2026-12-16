@@ -41,6 +41,5 @@ def tmp_vault(tmp_path: Path) -> Path:
 @pytest.fixture
 async def store(tmp_path: Path) -> AsyncIterator[SQLiteJobStore]:
     instance = SQLiteJobStore(tmp_path / "bus.db")
-    await instance.start()
     yield instance
     await instance.close()

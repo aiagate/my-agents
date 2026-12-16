@@ -252,7 +252,6 @@ async def test_worker_and_completion_turn_share_anonymous_ids(tmp_path: Path, ti
     bus = EventBus(tmp_path / "app.db")
     store = SQLiteJobStore(tmp_path / "app.db")
     await bus.start()
-    await store.start()
     worker_model = TimedScriptedModel([(0.05, reply("SECRET_WORKER_OUTPUT", ()))])
     manager = BackgroundWorkerManager(bus.publish, harness, worker_model, jobs=store)
     parent_model = TimedScriptedModel(
@@ -343,7 +342,6 @@ async def test_worker_resume_is_marked(tmp_path: Path, timing_logs: list[str]) -
     settings = _settings(tmp_path)
     harness = AgentHarness(settings, FakeSandbox())
     store = SQLiteJobStore(tmp_path / "app.db")
-    await store.start()
     bus = EventBus(tmp_path / "app.db")
     await bus.start()
     manager = BackgroundWorkerManager(bus.publish, harness, TimedScriptedModel([(0.02, reply("ok", ()))]), jobs=store)
@@ -455,7 +453,6 @@ async def test_tokens_are_recorded_and_non_streaming_has_no_first_chunk_time(
     harness = AgentHarness(settings, FakeSandbox())
     store = SQLiteJobStore(tmp_path / "app.db")
     bus = EventBus(tmp_path / "app.db")
-    await store.start()
     await bus.start()
     response = ModelResponse(
         parts=[TextPart("SECRET_WORKER_OUTPUT")],

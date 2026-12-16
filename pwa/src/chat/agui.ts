@@ -109,7 +109,8 @@ export function subscribeSession(url: string, agent: ServerHistoryHttpAgent, han
             handlers.state(state);
             // iOS can leave a suspended POST reader open even after the turn
             // has finished. Only detach that reader, never repeat the POST.
-            const paused = state.interrupts.some((item) => item.metadata?.taskId === "foreground");
+            const paused = state.activeTurnId != null
+              && state.interrupts.some((item) => item.metadata?.taskId === state.activeTurnId);
             if (run === "recovering" && (!state.activeTurnId || paused)) {
               run = "receiving";
               agent.abortRun();

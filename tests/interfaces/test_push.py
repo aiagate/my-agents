@@ -10,6 +10,8 @@ from py_vapid import Vapid
 from my_agents.config import Settings
 from my_agents.main import create_app
 
+_DEFAULT_PREFERENCES = {"muted": [], "display": {"hide_visible": True, "preview": False}}
+
 
 @pytest.fixture
 def settings(tmp_path):
@@ -36,7 +38,7 @@ def test_subscription_and_encrypted_push(settings, subject):
     with TestClient(create_app(settings)) as client:
         sub = device(client)
         for _ in range(2):
-            assert client.post("/api/push/subscriptions", json=sub).json() == []
+            assert client.post("/api/push/subscriptions", json=sub).json() == _DEFAULT_PREFERENCES
     settings.push_subject = subject
     with TestClient(create_app(settings)) as client, patch("requests.Session.post") as post:
         assert device(client) == sub
@@ -120,7 +122,7 @@ async def test_approval_and_worker_notifications_exclude_content(settings):
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         state = app.state
         with patch("my_agents.interfaces.push.Push.notify") as notify:
-            job = await state.workers.jobs.create_job("job", "research", {"prompt": "private"})
+            job = await state.workers.jobs.create_job("job", "general", {"prompt": "private"})
             state.workers.on_status(job, "running")
             notify.assert_not_called()
             state.workers.on_status(job, "completed")
@@ -137,29 +139,27 @@ async def test_approval_and_worker_notifications_exclude_content(settings):
 
 
 @pytest.mark.anyio
-async def test_preferences_per_device_survive_upgrade_and_registration(settings):
-    import sqlite3
-    from contextlib import closing
-
+async def test_preferences_per_device_survive_registration(settings):
     from my_agents.interfaces.push import Push
 
-    with closing(sqlite3.connect(settings.db_path)) as db, db:
-        db.execute("CREATE TABLE push_devices (endpoint TEXT PRIMARY KEY, subscription TEXT NOT NULL)")
-        db.execute("INSERT INTO push_devices VALUES ('legacy', '{}')")
-
     push = Push(settings.db_path, settings.push_subject)
-    with closing(sqlite3.connect(settings.db_path)) as db, db:
-        assert db.execute("SELECT muted FROM push_devices").fetchone() == ("[]",)
-        db.execute("DELETE FROM push_devices")
     with TestClient(create_app(settings)) as client:
         sub = device(client)
         other = {**sub, "endpoint": sub["endpoint"] + "2"}
         for device_info in (sub, other):
-            assert client.post("/api/push/subscriptions", json=device_info).json() == []
+            assert client.post("/api/push/subscriptions", json=device_info).json() == _DEFAULT_PREFERENCES
         muted = ["completed", "failed"]
-        assert client.put("/api/push/preferences", json={"sub": sub, "muted": muted}).status_code == 204
-        assert client.post("/api/push/subscriptions", json=sub).json() == muted
-        assert client.put("/api/push/preferences", json={"sub": sub, "muted": ["unknown"]}).status_code == 422
+        display = {"hide_visible": True, "preview": False}
+        assert (
+            client.put("/api/push/preferences", json={"sub": sub, "muted": muted, "display": display}).status_code
+            == 204
+        )
+        assert client.post("/api/push/subscriptions", json=sub).json() == {"muted": muted, "display": display}
+        assert (
+            client.put("/api/push/preferences", json={"sub": sub, "muted": ["unknown"], "display": display}).status_code
+            == 422
+        )
+        assert client.put("/api/push/preferences", json={"sub": sub, "muted": muted}).status_code == 422
         with patch("my_agents.interfaces.push.webpush") as send:
             for kind, body in (
                 ("approval", "承認が必要です"),
@@ -171,7 +171,10 @@ async def test_preferences_per_device_survive_upgrade_and_registration(settings)
                 assert {call.kwargs["subscription_info"]["endpoint"] for call in send.call_args_list} == expected
                 assert json.loads(send.call_args.kwargs["data"]) == {"body": body, "tag": "id"}
                 send.reset_mock()
-            assert client.put("/api/push/preferences", json={"sub": sub, "muted": []}).status_code == 204
+            assert (
+                client.put("/api/push/preferences", json={"sub": sub, "muted": [], "display": display}).status_code
+                == 204
+            )
             await push.broadcast("completed", "id")
             assert send.call_count == 2
 
@@ -192,7 +195,7 @@ async def test_turn_notifications_by_source_and_outcome(settings):
         scheduled = ScheduledTaskEvent(job_id="daily", prompt="remind")
         heartbeat = HeartbeatEvent()
         mcp = McpNotificationEvent(source="fs", event_name="update", summary="updated")
-        worker = WorkerCompletedEvent(task_id="job", kind="research", status="completed", summary="done")
+        worker = WorkerCompletedEvent(task_id="job", kind="general", status="completed", summary="done")
         with patch("my_agents.interfaces.push.Push.notify") as notify:
             await session.run_turn("hi", turn_id="chat")
             for event in (scheduled, heartbeat, mcp, worker):
@@ -226,8 +229,8 @@ async def test_visibility_and_previews_are_device_specific(settings):
     with TestClient(app) as client, patch.object(push, "send") as send:
         sub = device(client)
         other = {**sub, "endpoint": sub["endpoint"] + "2"}
-        url = "/api/push/subscriptions?settings=true"
-        assert client.post(url, json=sub).json() == {"muted": [], "display": {"hide_visible": True, "preview": False}}
+        url = "/api/push/subscriptions"
+        assert client.post(url, json=sub).json() == _DEFAULT_PREFERENCES
         client.post(url, json=other)
         prefs = {"sub": other, "muted": ["error"], "display": {"hide_visible": False, "preview": True}}
         assert client.put("/api/push/preferences", json=prefs).status_code == 204

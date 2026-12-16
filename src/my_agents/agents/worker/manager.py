@@ -72,7 +72,6 @@ class BackgroundWorkerManager:
                 _LOG.exception("worker status observer failed")
 
     async def start(self) -> None:
-        await self.jobs.start()
         for event in self.jobs.unpublished():
             await self._finish(event)
         for status in ("running", "queued"):

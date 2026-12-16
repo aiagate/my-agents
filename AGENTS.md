@@ -10,7 +10,7 @@
 - `agents/` は対話と履歴（`conversation/`）、ワーカー（`worker/`）、共通の実行処理とプロンプト（`harness/`）を扱う。
 - `interfaces/` は HTTP API、AG-UI、MCP、プッシュ通知を扱う。
 - `events/` はイベント定義（`models.py`）、キューと永続化（`store.py`）、配信（`consumer.py`）を扱う。
-- `scheduling.py` はスケジュールとハートビートを扱う。`sessions/scheduler.py` は保存済みジョブが参照する旧パス。
+- `scheduling.py` はスケジュールとハートビートを扱う。
 - `execution/` は承認、CUA、Bash 実行を扱う。`sandbox/` の実行環境選択は `bash.py`、コンテナは `container.py`、子プロセス管理は `process.py`。
 - `memory/` は Vault と日次集約を扱う。書き込み権限を変更するときは `memory/policy.py` と `execution/sandbox/` のマウント設定・書き戻し処理（`staging.py`）を確認する。
 
@@ -54,6 +54,7 @@
      - `DEV_NO_EXTERNAL_ACCOUNTS`: 外部アカウントを使わない前提。`DEV_DISPOSABLE` と両方真のときだけ CUA の確認を省略する。
      - `DEV_ALLOW_INSECURE_HOST_ORIGIN`: 開発時に HTTP と WebSocket の Host/Origin 検査を無効化する。
      - `DEV_DUMMY_VAULT`: リポジトリ内のダミー Vault を許可する（テスト用）。
+7. **後方互換のための古い実装を残さない:** 旧DBスキーマ・旧API別名・旧イベント名・旧パスなどの互換処理は残さない。
 
 ## 起動・再起動
 - 起動・再起動を依頼されたら `.agents/skills/let-me-run/SKILL.md` を参照する。`uv run --env-file .env python -m my_agents.main` を使い、前回コマンドで個別に指定した公開ホスト、サンドボックス、イメージも引き継ぐ。HTTP 応答と LLM 設定・Bash 実行は別々に確認する。

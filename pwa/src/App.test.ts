@@ -67,6 +67,28 @@ it("refreshes on return, ignores old snapshots, and stops only the server turn s
   expect(button("停止")).toBeUndefined();
 });
 
+it("labels worker approvals but not approvals for the active turn", () => {
+  const { source, target } = render();
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "STATE_SNAPSHOT",
+      snapshot: {
+        busy: true,
+        activeTurnId: "turn-1",
+        lastOutcome: null,
+        interrupts: [
+          { id: "main", reason: "approval", message: "main action", metadata: { taskId: "turn-1" } },
+          { id: "worker", reason: "approval", message: "worker action", metadata: { taskId: "worker-1" } },
+        ],
+        subagents: [],
+      },
+    }),
+  });
+  flushSync();
+  expect([...target.querySelectorAll(".approval-label")].map((el) => el.textContent?.replace(/\s+/g, " ").trim()))
+    .toEqual(["承認リクエスト", "承認リクエスト worker-1"]);
+});
+
 it("keeps multiline drafts editable during a turn and offline without sending on IME confirmation or reconnection", () => {
   sessionStorage.setItem("my-agents.draft", "前の下書き");
   const { fetch, editor, button, source } = render();

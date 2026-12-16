@@ -160,6 +160,42 @@ describe("shared session", () => {
     expect(sources.every((source) => source.close.mock.calls.length === 1)).toBe(true);
   });
 
+  it("treats only approvals for the active turn as a foreground pause", () => {
+    const sources: FakeSource[] = [];
+    class FakeSource {
+      static CLOSED = 2;
+      readyState = 1;
+      constructor(readonly url: string) { sources.push(this); }
+      onmessage?: (event: { data: string }) => void;
+      onerror?: () => void;
+      close = vi.fn();
+      send(event: object) { this.onmessage?.({ data: JSON.stringify(event) }); }
+    }
+    vi.stubGlobal("EventSource", FakeSource);
+    const aborted = (taskId: string) => {
+      sources.length = 0;
+      const agent = new ServerHistoryHttpAgent({ url: "/ag-ui", threadId: THREAD_ID });
+      const live = subscribeSession("/ag-ui", agent, { state: vi.fn(), connected: vi.fn(), error: vi.fn() });
+      live.begin();
+      live.accepted();
+      live.reconnect();
+      sources.at(-1)!.send({
+        type: "STATE_SNAPSHOT",
+        snapshot: {
+          busy: true,
+          activeTurnId: "turn-1",
+          interrupts: [{ id: "request", reason: "approval", metadata: { taskId } }],
+          subagents: [],
+        },
+      });
+      const result = agent.abortController.signal.aborted;
+      live.close();
+      return result;
+    };
+    expect(aborted("turn-1")).toBe(true);
+    expect(aborted("worker-1")).toBe(false);
+  });
+
   it.each([true, false])("resumes an interrupted tool without replaying input (%s)", async (approved) => {
     const sent: RunAgentInput[] = [];
     const agent = new ServerHistoryHttpAgent({

@@ -34,7 +34,7 @@ def is_builtin_job(job: Job) -> bool:
     return getattr(job, "_jobstore_alias", DEFAULT_JOBSTORE) == BUILTIN_JOBSTORE
 
 
-async def _fire(key, job_id, prompt, payload, use_callback, jobstore=DEFAULT_JOBSTORE):
+async def _fire(key, job_id, prompt, payload, use_callback, jobstore):
     # A job can outlive the service that scheduled it (process restart or a
     # second worker), so a missing registry entry only skips this run.
     service = _services.get(key)
@@ -42,8 +42,8 @@ async def _fire(key, job_id, prompt, payload, use_callback, jobstore=DEFAULT_JOB
         _LOG.warning("scheduler %s is not running; skipping job %s", key, job_id)
         return
     if use_callback:
-        # Callbacks are scoped by store so a legacy persisted harness row in the
-        # default store cannot fire the built-in callback a second time.
+        # Callbacks are scoped by store so a default-store job cannot fire the
+        # built-in callback a second time.
         callback = service._callbacks.get((jobstore, job_id))
         if callback is None:
             _LOG.warning("no callback registered for %s job %s; skipping run", jobstore, job_id)
@@ -93,19 +93,6 @@ class AgentScheduler:
             raise RuntimeError("scheduler database already in use")
         self._scheduler.start()
         _services[self._key] = self
-        self._drop_legacy_builtin_jobs()
-
-    def _drop_legacy_builtin_jobs(self) -> None:
-        # Older versions persisted harness jobs in the default store. They can no
-        # longer fire (callbacks are store-scoped) and would shadow a user job
-        # listed under the same id, so drop them. User jobs never use callbacks.
-        for job in self._scheduler.get_jobs(DEFAULT_JOBSTORE):
-            if (
-                job.id in {"heartbeat", "daily_consolidation"}
-                and job.func is _fire
-                and job.args == (self._key, job.id, "", {}, True)
-            ):
-                job.remove()
 
     def stop(self) -> None:
         if self._scheduler.running:

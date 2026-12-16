@@ -13,12 +13,10 @@ from pathlib import Path
 
 from .policy import (
     ARCHIVE_DIR,
-    HANDOFF_DIR,
     INBOX_DIR,
     LAYOUT_DIRS,
     MEMORY_DIR,
     MEMORY_INDEX_NAME,
-    MEMORY_SUBDIRS,
     VaultRole,
 )
 
@@ -39,12 +37,10 @@ _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 __all__ = [
     "ARCHIVE_DIR",
-    "HANDOFF_DIR",
     "INBOX_DIR",
     "LAYOUT_DIRS",
     "MEMORY_DIR",
     "MEMORY_INDEX_NAME",
-    "MEMORY_SUBDIRS",
     "Vault",
     "VaultRole",
     "prompt_note_names",

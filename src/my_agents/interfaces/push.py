@@ -100,13 +100,10 @@ class Push:
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
-                "CREATE TABLE IF NOT EXISTS push_devices (endpoint TEXT PRIMARY KEY, subscription TEXT NOT NULL)"
+                "CREATE TABLE IF NOT EXISTS push_devices ("
+                "endpoint TEXT PRIMARY KEY, subscription TEXT NOT NULL, "
+                "display TEXT NOT NULL DEFAULT '{}', muted TEXT NOT NULL DEFAULT '[]')"
             )
-            columns = {row[1] for row in db.execute("PRAGMA table_info(push_devices)")}
-            if "display" not in columns:
-                db.execute("ALTER TABLE push_devices ADD COLUMN display TEXT NOT NULL DEFAULT '{}'")
-            if "muted" not in columns:
-                db.execute("ALTER TABLE push_devices ADD COLUMN muted TEXT NOT NULL DEFAULT '[]'")
             db.execute("CREATE TABLE IF NOT EXISTS push_key (id INTEGER PRIMARY KEY, secret BLOB NOT NULL)")
             key = ec.generate_private_key(ec.SECP256R1())
             secret = key.private_numbers().private_value.to_bytes(32)
@@ -192,17 +189,14 @@ class Push:
             return {"key": self.public_key}
 
         @router.post("/subscriptions")
-        def subscribe(sub: Subscription, settings: bool = False):
+        def subscribe(sub: Subscription):
             with closing(sqlite3.connect(self.path)) as db, db:
                 row = db.execute(
                     "INSERT INTO push_devices (endpoint, subscription) VALUES (?, ?) "
                     "ON CONFLICT(endpoint) DO UPDATE SET subscription=excluded.subscription RETURNING muted, display",
                     (sub.endpoint, sub.model_dump_json()),
                 ).fetchone()
-                muted = json.loads(row[0])
-                if settings:
-                    return {"muted": muted, "display": DisplayOptions.model_validate_json(row[1])}
-                return muted
+                return {"muted": json.loads(row[0]), "display": DisplayOptions.model_validate_json(row[1])}
 
         @router.post("/visibility", status_code=204)
         async def visibility(sub: Subscription, tab: str = Body(), visible: bool = Body()):
@@ -216,11 +210,11 @@ class Push:
                 self.visible.pop(key, None)
 
         @router.put("/preferences", status_code=204)
-        def preferences(sub: Subscription, muted: list[PushKind], display: DisplayOptions | None = None):
+        def preferences(sub: Subscription, muted: list[PushKind], display: DisplayOptions):
             with closing(sqlite3.connect(self.path)) as db, db:
                 result = db.execute(
-                    "UPDATE push_devices SET muted=?, display=COALESCE(?, display) WHERE subscription=?",
-                    (json.dumps(muted), display.model_dump_json() if display else None, sub.model_dump_json()),
+                    "UPDATE push_devices SET muted=?, display=? WHERE subscription=?",
+                    (json.dumps(muted), display.model_dump_json(), sub.model_dump_json()),
                 )
                 if not result.rowcount:
                     raise HTTPException(404, "Device not registered")

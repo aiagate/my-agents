@@ -88,7 +88,7 @@ def register_api(
             )
         try:
             job = await workers.submit(
-                "general" if kind in ("bash", "research") else kind,
+                kind,
                 prompt,
                 task_id=payload.get("task_id"),
                 metadata=metadata if isinstance(metadata, dict) else None,
@@ -148,7 +148,6 @@ def register_api(
 
     # A job ID can contain "/" or be a dot segment, neither of which survives URL path handling.
     @app.delete("/api/schedules")
-    @app.delete("/api/schedules/{job_id}")
     async def delete_schedule(job_id: str) -> Any:
         if scheduler is None:
             return JSONResponse(
@@ -166,7 +165,6 @@ def register_api(
         return {"job_id": job_id, "removed": True}
 
     @app.post("/api/mcp/webhook")
-    @app.post("/mcp/events", include_in_schema=False)
     async def receive_mcp_webhook(request: Request) -> Any:
         raw_body = await request.body()
         # Signature verification is opt-in: only when a secret is configured.

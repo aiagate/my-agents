@@ -120,11 +120,6 @@ def _text_digest(text: str) -> str:
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
 
 
-def _body_digest(body: str) -> str:
-    normalized = "\n".join(line.rstrip() for line in body.splitlines()).strip()
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
 def _render(note_id: str, note_type: str, area: str, created: str, source: str, digest: str, body: str) -> str:
     front_matter = {
         "id": note_id,
@@ -191,17 +186,10 @@ class DailyConsolidation:
         # A source may be ingested more than once (edited note, new content), so
         # duplicate detection needs the content, not only the file name.
         ingested_text: dict[str, set[str]] = {}
-        ingested_body: dict[str, set[str]] = {}
-        for _, data, body in memory:
+        for _, data, _ in memory:
             source = _text(data, "source")
-            if not source:
-                continue
-            stored = _text(data, "source_digest")
-            if stored:
+            if source and (stored := _text(data, "source_digest")):
                 ingested_text.setdefault(source, set()).add(stored)
-            else:
-                # Notes written before digests were recorded dedupe by body.
-                ingested_body.setdefault(source, set()).add(_body_digest(body))
         used = {_text(data, "id") or path.stem for path, data, _ in memory}
         promoted: list[str] = []
         archived: list[str] = []
@@ -217,7 +205,7 @@ class DailyConsolidation:
             source = f"{INBOX_DIR}/{name}"
             digest = _text_digest(text)
             data, body = _split_front_matter(text)
-            if digest in ingested_text.get(source, ()) or _body_digest(body) in ingested_body.get(source, ()):
+            if digest in ingested_text.get(source, ()):
                 archived.append(self._archive(rel_path))
                 skipped.append(name)
                 continue

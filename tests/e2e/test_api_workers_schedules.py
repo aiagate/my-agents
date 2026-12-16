@@ -89,7 +89,7 @@ def test_insecure_host_origin_flag_only_relaxes_that_check(tmp_path: Path) -> No
 
 def test_background_worker_is_submitted_and_listed(client) -> None:
     test_client, _, _ = client
-    response = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "say hello", "task_id": "chosen"})
+    response = test_client.post("/api/jobs", json={"kind": "general", "prompt": "say hello", "task_id": "chosen"})
     assert response.status_code == 202
     job_id = response.json()["job_id"]
 
@@ -105,22 +105,24 @@ def test_background_worker_is_submitted_and_listed(client) -> None:
 
 def test_job_validation_and_lookup(client) -> None:
     test_client, _, _ = client
-    assert test_client.post("/api/jobs", json={"kind": "bash"}).status_code == 400
+    assert test_client.post("/api/jobs", json={"kind": "general"}).status_code == 400
     assert test_client.post("/api/jobs", json={"kind": "nope", "prompt": "x"}).status_code == 400
     assert test_client.get("/api/jobs/missing").status_code == 404
-    invalid = test_client.post("/api/jobs", json={"kind": "research", "prompt": "x", "metadata": {"x": 1}})
+    for legacy in ("bash", "research"):
+        assert test_client.post("/api/jobs", json={"kind": legacy, "prompt": "x"}).status_code == 400
+    invalid = test_client.post("/api/jobs", json={"kind": "general", "prompt": "x", "metadata": {"x": 1}})
     assert invalid.status_code == 400
 
 
 def test_job_timeout_has_no_fixed_ceiling(client) -> None:
     test_client, _, _ = client
     # Any positive integer is accepted: no per-job upper bound.
-    accepted = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "long", "timeout_sec": 86_400 * 30})
+    accepted = test_client.post("/api/jobs", json={"kind": "general", "prompt": "long", "timeout_sec": 86_400 * 30})
     assert accepted.status_code == 202
     assert accepted.json()["payload"]["timeout_sec"] == 86_400 * 30
 
     for bad in (0, -1, True, "60"):
-        rejected = test_client.post("/api/jobs", json={"kind": "bash", "prompt": "x", "timeout_sec": bad})
+        rejected = test_client.post("/api/jobs", json={"kind": "general", "prompt": "x", "timeout_sec": bad})
         assert rejected.status_code == 400
         assert rejected.json()["code"] == "invalid_job"
 
@@ -179,10 +181,10 @@ def test_schedules_register_overwrite_and_delete(client) -> None:
     assert "hour='8'" in schedules["custom"]["trigger"]
     assert schedules["custom"]["builtin"] is False
 
-    removed = test_client.delete("/api/schedules/custom")
+    removed = test_client.delete("/api/schedules", params={"job_id": "custom"})
     assert removed.status_code == 200
     assert removed.json() == {"job_id": "custom", "removed": True}
-    assert test_client.delete("/api/schedules/custom").status_code == 404
+    assert test_client.delete("/api/schedules", params={"job_id": "custom"}).status_code == 404
 
 
 @pytest.mark.parametrize("job_id", ["12/15 朝 ?#%", ".", "..", "heartbeat"])
@@ -225,12 +227,12 @@ def test_schedules_cannot_replace_or_delete_built_in_jobs(client) -> None:
     assert "hour='3'" in user_jobs["daily_consolidation"]["trigger"]
 
     # Deleting by the plain name drops the user job only.
-    assert test_client.delete("/api/schedules/daily_consolidation").json() == {
+    assert test_client.delete("/api/schedules", params={"job_id": "daily_consolidation"}).json() == {
         "job_id": "daily_consolidation",
         "removed": True,
     }
-    assert test_client.delete("/api/schedules/daily_consolidation").status_code == 404
-    assert test_client.delete("/api/schedules/heartbeat").status_code == 200
+    assert test_client.delete("/api/schedules", params={"job_id": "daily_consolidation"}).status_code == 404
+    assert test_client.delete("/api/schedules", params={"job_id": "heartbeat"}).status_code == 200
     remaining = test_client.get("/api/schedules").json()
     assert {job["job_id"] for job in remaining} == {"daily_consolidation", "heartbeat"}
     assert all(job["builtin"] for job in remaining)

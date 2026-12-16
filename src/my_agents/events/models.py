@@ -23,7 +23,6 @@ class WorkerCompletedEvent(_Event):
     kind: str
     status: str
     summary: str
-    inbox_path: str = ""
     denied: bool = False
     event_type: Literal["worker_completed"] = "worker_completed"
 
@@ -33,18 +32,18 @@ class McpNotificationEvent(_Event):
     event_name: str
     summary: str
     payload: dict[str, Any] = Field(default_factory=dict)
-    event_type: Literal["mcp_notification", "mcp_event"] = "mcp_notification"
+    event_type: Literal["mcp_notification"] = "mcp_notification"
 
 
 class ScheduledTaskEvent(_Event):
     job_id: str
     prompt: str
     payload: dict[str, Any] = Field(default_factory=dict)
-    event_type: Literal["scheduled_task", "scheduled_trigger"] = "scheduled_task"
+    event_type: Literal["scheduled_task"] = "scheduled_task"
 
 
 class HeartbeatEvent(_Event):
-    event_type: Literal["heartbeat", "heartbeat_alert"] = "heartbeat"
+    event_type: Literal["heartbeat"] = "heartbeat"
 
 
 class ApprovalRequestEvent(_Event):
@@ -52,13 +51,13 @@ class ApprovalRequestEvent(_Event):
     task_id: str
     action_summary: str
     reason: str = ""
-    event_type: Literal["approval_request", "cua_approval_request"] = "approval_request"
+    event_type: Literal["approval_request"] = "approval_request"
 
 
 class ApprovalResponseEvent(_Event):
     request_id: str
     approved: bool = Field(strict=True)
-    event_type: Literal["approval_response", "cua_approval_response"] = "approval_response"
+    event_type: Literal["approval_response"] = "approval_response"
 
 
 type Event = (

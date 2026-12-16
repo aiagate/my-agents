@@ -25,7 +25,7 @@ from my_agents.events.consumer import EventConsumer
 
 EVENTS: list[Event] = [
     UserMessageEvent(text="hello"),
-    WorkerCompletedEvent(task_id="t1", kind="bash", status="completed", summary="done", inbox_path="inbox.md"),
+    WorkerCompletedEvent(task_id="t1", kind="general", status="completed", summary="done"),
     McpNotificationEvent(source="calendar", event_name="created", summary="new", payload={"id": "a"}),
     ScheduledTaskEvent(job_id="j1", prompt="report", payload={"hour": 3}),
     HeartbeatEvent(),
@@ -60,37 +60,6 @@ def test_deserialize_fills_defaults_and_allows_unknown_fields() -> None:
     assert event.event_id
     assert event.created_at
     assert event.model_extra == {"extra": {"nested": True}}
-
-
-@pytest.mark.parametrize(
-    ("raw_type", "expected"),
-    [
-        ("mcp_event", McpNotificationEvent),
-        ("scheduled_trigger", ScheduledTaskEvent),
-        ("heartbeat_alert", HeartbeatEvent),
-        ("cua_approval_request", ApprovalRequestEvent),
-        ("cua_approval_response", ApprovalResponseEvent),
-    ],
-)
-def test_deserialize_aliases(raw_type: str, expected: type[Event]) -> None:
-    payload = {
-        "event_type": raw_type,
-        "source": "s",
-        "event_name": "e",
-        "summary": "x",
-        "job_id": "j",
-        "prompt": "p",
-        "request_id": "r",
-        "task_id": "t",
-        "action_summary": "a",
-        "approved": True,
-    }
-
-    fields = expected.model_fields
-    event = deserialize_event(json.dumps({key: value for key, value in payload.items() if key in fields}))
-
-    assert isinstance(event, expected)
-    assert event.event_type == raw_type
 
 
 def _status(db_path: Path, event_id: str) -> tuple[str, str | None]:

@@ -33,6 +33,7 @@ it("restores device preferences, saves changes and rolls back a failed update", 
   target.querySelector("button")!.click();
   const checked = () => [...target.querySelectorAll("input")].map(input => input.checked);
   await vi.waitFor(() => expect(checked()).toEqual([true, false, true, true, true, true, true, true, false]));
+  expect(fetch.mock.calls[1][0]).toBe("/api/push/subscriptions");
   expect(JSON.parse(String(visibility.mock.calls[0][0].body))).toMatchObject({ sub, visible: true });
   window.dispatchEvent(new Event("pagehide"));
   expect(JSON.parse(String(visibility.mock.calls[1][0].body))).toMatchObject({ sub, visible: false });
