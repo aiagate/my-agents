@@ -1,7 +1,6 @@
 """Local SearXNG search with page access scoped to one agent run."""
 
 import asyncio
-from collections import OrderedDict
 from typing import Annotated
 from urllib.parse import urljoin
 
@@ -47,13 +46,13 @@ def _failure(message: str) -> str:
 
 def web_tools(port: int) -> FunctionToolset:
     tools = FunctionToolset()
-    returned: OrderedDict[str, None] = OrderedDict()
+    returned: set[str] = set()
 
     @tools.tool_plain
     async def search(
         query: NonEmpty,
         language: str = "ja",
-        limit: Annotated[int, Field(ge=1, le=10)] = 5,
+        limit: Annotated[int, Field(ge=1)] = 5,
         page: Annotated[int, Field(ge=1)] = 1,
     ) -> list[dict[str, str]] | str:
         """Search public keywords only. Returns ranked URLs, titles and snippets."""
@@ -71,11 +70,7 @@ def web_tools(port: int) -> FunctionToolset:
         except (httpx.HTTPError, ValueError):
             return _failure("Search failed. Check the local SearXNG service and JSON format.")
         for hit in hits:
-            url = hit["url"]
-            returned[url] = None
-            returned.move_to_end(url)
-            if len(returned) > 256:
-                returned.popitem(last=False)
+            returned.add(hit["url"])
         return hits
 
     async def fetch(url: str, offset: int, max_chars: int, markdown: bool) -> dict | str:

@@ -234,6 +234,12 @@ class AgUIService:
                         turn.task.result()
                 yield progress("done")
                 yield encode(core.StepFinishedEvent(step_name="foreground"))
+            yield encode(core.RunFinishedEvent(thread_id="main", run_id=run_id, outcome=outcome))
+        except HistoryError as exc:
+            yield encode(core.RunErrorEvent(code=exc.code, message=exc.message))
+        except Exception:
+            yield encode(core.RunErrorEvent(code="turn_failed", message="Foreground turn failed"))
+        finally:
             if turn is not None and turn.done_at is not None:
                 if turn.task.cancelled():
                     delivery_status = "cancelled"
@@ -249,11 +255,5 @@ class AgUIService:
                     actor="delivery",
                     event_type="ag_ui",
                 )
-            yield encode(core.RunFinishedEvent(thread_id="main", run_id=run_id, outcome=outcome))
-        except HistoryError as exc:
-            yield encode(core.RunErrorEvent(code=exc.code, message=exc.message))
-        except Exception:
-            yield encode(core.RunErrorEvent(code="turn_failed", message="Foreground turn failed"))
-        finally:
             if turn is not None and turn.output is output:
                 turn.output = None

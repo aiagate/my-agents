@@ -47,7 +47,7 @@ def setup_local_logging() -> None:
 def now() -> float:
     try:
         return monotonic()
-    except BaseException:
+    except Exception:
         return 0.0
 
 
@@ -59,7 +59,7 @@ def public_id(value: str | None) -> str | None:
         if _SAFE_ID.fullmatch(value):
             return value
         return hashlib.sha256(("my-agents-timing:" + value).encode()).hexdigest()[:16]
-    except BaseException:
+    except Exception:
         return None
 
 
@@ -133,7 +133,7 @@ def record(
             if value is not None:
                 payload[key] = value
         _LOG.info(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-    except BaseException:
+    except Exception:
         pass
 
 
@@ -143,7 +143,7 @@ def mark_failure() -> None:
         span = get_current_span()
         if span.is_recording():
             span.set_status(Status(StatusCode.ERROR))
-    except BaseException:
+    except Exception:
         pass
 
 
@@ -167,7 +167,7 @@ def supplement():
                 if span.is_recording():
                     attribute = "my_agents.timing.error" if failed["model"] else "my_agents.timing.cancelled"
                     span.set_attribute(attribute, True)
-            except BaseException:
+            except Exception:
                 pass
             raise
 
@@ -222,7 +222,7 @@ class _LocalSpanProcessor(SpanProcessor):
             seq = self._seq.get(key, 0) + 1
             self._seq[key] = seq
             return seq
-        except BaseException:
+        except Exception:
             return None
 
     def on_end(self, span: ReadableSpan) -> None:
@@ -277,7 +277,7 @@ class _LocalSpanProcessor(SpanProcessor):
                 seq=self._next_seq(span, operation),
                 **extra,
             )
-        except BaseException:
+        except Exception:
             pass
 
 
@@ -321,7 +321,7 @@ class _Measurement:
                 status=status,
                 **self.fields,
             )
-        except BaseException:
+        except Exception:
             pass
 
 

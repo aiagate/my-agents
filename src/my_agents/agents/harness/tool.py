@@ -5,6 +5,7 @@ from uuid import uuid4
 from pydantic_ai import FunctionToolset, RunContext, ToolReturn
 from pydantic_ai.capabilities import Hooks
 
+from my_agents import timing
 from my_agents.execution import BashExecutor, CuaAction, CuaRunner
 from my_agents.validation import NonEmpty, Timeout
 
@@ -15,7 +16,10 @@ def execution_tools(sandbox: BashExecutor, runner: CuaRunner | None) -> Function
     @tools.tool_plain
     async def execute_bash(command: NonEmpty, timeout_sec: Timeout):
         """Run a shell command in the workspace with a positive timeout in seconds, without an upper limit."""
-        return await sandbox.execute(command, timeout_sec)
+        result = await sandbox.execute(command, timeout_sec)
+        if getattr(result, "timed_out", False):
+            timing.mark_failure()
+        return result
 
     if runner is not None:
 

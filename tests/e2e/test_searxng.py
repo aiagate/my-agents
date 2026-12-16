@@ -69,6 +69,25 @@ async def test_only_returned_urls_in_current_run(web):
 
 
 @pytest.mark.anyio
+async def test_many_results_stay_readable_and_large_limit_is_valid(web):
+    post, _ = web
+    results = [{"url": f"https://example.org/{i}", "title": f"Item {i}"} for i in range(300)]
+    post.return_value = httpx.Response(
+        200,
+        request=httpx.Request("POST", "http://127.0.0.1:8888/search"),
+        json={"results": results},
+    )
+    toolset = web_tools(8888)
+    tools: dict[str, Callable] = {name: tool.function for name, tool in toolset.tools.items()}
+    validated = toolset.tools["search"].function_schema.validator.validate_python({"query": "example", "limit": 300})
+    assert validated["limit"] == 300
+    hits = await tools["search"](**validated)
+    assert len(hits) == 300
+    page = await tools["read_page"]("https://example.org/0")
+    assert "page-ok" in page["text"]
+
+
+@pytest.mark.anyio
 async def test_search_unavailable(web):
     post, download = web
     post.side_effect = httpx.ConnectError("offline")

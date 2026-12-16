@@ -502,6 +502,39 @@ async def test_cancelled_model_request_is_marked_without_tokens(tmp_path: Path, 
     _assert_redacted(timing_logs)
 
 
+@pytest.mark.anyio
+async def test_failed_turn_records_delivery_error(tmp_path: Path, timing_logs: list[str]) -> None:
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        ScriptedModel([RuntimeError("SECRET_PROVIDER_ERROR")]),
+        HistoryStore(tmp_path / "history.json"),
+    )
+    chunks = [chunk async for chunk in AgUIService(session)._stream("run-1", "SECRET_USER")]
+    assert any('"type":"RUN_ERROR"' in chunk for chunk in chunks)
+    deliveries = [entry for entry in _logs(timing_logs) if entry["span"] == "delivery"]
+    assert len(deliveries) == 1
+    assert deliveries[0]["status"] == "error"
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_bash_timeout_marks_tool_error(tmp_path: Path, timing_logs: list[str]) -> None:
+    class TimeoutSandbox(FakeSandbox):
+        async def execute(self, command: str, timeout_sec: int) -> BashResult:
+            return BashResult(stdout="", stderr="", exit_code=124, timed_out=True, duration_ms=1)
+
+    bash = call("c1", "execute_bash", {"command": "sleep 10", "timeout_sec": 1})
+    llm = TimedScriptedModel([(0, reply("", (bash,))), (0, reply("timed out", ()))])
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), TimeoutSandbox()), llm, HistoryStore(tmp_path / "history.json")
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="b" * 32) == "timed out"
+    tool = next(entry for entry in _logs(timing_logs) if entry["span"] == "tool")
+    assert tool["tool"] == "execute_bash"
+    assert tool["status"] == "error"
+    _assert_redacted(timing_logs)
+
+
 def test_otel_instrumentation_is_local_and_content_free() -> None:
     settings = timing.INSTRUMENTATION
     assert settings.include_content is False
