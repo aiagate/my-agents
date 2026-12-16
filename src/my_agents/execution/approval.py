@@ -1,10 +1,9 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from uuid import uuid4
 
 from my_agents import recovery
-from my_agents.events.models import ApprovalRequestEvent, ApprovalResponseEvent
 
 
 @dataclass(frozen=True)
@@ -14,49 +13,49 @@ class ApprovalAction:
     reason: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalRequest:
+    request_id: str
+    task_id: str
+    action_summary: str
+    reason: str = ""
+
+
 class ApprovalGate:
     def __init__(
         self,
-        publish: Callable[[ApprovalRequestEvent | ApprovalResponseEvent], Awaitable[None]],
-        on_request: Callable[[ApprovalRequestEvent], Awaitable[None]] | None = None,
+        on_request: Callable[[ApprovalRequest], Awaitable[None]] | None = None,
     ) -> None:
-        self.publish = publish
         self._on_request = on_request
         self.on_change: Callable[[], None] | None = None
         self._owners: dict[str, recovery.Checkpoint] = {}
-        self._pending: dict[str, tuple[asyncio.Future[bool], ApprovalRequestEvent]] = {}
+        self._pending: dict[str, tuple[asyncio.Future[bool], ApprovalRequest]] = {}
 
-    def pending_requests(self) -> list[ApprovalRequestEvent]:
-        return [event for future, event in self._pending.values() if not future.done()]
+    def pending_requests(self) -> list[ApprovalRequest]:
+        return [request for future, request in self._pending.values() if not future.done()]
 
     async def request(self, action: ApprovalAction) -> bool:
         request_id = uuid4().hex
         future = asyncio.get_running_loop().create_future()
-        event = ApprovalRequestEvent(
+        request = ApprovalRequest(
             request_id=request_id,
             task_id=action.task_id,
             action_summary=action.action_summary,
             reason=action.reason,
         )
         if owner := recovery.current.get():
-            owner.save(approval=event.model_dump())
+            owner.save(approval=asdict(request))
             self._owners[request_id] = owner
-        self._pending[request_id] = (future, event)
+        self._pending[request_id] = (future, request)
         try:
-            await self.publish(event)
             if self._on_request is not None:
-                await self._on_request(event)
+                await self._on_request(request)
             return await future
         finally:
             self._owners.pop(request_id, None)
             self._pending.pop(request_id, None)
             if self.on_change is not None:
                 self.on_change()
-
-    async def respond(self, request_id: str, approved: bool) -> bool:
-        resolved = self.resolve(request_id, approved)
-        await self.publish(ApprovalResponseEvent(request_id=request_id, approved=approved))
-        return resolved
 
     def resolve(self, request_id: str, approved: bool) -> bool:
         entry = self._pending.get(request_id)

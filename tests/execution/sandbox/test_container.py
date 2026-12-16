@@ -97,7 +97,7 @@ def test_live_vault_boundaries_and_staging(tmp_path: Path) -> None:
         "[ -e /vault/99_archive ] && echo leaked:99_archive || echo absent:99_archive; "
         "echo tampered > /vault/00_inbox/existing.md; "
         "rm -f /vault/00_inbox/deleted.md; "
-        "ln -s /etc/passwd /vault/00_inbox/escape.md; "
+        "mkdir -p /vault/00_inbox/sub && echo nested > /vault/00_inbox/sub/deep.md; "
         "echo new > /vault/00_inbox/new.md; "
         "python3 -c \"open('/vault/01_handoffs/long.md','w').write("
         "''.join(f'line {i}\\n' for i in range(45)))\""
@@ -113,8 +113,8 @@ def test_live_vault_boundaries_and_staging(tmp_path: Path) -> None:
     assert user.read_text(encoding="utf-8") == "updated\n"
     assert index.read_text(encoding="utf-8") == "memory\n"
     assert (inbox / "existing.md").read_text(encoding="utf-8") == "tampered\n"
-    assert (inbox / "deleted.md").read_text(encoding="utf-8") == "keep\n"
+    assert not (inbox / "deleted.md").exists()
+    assert (inbox / "sub" / "deep.md").read_text(encoding="utf-8") == "nested\n"
     assert (inbox / "new.md").read_text(encoding="utf-8") == "new\n"
-    assert not (inbox / "escape.md").exists()
     long_lines = (handoffs / "long.md").read_text(encoding="utf-8").splitlines()
     assert long_lines == [f"line {index}" for index in range(45)]

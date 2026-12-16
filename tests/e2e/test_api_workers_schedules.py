@@ -94,7 +94,7 @@ def test_background_worker_is_submitted_and_listed(client) -> None:
     job_id = response.json()["job_id"]
 
     assert job_id == "chosen"
-    assert response.json()["kind"] == "general"
+    assert "kind" not in response.json()
     assert "metadata" not in response.json()["payload"]
     job = _wait_for_job(test_client, job_id)
     assert job["status"] == "completed"

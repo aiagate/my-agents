@@ -348,9 +348,7 @@ async def test_worker_resume_is_marked(tmp_path: Path, timing_logs: list[str]) -
     bus = EventBus(tmp_path / "app.db")
     await bus.start()
     manager = BackgroundWorkerManager(bus.publish, harness, TimedScriptedModel([(0.02, reply("ok", ()))]), jobs=store)
-    job = await store.create_job(
-        "5" * 32, "general", {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running"
-    )
+    job = await store.create_job("5" * 32, {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running")
     try:
         await manager._run(job)
     finally:
@@ -462,9 +460,7 @@ async def test_tokens_are_recorded_and_non_streaming_has_no_first_chunk_time(
         usage=RequestUsage(input_tokens=123, output_tokens=45),
     )
     manager = BackgroundWorkerManager(bus.publish, harness, ScriptedModel([response]), jobs=store)
-    job = await store.create_job(
-        "9" * 32, "general", {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running"
-    )
+    job = await store.create_job("9" * 32, {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running")
     try:
         await manager._run(job)
     finally:

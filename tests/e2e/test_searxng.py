@@ -47,7 +47,7 @@ def plain_tools() -> dict[str, Callable]:
 
 
 @pytest.mark.anyio
-async def test_only_returned_urls_in_current_run(web):
+async def test_search_and_direct_page_fetch_without_prior_search(web):
     post, download = web
     tools = plain_tools()
     assert await tools["search"]("公開 keyword", 5, limit=1) == [
@@ -56,15 +56,21 @@ async def test_only_returned_urls_in_current_run(web):
     post.assert_awaited_once_with(
         "http://127.0.0.1:8888/search", data={"q": "公開 keyword", "language": "ja", "format": "json", "pageno": "1"}
     )
-    for name in ("read_page", "scrape_page"):
-        await tools[name]("https://excluded.example", 5)
-        await plain_tools()[name]("https://example.org", 5)
-    download.assert_not_awaited()
+    direct = await plain_tools()["read_page"]("https://excluded.example", 5)
+    assert "page-ok" in direct["text"]
     result = await tools["scrape_page"]("https://example.org", 5)
     assert "[次へ](https://example.org/next)" in result["markdown"]
     assert "hidden" not in result["markdown"]
-    await tools["read_page"]("https://example.org/next", 5)
-    download.assert_awaited_once_with("https://example.org", max_bytes=4 * 1024 * 1024, max_redirects=5, timeout=5)
+    followed = await tools["read_page"]("https://example.org/next", 5)
+    assert "page-ok" in followed["text"]
+    assert [c.args[0] for c in download.await_args_list] == [
+        "https://excluded.example",
+        "https://example.org",
+        "https://example.org/next",
+    ]
+    assert all(
+        c.kwargs == {"max_bytes": 4 * 1024 * 1024, "max_redirects": 5, "timeout": 5} for c in download.await_args_list
+    )
     download.side_effect = ValueError("private address")
     assert "blocked" in await tools["read_page"]("https://example.org", 5)
 
@@ -108,12 +114,12 @@ async def test_searxng_session_per_turn_and_job(tmp_path, store, web):
         reply("done"),
     ]
     model = ScriptedModel(responses * 2)
-    gate = ApprovalGate(AsyncMock())
+    gate = ApprovalGate()
     session = ForegroundSession(harness, model, HistoryStore(tmp_path / "history.json"), approval_gate=gate)
     assert await session.run_turn("research") == "done"
     publish = AsyncMock()
     manager = BackgroundWorkerManager(publish, harness, model, jobs=store, approval_gate=gate)
-    job = await store.create_job("worker", "general", {"prompt": "research", "timeout_sec": None})
+    job = await store.create_job("worker", {"prompt": "research", "timeout_sec": None})
     await manager._run(job)
     assert publish.await_args_list[0].args[0].summary == "done"
     for index in (0, 3):

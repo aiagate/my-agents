@@ -112,7 +112,7 @@ class BackgroundWorkerManager:
                         and previous.status in ("queued", "running", "completed")
                     ):
                         return previous
-        job = await self.jobs.create_job(task_id or uuid4().hex[:12], "general", payload)
+        job = await self.jobs.create_job(task_id or uuid4().hex[:12], payload)
         self._launch(job)
         return job
 
@@ -215,7 +215,6 @@ class BackgroundWorkerManager:
                 item.mark("failed")
             event = WorkerCompletedEvent(
                 task_id=job.job_id,
-                kind=job.kind,
                 status=status,
                 summary=summary,
                 denied=owner.data.get("denied", False),
@@ -268,7 +267,6 @@ class BackgroundWorkerManager:
             workers.append(
                 {
                     "job_id": job.job_id,
-                    "kind": job.kind,
                     "prompt": job.payload["prompt"],
                     "elapsed_sec": int(monotonic() - active[1]),
                 }

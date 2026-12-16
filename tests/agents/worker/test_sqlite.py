@@ -8,7 +8,7 @@ from my_agents.events import EventBus
 
 @pytest.mark.anyio
 async def test_job_lifecycle(store: SQLiteJobStore) -> None:
-    created = await store.create_job("job-1", "general", {"command": "ls"})
+    created = await store.create_job("job-1", {"command": "ls"})
     assert (created.status, created.payload) == ("queued", {"command": "ls"})
     assert await store.get_job("job-1") == created
 
@@ -29,7 +29,7 @@ async def test_job_lifecycle(store: SQLiteJobStore) -> None:
 
 @pytest.mark.anyio
 async def test_event_restart_does_not_fail_a_running_worker(store: SQLiteJobStore, tmp_path: Path) -> None:
-    await store.create_job("live", "general", status="running")
+    await store.create_job("live", status="running")
     bus = EventBus(tmp_path / "bus.db")
     try:
         await bus.start()

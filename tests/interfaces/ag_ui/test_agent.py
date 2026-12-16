@@ -407,14 +407,17 @@ async def test_subscription_reports_worker_lifecycle_and_result(tmp_path: Path) 
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         stream = app.state.ag_ui.live.subscribe()
         await _next_event(stream, "MESSAGES_SNAPSHOT")
-        job = await app.state.workers.submit("investigate")
+        long_prompt = "調査してほしい内容\nこれは三十六文字を超えるとても長いワーカープロンプトのテストです"
+        job = await app.state.workers.submit(long_prompt)
         events = []
         async for frame in stream:
             events.extend(_events(frame))
             if any(e["type"] == "SUBAGENT_FINISHED" for e in events) and any(e.get("messages") for e in events):
                 break
         started, finished = [event for event in events if event["type"].startswith("SUBAGENT_")]
-        assert started["name"] == "general"
+        assert started["name"] == "調査してほしい内容 これは三十六文字を超えるとても長いワーカープロンプ…"
+        assert "\n" not in started["name"]
+        assert len(started["name"]) == 36
         assert started["subagentRunId"] == finished["subagentRunId"] == job.job_id
         assert "private summary" not in str(events)
         assert "Finished" in str(events)
@@ -546,13 +549,13 @@ async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> N
                 await asyncio.sleep(0.01)
             user_call = llm.respond.await_args_list[0]
             scheduled_call = llm.respond.await_args_list[-2]
-            after_blocked = llm.respond.await_args_list[-1]
+            after_reschedule = llm.respond.await_args_list[-1]
             assert scheduled_call.args[0][0]["content"] == user_call.args[0][0]["content"]
             assert [t.name for t in scheduled_call.kwargs["tools"]] == [t.name for t in user_call.kwargs["tools"]]
             assert prompt in scheduled_call.args[0][-1]["content"]
             assert "scheduled task" in scheduled_call.args[0][-1]["content"]
-            assert "Unavailable during background events" in after_blocked.args[0][-1]["content"]
-            assert all(j["builtin"] for j in (await client.get("/api/schedules")).json())
+            assert json.loads(after_reschedule.args[0][-1]["content"])["created"] is True
+            assert [j["job_id"] for j in (await client.get("/api/schedules")).json() if not j["builtin"]] == ["dup"]
 
 
 @pytest.mark.parametrize(

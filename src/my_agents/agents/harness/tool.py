@@ -49,7 +49,7 @@ def approval_tools(gate) -> FunctionToolset:
     return tools
 
 
-def approval_hooks(on_response=None, *, denied=False, blocked_tools: frozenset[str] = frozenset(), **hooks) -> Hooks:
+def approval_hooks(on_response=None, *, denied=False, **hooks) -> Hooks:
     """One guard per sequential run, including calls batched before the approval request."""
     outstanding = 0
 
@@ -71,8 +71,6 @@ def approval_hooks(on_response=None, *, denied=False, blocked_tools: frozenset[s
         asking = call.tool_name == "request_approval"
         if denied or (outstanding and not asking):
             return "Skipped: approval not granted"
-        if call.tool_name in blocked_tools:
-            return f"Unavailable during background events: {call.tool_name}"
         result = await handler(args)
         if asking:
             outstanding -= 1

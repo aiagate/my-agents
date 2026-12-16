@@ -9,8 +9,6 @@ from pathlib import Path
 import pytest
 
 from my_agents.events import (
-    ApprovalRequestEvent,
-    ApprovalResponseEvent,
     Event,
     EventBus,
     HeartbeatEvent,
@@ -25,12 +23,10 @@ from my_agents.events.consumer import EventConsumer
 
 EVENTS: list[Event] = [
     UserMessageEvent(text="hello"),
-    WorkerCompletedEvent(task_id="t1", kind="general", status="completed", summary="done"),
+    WorkerCompletedEvent(task_id="t1", status="completed", summary="done"),
     McpNotificationEvent(source="calendar", event_name="created", summary="new", payload={"id": "a"}),
     ScheduledTaskEvent(job_id="j1", prompt="report", payload={"hour": 3}),
     HeartbeatEvent(),
-    ApprovalRequestEvent(request_id="r1", task_id="t1", action_summary="rm", reason="destructive"),
-    ApprovalResponseEvent(request_id="r1", approved=False),
 ]
 
 

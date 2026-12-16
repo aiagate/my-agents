@@ -85,6 +85,7 @@ def test_approval_via_http_api(client) -> None:
 
     assert run.result(timeout=5) is True
     assert test_client.get("/api/approvals").json() == []
+    assert app.state.bus._conn.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
 
 
 def test_approval_cancel_all_denies_pending(client) -> None:

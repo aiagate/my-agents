@@ -1,4 +1,4 @@
-"""Local SearXNG search with page access scoped to one agent run."""
+"""Local SearXNG search and public page fetching."""
 
 import asyncio
 from typing import Annotated
@@ -46,7 +46,6 @@ def _failure(message: str) -> str:
 
 def web_tools(port: int) -> FunctionToolset:
     tools = FunctionToolset()
-    returned: set[str] = set()
 
     @tools.tool_plain
     async def search(
@@ -70,13 +69,9 @@ def web_tools(port: int) -> FunctionToolset:
             ]
         except (httpx.HTTPError, ValueError):
             return _failure("Search failed. Check the local SearXNG service and JSON format.")
-        for hit in hits:
-            returned.add(hit["url"])
         return hits
 
     async def fetch(url: str, timeout_sec: int, offset: int, max_chars: int, markdown: bool) -> dict | str:
-        if url not in returned:
-            return _failure("URL not returned by search in this run. Search again first.")
         try:
             response = await safe_download(url, max_bytes=4 * 1024 * 1024, max_redirects=5, timeout=timeout_sec)
             media_type = response.headers.get("content-type", "").split(";")[0].lower()
@@ -95,14 +90,14 @@ def web_tools(port: int) -> FunctionToolset:
     async def read_page(
         url: str, timeout_sec: Timeout, offset: Annotated[int, Field(ge=0)] = 0, max_chars: PageSize = 4000
     ) -> dict | str:
-        """Read text from a search result in this run with a positive timeout in seconds, without an upper limit."""
+        """Read text from a public URL with a positive timeout in seconds, without an upper limit."""
         return await fetch(url, timeout_sec, offset, max_chars, False)
 
     @tools.tool_plain
     async def scrape_page(
         url: str, timeout_sec: Timeout, offset: Annotated[int, Field(ge=0)] = 0, max_chars: PageSize = 4000
     ) -> dict | str:
-        """Read Markdown with links from a search result in this run.
+        """Read Markdown with links from a public URL.
 
         timeout_sec is a positive number of seconds without an upper limit.
         """

@@ -122,7 +122,7 @@ async def test_approval_and_worker_notifications_exclude_content(settings):
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         state = app.state
         with patch("my_agents.interfaces.push.Push.notify") as notify:
-            job = await state.workers.jobs.create_job("job", "general", {"prompt": "private"})
+            job = await state.workers.jobs.create_job("job", {"prompt": "private"})
             state.workers.on_status(job, "running")
             notify.assert_not_called()
             state.workers.on_status(job, "completed")
@@ -195,7 +195,7 @@ async def test_turn_notifications_by_source_and_outcome(settings):
         scheduled = ScheduledTaskEvent(job_id="daily", prompt="remind")
         heartbeat = HeartbeatEvent()
         mcp = McpNotificationEvent(source="fs", event_name="update", summary="updated")
-        worker = WorkerCompletedEvent(task_id="job", kind="general", status="completed", summary="done")
+        worker = WorkerCompletedEvent(task_id="job", status="completed", summary="done")
         with patch("my_agents.interfaces.push.Push.notify") as notify:
             await session.run_turn("hi", turn_id="chat")
             for event in (scheduled, heartbeat, mcp, worker):

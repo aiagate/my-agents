@@ -9,10 +9,10 @@ from ag_ui import core
 from ag_ui.encoder import EventEncoder
 
 from my_agents.agents.conversation import ForegroundSession, HistoryError
-from my_agents.events.models import ApprovalRequestEvent
+from my_agents.execution.approval import ApprovalRequest
 
 
-def interrupt(event: ApprovalRequestEvent) -> core.Interrupt:
+def interrupt(event: ApprovalRequest) -> core.Interrupt:
     return core.Interrupt(
         id=event.request_id,
         reason="approval",
@@ -43,6 +43,13 @@ def messages(session: ForegroundSession) -> list[dict[str, Any]]:
     return result
 
 
+def worker_label(prompt: str, limit: int = 36) -> str:
+    text = " ".join(prompt.split())
+    if not text:
+        return "ワーカー"
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
 class LiveSession:
     def __init__(self, session: ForegroundSession) -> None:
         self.session = session
@@ -65,10 +72,10 @@ class LiveSession:
             else:
                 queue.put_nowait(event)
 
-    def worker_status(self, job_id: str, kind: str, status: str) -> None:
+    def worker_status(self, job_id: str, name: str, status: str) -> None:
         if status == "running":
-            self.workers[job_id] = kind
-            self.changed(core.SubagentStartedEvent(subagent_run_id=job_id, name=kind))
+            self.workers[job_id] = name
+            self.changed(core.SubagentStartedEvent(subagent_run_id=job_id, name=name))
         elif self.workers.pop(job_id, None) is not None:
             if status == "completed":
                 self.changed(core.SubagentFinishedEvent(subagent_run_id=job_id))

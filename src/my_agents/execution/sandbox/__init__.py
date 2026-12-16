@@ -2,9 +2,10 @@
 
 Only the local adapter runs on the host and is not an isolation boundary. The
 container adapters mount the workspace read-write at ``/workspace`` and expose a
-bounded slice of the vault at ``/vault``: ``00_inbox``, ``01_handoffs`` and
-``USER.md`` are staged and committed back. Non-UTF-8 or unsafe entries are skipped,
-and deletions never propagate. ``10_memory``, ``MEMORY.md`` and ``TOOLS.md`` are read-only.
+bounded slice of the vault at ``/vault``: ``00_inbox`` and ``01_handoffs`` are
+mounted directly read-write, ``USER.md`` is staged and committed back so it
+cannot be deleted and does not share mount permissions with read-only sibling
+files, and ``10_memory``, ``MEMORY.md`` and ``TOOLS.md`` are read-only.
 """
 
 from my_agents.execution.models import BashResult

@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from my_agents import timing
 from my_agents.agents.conversation import ForegroundSession, HistoryError
-from my_agents.events.models import ApprovalRequestEvent
+from my_agents.execution.approval import ApprovalRequest
 
 from .live import LiveSession, interrupt, messages
 from .media import validate_content
@@ -107,7 +107,7 @@ class AgUIService:
         except ValueError:
             return JSONResponse({"code": "invalid_history"}, status_code=500)
 
-    def approval_requested(self, event: ApprovalRequestEvent) -> None:
+    def approval_requested(self, event: ApprovalRequest) -> None:
         self.live.changed()
         turn = self.turns.get(self.session.snapshot().active_turn_id or "")
         if turn is not None and event.task_id == turn.id:

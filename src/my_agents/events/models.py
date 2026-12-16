@@ -20,7 +20,6 @@ class UserMessageEvent(_Event):
 
 class WorkerCompletedEvent(_Event):
     task_id: str
-    kind: str
     status: str
     summary: str
     denied: bool = False
@@ -46,29 +45,7 @@ class HeartbeatEvent(_Event):
     event_type: Literal["heartbeat"] = "heartbeat"
 
 
-class ApprovalRequestEvent(_Event):
-    request_id: str
-    task_id: str
-    action_summary: str
-    reason: str = ""
-    event_type: Literal["approval_request"] = "approval_request"
-
-
-class ApprovalResponseEvent(_Event):
-    request_id: str
-    approved: bool = Field(strict=True)
-    event_type: Literal["approval_response"] = "approval_response"
-
-
-type Event = (
-    UserMessageEvent
-    | WorkerCompletedEvent
-    | McpNotificationEvent
-    | ScheduledTaskEvent
-    | HeartbeatEvent
-    | ApprovalRequestEvent
-    | ApprovalResponseEvent
-)
+type Event = UserMessageEvent | WorkerCompletedEvent | McpNotificationEvent | ScheduledTaskEvent | HeartbeatEvent
 
 _adapter = TypeAdapter(Annotated[Event, Field(discriminator="event_type")])
 

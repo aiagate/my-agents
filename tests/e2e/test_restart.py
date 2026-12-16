@@ -60,7 +60,7 @@ async def test_worker_completed_followup_continues_once(tmp_path):
     sandbox = Sandbox()
     model = pause_after(bash())
     app = app_for(tmp_path, model, sandbox=sandbox)
-    event = WorkerCompletedEvent(task_id="one", kind="general", status="completed", summary="report")
+    event = WorkerCompletedEvent(task_id="one", status="completed", summary="report")
     async with app.router.lifespan_context(app):
         await app.state.bus.publish(event)
         await until(lambda: len(model.calls) == 2)
@@ -187,8 +187,8 @@ async def test_completion_survives_crash_on_either_side_of_publish(tmp_path, pub
     from my_agents.events import EventBus
 
     store = SQLiteJobStore(tmp_path / "db")
-    await store.create_job("job", "general", {"prompt": "work", "timeout_sec": None}, status="running")
-    event = WorkerCompletedEvent(task_id="job", kind="general", status="completed", summary="saved")
+    await store.create_job("job", {"prompt": "work", "timeout_sec": None}, status="running")
+    event = WorkerCompletedEvent(task_id="job", status="completed", summary="saved")
     store.checkpoint("job").save(completion=event.model_dump())
     if published:
         await store.update_job("job", status="completed", result_summary="saved")
@@ -243,7 +243,8 @@ async def test_failed_worker_notifies_chat_before_followup_and_survives_stop(tmp
         assert notice["role"] == "assistant"
         assert job.job_id in notice["content"]
         assert "タイムアウト" in notice["content"]
-        assert "private provider details" not in str(parent.calls)
+        assert "private provider details" not in notice["content"]
+        assert "TimeoutError: private provider details" in parent.calls[0][-1]["content"]
         assert notice["content"] in str(parent.calls[0])
         assert await session.stop_turn(session.snapshot().active_turn_id)
 

@@ -1,24 +1,13 @@
 """Approval gate request lifecycle."""
 
 import asyncio
-from collections.abc import AsyncIterator
-from pathlib import Path
 
 import pytest
 
-from my_agents.events import ApprovalRequestEvent, EventBus
-from my_agents.execution.approval import ApprovalAction, ApprovalGate
+from my_agents.execution.approval import ApprovalAction, ApprovalGate, ApprovalRequest
 
 
-@pytest.fixture
-async def bus(tmp_path: Path) -> AsyncIterator[EventBus]:
-    instance = EventBus(tmp_path / "bus.db")
-    await instance.start()
-    yield instance
-    await instance.close()
-
-
-async def _wait_for_pending(gate: ApprovalGate) -> ApprovalRequestEvent:
+async def _wait_for_pending(gate: ApprovalGate) -> ApprovalRequest:
     for _ in range(200):
         pending = gate.pending_requests()
         if pending:
@@ -29,8 +18,8 @@ async def _wait_for_pending(gate: ApprovalGate) -> ApprovalRequestEvent:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("approved", [True, False])
-async def test_gate_publishes_and_resolves_request(bus: EventBus, approved: bool) -> None:
-    gate = ApprovalGate(bus.publish)
+async def test_gate_tracks_and_resolves_request(approved: bool) -> None:
+    gate = ApprovalGate()
     task = asyncio.create_task(gate.request(ApprovalAction("task-1", "send report", "external effect")))
     request = await _wait_for_pending(gate)
 
@@ -42,8 +31,8 @@ async def test_gate_publishes_and_resolves_request(bus: EventBus, approved: bool
 
 
 @pytest.mark.anyio
-async def test_cancel_all_denies_pending_requests(bus: EventBus) -> None:
-    gate = ApprovalGate(bus.publish)
+async def test_cancel_all_denies_pending_requests() -> None:
+    gate = ApprovalGate()
     task = asyncio.create_task(gate.request(ApprovalAction("task-1", "click")))
     await _wait_for_pending(gate)
 
@@ -53,14 +42,14 @@ async def test_cancel_all_denies_pending_requests(bus: EventBus) -> None:
 
 
 @pytest.mark.anyio
-async def test_on_request_callback_receives_event(bus: EventBus) -> None:
+async def test_on_request_callback_receives_request() -> None:
     received = []
 
-    async def on_request(event):
-        received.append(event)
-        gate.resolve(event.request_id, True)
+    async def on_request(request: ApprovalRequest) -> None:
+        received.append(request)
+        gate.resolve(request.request_id, True)
 
-    gate = ApprovalGate(bus.publish, on_request=on_request)
+    gate = ApprovalGate(on_request=on_request)
     assert await gate.request(ApprovalAction("task-1", "click")) is True
 
     assert len(received) == 1
@@ -68,8 +57,8 @@ async def test_on_request_callback_receives_event(bus: EventBus) -> None:
 
 
 @pytest.mark.anyio
-async def test_cancelled_request_clears_pending(bus: EventBus) -> None:
-    gate = ApprovalGate(bus.publish)
+async def test_cancelled_request_clears_pending() -> None:
+    gate = ApprovalGate()
     task = asyncio.create_task(gate.request(ApprovalAction("task-1", "click")))
     request = await _wait_for_pending(gate)
 

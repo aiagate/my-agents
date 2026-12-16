@@ -144,12 +144,12 @@ async def test_mcp_tools_work_with_approval_hooks(tmp_path: Path) -> None:
     script = write_mcp_server(tmp_path / "mcp-server.py")
     config = _config(tmp_path, {"cua": {"command": sys.executable, "args": [str(script)]}})
     harness = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox())
-    events = []
+    requests = []
 
-    async def publish(event):
-        events.append(event)
+    async def on_request(request):
+        requests.append(request)
 
-    gate = ApprovalGate(publish)
+    gate = ApprovalGate(on_request=on_request)
     llm = ScriptedModel(
         [
             reply("", [call("ask", "request_approval", {"action": "click the button", "detail": "submits form"})]),
@@ -179,7 +179,7 @@ async def test_mcp_tools_work_with_approval_hooks(tmp_path: Path) -> None:
         await approver
 
     assert result.output == "done"
-    assert events
+    assert len(requests) == 1
     assert gate.pending_requests() == []
     assert llm.calls[-1][-1]["content"] == "hello"
 

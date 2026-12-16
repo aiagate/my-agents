@@ -14,12 +14,12 @@ from .jobs import JobRecord, JobStatus
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
-    job_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+    job_id TEXT PRIMARY KEY, status TEXT NOT NULL,
     payload_json TEXT NOT NULL, result_summary TEXT NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 """
-_JOB_COLUMNS = "job_id, kind, status, payload_json, result_summary, created_at, updated_at"
+_JOB_COLUMNS = "job_id, status, payload_json, result_summary, created_at, updated_at"
 
 
 def _utc_now() -> str:
@@ -27,11 +27,11 @@ def _utc_now() -> str:
 
 
 def _job(row: tuple) -> JobRecord:
-    job_id, kind, status, raw, summary, created, updated = row
+    job_id, status, raw, summary, created, updated = row
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("stored job payload is not an object")
-    return JobRecord(job_id, kind, status, payload, summary, created, updated)
+    return JobRecord(job_id, status, payload, summary, created, updated)
 
 
 class SQLiteJobStore:
@@ -53,16 +53,16 @@ class SQLiteJobStore:
         return [WorkerCompletedEvent.model_validate_json(raw) for (raw,) in rows]
 
     async def create_job(
-        self, job_id: str, kind: str, payload: dict[str, Any] | None = None, status: JobStatus = "queued"
+        self, job_id: str, payload: dict[str, Any] | None = None, status: JobStatus = "queued"
     ) -> JobRecord:
         now = _utc_now()
         payload = {} if payload is None else payload
         with self._lock, self._conn:
             self._conn.execute(
-                f"INSERT INTO jobs ({_JOB_COLUMNS}) VALUES (?, ?, ?, ?, '', ?, ?)",
-                (job_id, kind, status, json.dumps(payload, ensure_ascii=False), now, now),
+                f"INSERT INTO jobs ({_JOB_COLUMNS}) VALUES (?, ?, ?, '', ?, ?)",
+                (job_id, status, json.dumps(payload, ensure_ascii=False), now, now),
             )
-        return JobRecord(job_id, kind, status, payload, "", now, now)
+        return JobRecord(job_id, status, payload, "", now, now)
 
     def _get_job(self, job_id: str) -> JobRecord:
         row = self._conn.execute(f"SELECT {_JOB_COLUMNS} FROM jobs WHERE job_id=?", (job_id,)).fetchone()

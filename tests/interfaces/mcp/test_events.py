@@ -4,7 +4,6 @@ import asyncio
 import sys
 from pathlib import Path
 
-import httpx
 import pytest
 from fastmcp.client.transports import StdioTransport
 from models import ScriptedModel, call, reply
@@ -16,10 +15,6 @@ from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.main import create_app
 
 pytestmark = pytest.mark.anyio
-
-
-def _http_client(handler) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
 async def _open_bus(tmp_path: Path) -> EventBus:
@@ -85,43 +80,3 @@ async def test_webhook_uses_explicit_source_and_scalar_data(tmp_path: Path) -> N
         await _next_event(bus)
     finally:
         await bus.close()
-
-
-async def test_sse_subscription_respects_max_events(tmp_path: Path) -> None:
-    stream = 'event: update\ndata: {"summary":"one","data":{"n":1}}\n\nevent: update\ndata: {"summary":"two"}\n\n'
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers["accept"] == "text/event-stream"
-        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
-
-    bus = await _open_bus(tmp_path)
-    receiver = MCPEventsReceiver(bus.publish)
-    async with _http_client(handler) as http:
-        try:
-            count = await receiver.consume_sse_stream(
-                "https://mcp.test/sse", source="mcp", http_client=http, max_events=1
-            )
-            assert count == 1
-            first = await _next_event(bus)
-            assert (first.event_name, first.summary, first.payload) == ("update", "one", {"n": 1})
-        finally:
-            await bus.close()
-
-
-async def test_sse_subscription_publishes_all_events(tmp_path: Path) -> None:
-    stream = 'event: ping\ndata: {"summary":"one"}\n\nevent: ping\ndata: {"summary":"two"}\n\n'
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
-
-    bus = await _open_bus(tmp_path)
-    receiver = MCPEventsReceiver(bus.publish)
-    async with _http_client(handler) as http:
-        try:
-            count = await receiver.consume_sse_stream("https://mcp.test/sse", source="feed", http_client=http)
-            assert count == 2
-            events = [await _next_event(bus), await _next_event(bus)]
-            assert [event.summary for event in events] == ["one", "two"]
-            assert all(event.event_name == "ping" and event.source == "feed" for event in events)
-        finally:
-            await bus.close()

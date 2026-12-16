@@ -27,16 +27,13 @@ from my_agents.agents.worker.jobs import JobRecord
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.agents.worker.sqlite import SQLiteJobStore
 from my_agents.config import Settings, load_settings
-from my_agents.events import (
-    ApprovalRequestEvent,
-    EventBus,
-    HeartbeatEvent,
-)
+from my_agents.events import EventBus, HeartbeatEvent
 from my_agents.events.consumer import EventConsumer
 from my_agents.execution import BashExecutor
-from my_agents.execution.approval import ApprovalGate
+from my_agents.execution.approval import ApprovalGate, ApprovalRequest
 from my_agents.execution.sandbox import create_bash_sandbox
 from my_agents.interfaces.ag_ui import AgUIService
+from my_agents.interfaces.ag_ui.live import worker_label
 from my_agents.interfaces.api import register_api
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.interfaces.push import Push
@@ -120,12 +117,12 @@ def create_app(
 
     push = Push(app_settings.db_path, app_settings.push_subject) if app_settings.push_subject else None
 
-    async def notify_approval(event: ApprovalRequestEvent) -> None:
+    async def notify_approval(event: ApprovalRequest) -> None:
         ag_ui_service.approval_requested(event)
         if push:
             push.notify("approval", event.request_id)
 
-    gate = ApprovalGate(event_bus.publish, on_request=notify_approval)
+    gate = ApprovalGate(on_request=notify_approval)
     harness = AgentHarness(app_settings, bash, vault)
     jobs = SQLiteJobStore(app_settings.db_path)
     workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
@@ -150,7 +147,7 @@ def create_app(
     )
 
     def worker_status(job: JobRecord, status: str) -> None:
-        ag_ui_service.live.worker_status(job.job_id, job.kind, status)
+        ag_ui_service.live.worker_status(job.job_id, worker_label(str(job.payload.get("prompt", ""))), status)
         if push and status in ("completed", "failed"):
             push.notify(status, job.job_id)
         elif push and status == "cancelled" and not ag_ui_service.live.closing:

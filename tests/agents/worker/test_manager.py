@@ -87,7 +87,7 @@ async def _start_manager(
 
 
 @pytest.mark.anyio
-async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+async def test_submit_completes_without_inbox(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
     manager = await _start_manager(tmp_path, bus, store)
     try:
         job = await manager.submit("do work")
@@ -99,7 +99,7 @@ async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: Event
 
         event = await asyncio.wait_for(bus.next_event(), timeout=2)
         assert isinstance(event, WorkerCompletedEvent)
-        assert (event.task_id, event.kind, event.status) == (job.job_id, "general", "completed")
+        assert (event.task_id, event.status) == (job.job_id, "completed")
     finally:
         await manager.stop()
 
@@ -244,14 +244,10 @@ async def test_resuming_dedupe_only_reuses_matching_jobs(tmp_path: Path, bus: Ev
         parent = store.checkpoint("turn:parent")
         parent.save(resuming=True)
         base = {"parent": parent.owner, "timeout_sec": 10}
-        await store.create_job("failed", "general", {**base, "prompt": "work", "dispatch_id": "old"}, status="failed")
-        await store.create_job("done", "general", {**base, "prompt": "same", "dispatch_id": "done"}, status="completed")
-        await store.create_job(
-            "other-timeout", "general", {**base, "prompt": "timeout", "timeout_sec": 20}, status="completed"
-        )
-        await store.create_job(
-            "running", "general", {**base, "prompt": "active", "dispatch_id": "active"}, status="running"
-        )
+        await store.create_job("failed", {**base, "prompt": "work", "dispatch_id": "old"}, status="failed")
+        await store.create_job("done", {**base, "prompt": "same", "dispatch_id": "done"}, status="completed")
+        await store.create_job("other-timeout", {**base, "prompt": "timeout", "timeout_sec": 20}, status="completed")
+        await store.create_job("running", {**base, "prompt": "active", "dispatch_id": "active"}, status="running")
         with parent.activate():
             assert (await manager.submit("active", timeout_sec=10, dispatch_id="different")).job_id == "running"
             assert (await manager.submit("other", timeout_sec=10, dispatch_id="done")).job_id == "done"
@@ -269,8 +265,8 @@ async def test_resuming_dedupe_only_reuses_matching_jobs(tmp_path: Path, bus: Ev
 async def test_restart_finish_notifies_once_and_publishes_pending_completion(
     tmp_path: Path, bus: EventBus, store: SQLiteJobStore, initial: Literal["running", "completed"]
 ) -> None:
-    event = WorkerCompletedEvent(task_id="job", kind="general", status="completed", summary="saved")
-    await store.create_job("job", "general", {"prompt": "work", "timeout_sec": None}, status=initial)
+    event = WorkerCompletedEvent(task_id="job", status="completed", summary="saved")
+    await store.create_job("job", {"prompt": "work", "timeout_sec": None}, status=initial)
     store.checkpoint("job").save(completion=event.model_dump())
     manager = BackgroundWorkerManager(
         bus.publish,
@@ -356,7 +352,7 @@ async def approval_worker(messages, info):
 async def test_parent_can_stop_one_worker_during_approval(
     tmp_path: Path, bus: EventBus, store: SQLiteJobStore, monkeypatch, approved: bool
 ):
-    gate = ApprovalGate(bus.publish)
+    gate = ApprovalGate()
     now = 50.0
     monkeypatch.setattr("my_agents.agents.worker.manager.monotonic", lambda: now)
     manager = await _start_manager(tmp_path, bus, store, llm=FunctionModel(approval_worker), approval_gate=gate)
@@ -367,7 +363,8 @@ async def test_parent_can_stop_one_worker_during_approval(
         now += 2
         running = await manager.running_workers()
         assert {job["job_id"]: job["elapsed_sec"] for job in running} == {first: 5, second: 2}
-        assert all(job["kind"] == "general" for job in running)
+        assert all("kind" not in job for job in running)
+        assert {job["job_id"]: job["prompt"] for job in running} == {first: "first", second: "second"}
         assert (await store.get_job(first)).payload["timeout_sec"] is None
         async with asyncio.timeout(3):
             while len(gate.pending_requests()) < 2:

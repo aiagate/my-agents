@@ -29,8 +29,6 @@ from my_agents.agents.harness.prompt import HEARTBEAT_SILENT, event_instructions
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.events.models import (
-    ApprovalRequestEvent,
-    ApprovalResponseEvent,
     Event,
     HeartbeatEvent,
     McpNotificationEvent,
@@ -39,6 +37,7 @@ from my_agents.events.models import (
     WorkerCompletedEvent,
 )
 from my_agents.events.store import EventBus
+from my_agents.execution.approval import ApprovalRequest
 from my_agents.scheduling import AgentScheduler
 
 from .history import HistoryError, model_history
@@ -57,7 +56,7 @@ def _worker_failure(event: WorkerCompletedEvent) -> str:
         "TimeoutError": "処理がタイムアウトしました。",
         "ModelConnectionError": "モデルに接続できませんでした。",
     }.get(event.summary.partition(":")[0], "")
-    return f"一般サブエージェント{task}の作業が失敗しました。{reason}"
+    return f"サブエージェント{task}の作業が失敗しました。{reason}"
 
 
 class History(Protocol):
@@ -70,7 +69,7 @@ class History(Protocol):
 class ConversationSnapshot:
     busy: bool
     active_turn_id: str | None
-    approvals: tuple[ApprovalRequestEvent, ...]
+    approvals: tuple[ApprovalRequest, ...]
 
 
 class ForegroundSession:
@@ -282,6 +281,8 @@ class ForegroundSession:
             can_dispatch=self.can_dispatch,
         ):
             turn_notes.append(note)
+        if isinstance(event, WorkerCompletedEvent) and event.status == "failed" and event.summary:
+            turn_notes.append(f"Worker failure details (internal; do not expose raw details verbatim): {event.summary}")
         if self.scheduler:
             now = self.scheduler.now()
             turn_notes.append(f"Scheduler time: {now.isoformat()} ({now.tzinfo}).")
@@ -437,8 +438,7 @@ class ForegroundSession:
 
         denied = isinstance(event, WorkerCompletedEvent) and event.denied
         worker_id = timing.public_id(event.task_id) if isinstance(event, WorkerCompletedEvent) else None
-        blocked_tools = frozenset({"schedule_task"}) if proactive and not heartbeat else frozenset()
-        hooks = approval_hooks(response_received, denied=denied, blocked_tools=blocked_tools, process_history=refresh)
+        hooks = approval_hooks(response_received, denied=denied, process_history=refresh)
         try:
             with Agent.parallel_tool_call_execution_mode("sequential"):
                 result = await self.agent.run(
@@ -468,9 +468,6 @@ class ForegroundSession:
 
     async def handle_event(self, event: Event) -> str | None:
         match event:
-            case ApprovalResponseEvent():
-                self.resolve_approval(event.request_id, event.approved)
-                return None
             case UserMessageEvent():
                 return await self.run_turn(event.text, event=event)
             case ScheduledTaskEvent():

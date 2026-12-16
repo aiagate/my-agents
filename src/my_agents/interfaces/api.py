@@ -10,14 +10,13 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from my_agents.agents.worker.manager import BackgroundWorkerManager
-from my_agents.events.models import ApprovalRequestEvent
-from my_agents.execution.approval import ApprovalGate
+from my_agents.execution.approval import ApprovalGate, ApprovalRequest
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation
 from my_agents.scheduling import AgentScheduler, is_builtin_job, schedule_input
 
 
-def _approval_payload(event: ApprovalRequestEvent) -> dict[str, Any]:
+def _approval_payload(event: ApprovalRequest) -> dict[str, Any]:
     return {
         "type": "approval_request",
         "request_id": event.request_id,
@@ -112,7 +111,7 @@ def register_api(
                 {"code": "invalid_approval", "message": "approved must be a boolean"},
                 status_code=400,
             )
-        resolved = await gate.respond(request_id, approved)
+        resolved = gate.resolve(request_id, approved)
         return {"request_id": request_id, "approved": approved, "resolved": resolved}
 
     @app.post("/api/consolidation/run")

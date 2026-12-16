@@ -93,6 +93,29 @@ it("labels worker approvals but not approvals for the active turn", () => {
     .toEqual(["承認リクエスト", "承認リクエスト worker-1"]);
 });
 
+it("displays running subagent prompt summaries", () => {
+  const { source, target } = render();
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "STATE_SNAPSHOT",
+      snapshot: {
+        busy: false,
+        activeTurnId: null,
+        lastOutcome: null,
+        interrupts: [],
+        subagents: [
+          { id: "job-1", name: "競合調査をまとめる" },
+          { id: "job-2", name: "ドキュメントの差分を確認して要約…" },
+        ],
+      },
+    }),
+  });
+  flushSync();
+  expect(target.querySelector(".app > .session-status")?.textContent).toContain(
+    "サブエージェント実行中 · 競合調査をまとめる、ドキュメントの差分を確認して要約…",
+  );
+});
+
 it("collapses tool calls with name and status, revealing args and result on expand", () => {
   const { source, target } = render();
   source().onmessage?.({

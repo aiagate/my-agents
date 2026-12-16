@@ -25,7 +25,6 @@ from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.agents.worker.sqlite import SQLiteJobStore
 from my_agents.config import Settings
 from my_agents.events import (
-    ApprovalResponseEvent,
     EventBus,
     HeartbeatEvent,
     McpNotificationEvent,
@@ -65,15 +64,6 @@ class FakeSandbox:
     async def execute(self, command: str, timeout_sec: int) -> BashResult:
         self.commands.append(command)
         return BashResult(stdout="bash-ok", stderr="", exit_code=0, timed_out=False, duration_ms=1)
-
-
-class FakeGate:
-    def __init__(self) -> None:
-        self.resolved: list[tuple[str, bool]] = []
-
-    def resolve(self, request_id: str, approved: bool) -> bool:
-        self.resolved.append((request_id, approved))
-        return True
 
 
 def _session(
@@ -161,7 +151,7 @@ def _seed_prompt_notes(vault: Vault) -> None:
         HeartbeatEvent(),
         ScheduledTaskEvent(job_id="daily", prompt="daily brief"),
         McpNotificationEvent(source="calendar", event_name="changed", summary="new event"),
-        WorkerCompletedEvent(task_id="lookup", kind="general", status="completed", summary="found"),
+        WorkerCompletedEvent(task_id="lookup", status="completed", summary="found"),
     ],
 )
 async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_path: Path, bus: EventBus, event) -> None:
@@ -279,15 +269,12 @@ async def test_handle_event_dispatches_by_type(tmp_path: Path, bus: EventBus) ->
             reply(content="mcp reply", tool_calls=()),
         ]
     )
-    gate = FakeGate()
-    session = _session(tmp_path, bus, llm, gate=gate)
+    session = _session(tmp_path, bus, llm)
 
     assert await session.handle_event(UserMessageEvent(text="hello")) == "user reply"
-    assert await session.handle_event(ApprovalResponseEvent(request_id="r-1", approved=True)) is None
-    assert gate.resolved == [("r-1", True)]
     assert len(llm.calls) == 1
 
-    worker_event = WorkerCompletedEvent(task_id="t-1", kind="general", status="completed", summary="ok")
+    worker_event = WorkerCompletedEvent(task_id="t-1", status="completed", summary="ok")
     assert await session.handle_event(worker_event) == "worker reply"
     assert worker_event.model_dump_json(exclude={"event_id", "created_at"}) in llm.calls[-1][-1]["content"]
 
@@ -345,7 +332,7 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
     async def notify(event):
         requested.set()
 
-    gate = ApprovalGate(bus.publish, on_request=notify)
+    gate = ApprovalGate(on_request=notify)
     llm = ScriptedModel([_approval_batch(), reply("first", ()), reply("second", ())])
     sandbox = FakeSandbox()
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
@@ -373,7 +360,7 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
 
 @pytest.mark.anyio
 async def test_cancel_approval_releases_gate_and_turn(tmp_path: Path, bus: EventBus) -> None:
-    gate = ApprovalGate(bus.publish)
+    gate = ApprovalGate()
     sandbox = FakeSandbox()
     llm = ScriptedModel([_approval_batch(), reply("ok", ())])
     session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=gate)
@@ -414,7 +401,7 @@ async def test_malformed_approval_blocks_earlier_action_and_retry(tmp_path: Path
     invalid = tool_call("ask", "request_approval", {"action": ""})
     llm = ScriptedModel([reply("", (bash, invalid)), reply("", (bash,)), reply("ok", ())])
     sandbox = FakeSandbox()
-    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=ApprovalGate(bus.publish))
+    session = _session(tmp_path, bus, llm, sandbox=sandbox, gate=ApprovalGate())
     with pytest.raises(PermissionError):
         await session.run_turn("ask")
     assert not sandbox.commands
@@ -597,7 +584,7 @@ async def test_heartbeat_publishes_approvals_after_it_starts_acting(tmp_path: Pa
         tmp_path,
         bus,
         ScriptedModel([reply("", (ask,)), reply("prepared")]),
-        gate=ApprovalGate(bus.publish),
+        gate=ApprovalGate(),
     )
     event = HeartbeatEvent()
     task = asyncio.create_task(session.handle_event(event))
@@ -809,7 +796,7 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
     scheduler.start()
     harness = AgentHarness(settings, FakeSandbox(), vault)
     workers = BackgroundWorkerManager(bus.publish, harness, ScriptedModel([reply("bg")]), jobs=store)
-    gate = ApprovalGate(bus.publish)
+    gate = ApprovalGate()
     llm = ScriptedModel(
         [
             reply("u1"),
@@ -834,12 +821,8 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
         await session.handle_event(UserMessageEvent(text="first"))
         await session.handle_event(HeartbeatEvent())
         await session.handle_event(ScheduledTaskEvent(job_id="daily", prompt="brief"))
-        await session.handle_event(
-            WorkerCompletedEvent(task_id="w1", kind="general", status="completed", summary="done")
-        )
-        await session.handle_event(
-            WorkerCompletedEvent(task_id="w2", kind="general", status="failed", summary="TimeoutError: boom")
-        )
+        await session.handle_event(WorkerCompletedEvent(task_id="w1", status="completed", summary="done"))
+        await session.handle_event(WorkerCompletedEvent(task_id="w2", status="failed", summary="TimeoutError: boom"))
         await session.handle_event(McpNotificationEvent(source="gh", event_name="push", summary="commit"))
         await session.handle_event(UserMessageEvent(text="second"))
     finally:
@@ -854,8 +837,8 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
         [(t.name, t.parameters_json_schema) for t in call.kwargs["tools"]] for call in llm.respond.await_args_list
     ]
     assert all(schema == tool_schemas[0] for schema in tool_schemas[1:])
-    assert scheduler.list_jobs(builtin=False) == []
-    assert "Unavailable during background events" in llm.calls[3][-1]["content"]
+    assert [job.id for job in scheduler.list_jobs(builtin=False)] == ["x"]
+    assert json.loads(llm.calls[3][-1]["content"])["created"] is True
     assert all("Scheduler time:" in llm.calls[i][-1]["content"] for i in (0, 1, 2, 4, 5, 6, 7))
 
 
@@ -863,13 +846,13 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
 async def test_worker_failure_notice_precedes_followup_and_stays_in_context(tmp_path: Path, bus: EventBus) -> None:
     model = ScriptedModel([reply("次の手順", ()), reply("了解", ())])
     session = _session(tmp_path, bus, model)
-    event = WorkerCompletedEvent(
-        task_id="worker-1", kind="general", status="failed", summary="ModelTimeoutError: private response"
-    )
+    event = WorkerCompletedEvent(task_id="worker-1", status="failed", summary="ModelTimeoutError: private response")
     await session.handle_event(event)
     await session.run_turn("続きは？")
     notice, followup, question, answer = [m for _, m in session.visible_messages()]
-    assert "一般" in notice["content"] and "モデルの応答" in notice["content"]
+    assert "サブエージェント" in notice["content"] and "モデルの応答" in notice["content"]
+    assert "private response" not in notice["content"]
+    assert "ModelTimeoutError: private response" in model.calls[0][-1]["content"]
     assert notice["content"] in str(model.calls[1])
-    assert "private response" not in str(model.calls)
+    assert "private response" not in str(model.calls[1])
     assert [m["content"] for m in (followup, question, answer)] == ["次の手順", "続きは？", "了解"]
