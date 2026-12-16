@@ -13,7 +13,7 @@ import logging
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
-from time import monotonic, time_ns
+from time import monotonic
 from typing import Any
 
 from opentelemetry.metrics import NoOpMeterProvider
@@ -24,7 +24,6 @@ from pydantic_ai.models.instrumented import InstrumentationSettings
 _LOG = logging.getLogger("my_agents.timing")
 _LOG.setLevel(logging.INFO)
 _PROCESS_START = monotonic()
-_PROCESS_START_NS = time_ns()
 _SAFE_ID = re.compile(r"^[0-9a-f]{8,64}$")
 _STATUSES = frozenset({"ok", "error", "cancelled", "failed"})
 _MODEL_OPERATION = "chat"
@@ -81,12 +80,12 @@ def span_metadata(
     return {key: value for key, value in values.items() if isinstance(value, str) and value}
 
 
-def _emit(
+def record(
     span: str,
     *,
-    at_ms: float,
-    duration_ms: float,
-    status: str,
+    started: float,
+    status: str = "ok",
+    tool_span_id: str | None = None,
     request_id: str | None = None,
     worker_id: str | None = None,
     parent_id: str | None = None,
@@ -101,6 +100,12 @@ def _emit(
     time_to_first_chunk_ms: float | None = None,
 ) -> None:
     try:
+        at_ms = (started - _PROCESS_START) * 1000
+        duration_ms = (monotonic() - started) * 1000
+        if span.startswith("sandbox_"):
+            context = get_current_span().get_span_context()
+            if context.is_valid:
+                tool_span_id = f"{context.span_id:016x}"
         payload: dict[str, Any] = {
             "event": "timing",
             "source": "server",
@@ -117,6 +122,7 @@ def _emit(
             ("event_id", event_id),
             ("actor", actor),
             ("tool", tool),
+            ("tool_span_id", tool_span_id),
             ("seq", seq),
             ("resumed", resumed),
             ("event_type", event_type),
@@ -127,41 +133,6 @@ def _emit(
             if value is not None:
                 payload[key] = value
         _LOG.info(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-    except BaseException:
-        pass
-
-
-def record(
-    span: str,
-    *,
-    started: float,
-    status: str = "ok",
-    request_id: str | None = None,
-    worker_id: str | None = None,
-    parent_id: str | None = None,
-    event_id: str | None = None,
-    actor: str | None = None,
-    tool: str | None = None,
-    seq: int | None = None,
-    resumed: bool | None = None,
-    event_type: str | None = None,
-) -> None:
-    try:
-        _emit(
-            span,
-            at_ms=(started - _PROCESS_START) * 1000,
-            duration_ms=(monotonic() - started) * 1000,
-            status=status,
-            request_id=request_id,
-            worker_id=worker_id,
-            parent_id=parent_id,
-            event_id=event_id,
-            actor=actor,
-            tool=tool,
-            seq=seq,
-            resumed=resumed,
-            event_type=event_type,
-        )
     except BaseException:
         pass
 
@@ -236,6 +207,11 @@ class _LocalSpanProcessor(SpanProcessor):
 
     def __init__(self) -> None:
         self._seq: dict[tuple[int, str], int] = {}
+        self._starts: dict[int, float] = {}
+
+    def on_start(self, span, parent_context=None) -> None:
+        # Use the same monotonic clock as the app, even across wall clock adjustments.
+        self._starts[span.get_span_context().span_id] = now()
 
     def _next_seq(self, span: ReadableSpan, operation: str) -> int | None:
         context = span.context or span.get_span_context()
@@ -251,15 +227,18 @@ class _LocalSpanProcessor(SpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         try:
+            context = span.get_span_context()
+            if context is None:
+                return
+            span_id = context.span_id
+            started = self._starts.pop(span_id, None)
             attrs = span.attributes or {}
             operation = attrs.get("gen_ai.operation.name")
             if not isinstance(operation, str):
                 return
             if operation == "invoke_agent":
-                context = span.context or span.get_span_context()
-                if context is not None:
-                    for op in (_MODEL_OPERATION, _TOOL_OPERATION):
-                        self._seq.pop((context.span_id, op), None)
+                for op in (_MODEL_OPERATION, _TOOL_OPERATION):
+                    self._seq.pop((span_id, op), None)
                 return
             if operation == _MODEL_OPERATION:
                 span_name = "model_request"
@@ -270,8 +249,7 @@ class _LocalSpanProcessor(SpanProcessor):
                 span_name = "tool"
             else:
                 return
-            start_ns, end_ns = span.start_time, span.end_time
-            if start_ns is None or end_ns is None:
+            if not started:
                 return
             status = _status(span, operation, attrs)
             extra: dict[str, Any] = {}
@@ -286,10 +264,10 @@ class _LocalSpanProcessor(SpanProcessor):
                 if isinstance(ttfc, int | float) and not isinstance(ttfc, bool):
                     extra["time_to_first_chunk_ms"] = round(max(0.0, float(ttfc) * 1000), 3)
             tool_name = attrs.get("gen_ai.tool.name")
-            _emit(
+            record(
                 span_name,
-                at_ms=(start_ns - _PROCESS_START_NS) / 1_000_000,
-                duration_ms=(end_ns - start_ns) / 1_000_000,
+                started=started,
+                tool_span_id=f"{span_id:016x}" if operation == _TOOL_OPERATION else None,
                 status=status,
                 request_id=_metadata(attrs, "request_id"),
                 worker_id=_metadata(attrs, "worker_id"),

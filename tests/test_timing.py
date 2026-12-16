@@ -39,6 +39,7 @@ _ALLOWED_KEYS = {
     "event_id",
     "actor",
     "tool",
+    "tool_span_id",
     "seq",
     "resumed",
     "event_type",
@@ -508,3 +509,27 @@ def test_otel_instrumentation_is_local_and_content_free() -> None:
     assert settings.include_model_request_parameters is False
     assert settings.include_message_history is False
     assert timing._TRACER_PROVIDER is not trace.get_tracer_provider()
+
+
+@pytest.mark.anyio
+async def test_parallel_sandbox_phases_identify_their_tool(tmp_path: Path, timing_logs: list[str]) -> None:
+    class Sandbox(FakeSandbox):
+        async def execute(self, command: str, timeout_sec: int) -> BashResult:
+            with timing.measure("sandbox_prepare", tool="execute_bash"):
+                await asyncio.sleep(0)
+                return await super().execute(command, timeout_sec)
+
+    async def run(n: int):
+        bash = call(f"call{n}", "execute_bash", {"command": "true", "timeout_sec": 5})
+        model = TimedScriptedModel([(0, reply("", (bash,))), (0, reply("ok", ()))])
+        session = ForegroundSession(
+            AgentHarness(_settings(tmp_path), Sandbox()), model, HistoryStore(tmp_path / f"{n}.json")
+        )
+        await session.run_turn("SECRET_USER", turn_id=str(n) * 32)
+
+    await asyncio.gather(run(1), run(2))
+    entries = _logs(timing_logs)
+    ids = {e["tool_span_id"] for e in entries if e["span"] == "tool"}
+    assert len(ids) == 2
+    assert {e["tool_span_id"] for e in entries if e["span"] == "sandbox_prepare"} == ids
+    _assert_redacted(timing_logs)
