@@ -29,10 +29,6 @@ def _validate_non_overlapping_mounts(workspace: Path, vault: Path | None) -> Non
         raise ValueError("workspace_path and obsidian_vault_path must not overlap")
 
 
-def _resolve_timeout(timeout_sec: int | None, default_timeout_sec: int) -> int:
-    return validate_timeout_sec(default_timeout_sec if timeout_sec is None else timeout_sec)
-
-
 def _decode(data: bytes | None) -> str:
     return data.decode("utf-8", errors="replace") if data else ""
 

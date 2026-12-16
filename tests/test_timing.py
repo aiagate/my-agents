@@ -50,6 +50,9 @@ _ALLOWED_KEYS = {
 
 
 class FakeSandbox:
+    agent_workspace_path = Path("/workspace")
+    agent_vault_path = Path("/vault")
+
     async def execute(self, command: str, timeout_sec: int) -> BashResult:
         return BashResult(stdout="SECRET_TOOL_OUTPUT", stderr="", exit_code=0, timed_out=False, duration_ms=1)
 

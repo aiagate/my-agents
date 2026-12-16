@@ -9,10 +9,6 @@ from .browser import Browser
 from .models import CuaAction, CuaResult
 
 
-async def _stub(action: CuaAction) -> CuaResult:
-    return CuaResult(output=f"CUA stub (no action executed): {action.prompt}")
-
-
 def parse_cua_timeout_sec(value: Any) -> int:
     """Validate a per-call timeout: any positive integer, no fixed ceiling."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -23,13 +19,13 @@ def parse_cua_timeout_sec(value: Any) -> int:
 class CuaRunner:
     def __init__(
         self,
-        gate: ApprovalGate | None = None,
-        backend: Callable[[CuaAction], Awaitable[CuaResult]] | None = None,
+        gate: ApprovalGate | None,
+        backend: Callable[[CuaAction], Awaitable[CuaResult]],
         *,
         auto_approve: bool = False,
     ) -> None:
         self.gate = gate
-        self.backend = _stub if backend is None else backend
+        self.backend = backend
         self.auto_approve = auto_approve
 
     async def run(

@@ -78,11 +78,11 @@ def _read_regular(path: Path) -> str:
 
 
 class HistoryStore:
-    def __init__(self, path: Path, *, backup_path: Path | None = None) -> None:
+    def __init__(self, path: Path) -> None:
         self._path = path
         # Keep the backup outside the workspace so model edits cannot reach it.
         workspace = path.parent.resolve()
-        self._backup_path = backup_path or workspace.parent / f".{workspace.name}_{path.name}.bak"
+        self._backup_path = workspace.parent / f".{workspace.name}_{path.name}.bak"
 
     @property
     def path(self) -> Path:
@@ -109,7 +109,7 @@ class HistoryStore:
             )
         return messages
 
-    def save(self, messages: list[dict[str, Any]], *, update_backup: bool = True) -> None:
+    def save(self, messages: list[dict[str, Any]]) -> None:
         if not _is_valid_history(messages):
             raise HistoryError(
                 "history_invalid_schema",
@@ -120,7 +120,7 @@ class HistoryStore:
                 "history_write_failed",
                 f"refusing to write through a symlink: {self._path}",
             )
-        if update_backup and self._backup_path.is_symlink():
+        if self._backup_path.is_symlink():
             raise HistoryError(
                 "history_write_failed",
                 f"refusing to write through a symlink: {self._backup_path}",
@@ -129,7 +129,7 @@ class HistoryStore:
         try:
             # The backup mirrors the newest sendable state. A half-written
             # tool-call/result pair must never replace it.
-            if update_backup and self._is_sendable(messages):
+            if self._is_sendable(messages):
                 self._atomic_write(payload, self._backup_path)
             self._atomic_write(payload, self._path)
         except OSError as exc:
@@ -170,6 +170,3 @@ class HistoryStore:
         except BaseException:
             Path(tmp_name).unlink(missing_ok=True)
             raise
-
-    def clear(self) -> None:
-        self.save([])

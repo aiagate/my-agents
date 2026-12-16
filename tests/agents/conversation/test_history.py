@@ -29,7 +29,7 @@ def test_history_store_lifecycle(tmp_path: Path) -> None:
     store.append({"role": "assistant", "content": "hello"})
     assert [m["role"] for m in store.load()] == ["user", "assistant"]
 
-    store.clear()
+    store.save([])
     assert store.load() == []
     assert store.path.exists()
 

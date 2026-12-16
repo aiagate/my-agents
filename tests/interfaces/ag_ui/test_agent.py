@@ -16,6 +16,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from my_agents.config import Settings, load_settings
 from my_agents.events import HeartbeatEvent, ScheduledTaskEvent
+from my_agents.execution import BashResult, CuaResult, CuaRunner
 from my_agents.execution.sandbox import BashSandbox
 from my_agents.main import create_app
 
@@ -451,6 +452,11 @@ async def test_text_delta_delivered_before_turn_finishes(tmp_path: Path) -> None
 @pytest.mark.anyio
 async def test_pending_cua_approval_on_connect_and_denial(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path), llm=ScriptedModel(), enable_scheduler=False)
+
+    async def backend(action):
+        return CuaResult(output="ran")
+
+    app.state.cua_runner = CuaRunner(app.state.approvals, backend)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         run = asyncio.create_task(app.state.cua_runner.run("t-replay", "step outside", timeout_sec=5))
         while not app.state.approvals.pending_requests():
@@ -566,9 +572,12 @@ async def test_scheduled_dispatch_worker_asks_once_at_commit(tmp_path: Path, app
     ask = tool_call("ask", "request_approval", {"action": "Send report", "detail": "To Alice"})
     send = tool_call("send", "execute_bash", {"command": "send", "timeout_sec": 5})
     worker = ScriptedModel([reply("", [prepare]), reply("", [ask, send]), reply("finished")])
+    settings = _settings(tmp_path)
     sandbox = AsyncMock()
-    sandbox.execute.return_value = "ok"
-    app = create_app(_settings(tmp_path), llm=parent, worker_llm=worker, bash_sandbox=sandbox, enable_scheduler=False)
+    sandbox.agent_workspace_path = settings.workspace_path
+    sandbox.agent_vault_path = settings.obsidian_vault_path
+    sandbox.execute.return_value = BashResult(stdout="ok", stderr="", exit_code=0, timed_out=False, duration_ms=1)
+    app = create_app(settings, llm=parent, worker_llm=worker, bash_sandbox=sandbox, enable_scheduler=False)
     async with app.router.lifespan_context(app), asyncio.timeout(5):
         event = ScheduledTaskEvent(job_id="daily", prompt="Prepare report")
         assert await app.state.session.handle_event(event) == "working"

@@ -2,38 +2,22 @@
 
 from pathlib import Path
 
-from my_agents.config import SandboxMode
-from my_agents.memory.vault import MEMORY_INDEX_NAME, prompt_note_names, prompt_note_title
+from my_agents.memory.vault import prompt_note_names, prompt_note_title
 
-_ISOLATED_MODES: tuple[str, ...] = ("gvisor", "apple_container")
 _PROMPTS = Path(__file__).with_name("prompts")
 HEARTBEAT_SILENT = "HEARTBEAT_SILENT"
 
 
-def resolve_agent_paths(sandbox, settings) -> tuple[Path, Path | None]:
-    """The paths the model can actually reach, preferring what the live sandbox reports.
-
-    Container sandboxes answer with their mounts (/workspace, /vault), so deciding from
-    `settings.sandbox_mode` alone mislabels an injected sandbox. A sandbox that exposes
-    no such properties (test doubles, fakes) falls back to the settings.
-    """
-    workspace = getattr(sandbox, "agent_workspace_path", None)
-    if not isinstance(workspace, Path):
-        if settings.sandbox_mode in _ISOLATED_MODES:
-            return Path("/workspace"), Path("/vault") if settings.obsidian_vault_path is not None else None
-        workspace = settings.workspace_path
-    if not hasattr(sandbox, "agent_vault_path"):
-        return workspace, settings.obsidian_vault_path
-    return workspace, sandbox.agent_vault_path
+def resolve_agent_paths(sandbox) -> tuple[Path, Path | None]:
+    """The paths the model can actually reach, as reported by the live sandbox."""
+    return sandbox.agent_workspace_path, sandbox.agent_vault_path
 
 
 def build_system_prompt(
     workspace_path: Path,
     vault_path: Path | None = None,
-    memory_index: str = "",
     extra_instructions: str = "",
     *,
-    sandbox_mode: SandboxMode = "local_dev",
     foreground: bool = True,
     can_dispatch: bool = True,
     notes: dict[str, str] | None = None,
@@ -46,26 +30,20 @@ def build_system_prompt(
     if foreground and can_dispatch:
         sections.append((_PROMPTS / "delegation.md").read_text(encoding="utf-8").strip())
 
-    isolated = sandbox_mode in _ISOLATED_MODES
-    workspace_label = "/workspace" if isolated else str(workspace_path)
-
     lines = ["## Runtime"]
-    if isolated:
-        lines.append("You run inside an isolated sandbox; the paths below are inside it.")
-    lines.append(f"Workspace: {workspace_label}")
+    lines.append(f"Workspace: {workspace_path}")
     if vault_path is not None:
-        vault_label = "/vault" if isolated else str(vault_path)
-        lines.append(f"Obsidian Vault: {vault_label}")
+        lines.append(f"Obsidian Vault: {vault_path}")
         lines.append(
-            f"Writable Vault paths: {vault_label}/00_inbox/, {vault_label}/01_handoffs/, and {vault_label}/USER.md."
+            f"Writable Vault paths: {vault_path}/00_inbox/, {vault_path}/01_handoffs/, and {vault_path}/USER.md."
         )
         lines.append(
-            f"{vault_label}/10_memory/ and MEMORY.md are aggregation-only (read-only here). "
+            f"{vault_path}/10_memory/ and MEMORY.md are aggregation-only (read-only here). "
             "Consult USER.md and TOOLS.md in the Vault only as needed. TOOLS.md is read-only."
         )
     if foreground:
         lines.append(
-            f"History is an AG-UI message array at {workspace_label}/history.json;"
+            f"History is an AG-UI message array at {workspace_path}/history.json;"
             " prune stale tool output yourself, removing each tool call together with its matching result."
         )
         if scheduled:
@@ -97,8 +75,7 @@ def build_system_prompt(
     # Keep mutable notes after the reusable prefix, in the same order as the Vault reader.
     notes = notes or {}
     for name in prompt_note_names(foreground=foreground, proactive=proactive):
-        is_memory = name == MEMORY_INDEX_NAME
-        content = notes.get(name, memory_index if is_memory else "").strip()
+        content = notes.get(name, "").strip()
         if content:
             title = prompt_note_title(name)
             if content.splitlines()[0] == f"# {title}":

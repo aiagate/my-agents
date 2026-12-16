@@ -16,10 +16,10 @@ from .process import (
     _gather_output_tasks,
     _read_stream_bounded,
     _reap,
-    _resolve_timeout,
     _start_streams,
     _validate_command,
     _validate_non_overlapping_mounts,
+    validate_timeout_sec,
 )
 from .staging import _commit_staged, _read_staged_file, _stage_regular_files
 
@@ -113,12 +113,10 @@ class _ContainerSandbox:
         *,
         vault_path: Path | None = None,
         docker_image: str = _DEFAULT_IMAGE,
-        default_timeout_sec: int = 120,
     ) -> None:
         self.workspace_path = workspace_path
         self.vault_path = vault_path
         self.docker_image = docker_image
-        self.default_timeout_sec = default_timeout_sec
 
     @property
     def agent_workspace_path(self) -> Path:
@@ -161,16 +159,16 @@ class _ContainerSandbox:
         command: str,
         container_name: str,
         *,
-        inbox_mount_path: Path | None,
-        handoffs_mount_path: Path | None,
-        user_mount_path: Path | None,
+        inbox_mount_path: Path | None = None,
+        handoffs_mount_path: Path | None = None,
+        user_mount_path: Path | None = None,
     ) -> list[str]:
         raise NotImplementedError
 
-    async def execute(self, command: str, timeout_sec: int | None = None) -> BashResult:
+    async def execute(self, command: str, timeout_sec: int) -> BashResult:
         _validate_non_overlapping_mounts(self.workspace_path, self.vault_path)
         command = _validate_command(command)
-        timeout = _resolve_timeout(timeout_sec, self.default_timeout_sec)
+        timeout = validate_timeout_sec(timeout_sec)
         if shutil.which(self._binary) is None:
             raise RuntimeError(self._unavailable_message)
         self.workspace_path.mkdir(parents=True, exist_ok=True)
@@ -340,22 +338,6 @@ class DockerGVisorSandbox(_ContainerSandbox):
         command: str,
         container_name: str,
         *,
-        inbox_mount_path: Path | None,
-        handoffs_mount_path: Path | None,
-        user_mount_path: Path | None,
-    ) -> list[str]:
-        return self.build_docker_command(
-            command,
-            container_name,
-            inbox_mount_path=inbox_mount_path,
-            handoffs_mount_path=handoffs_mount_path,
-            user_mount_path=user_mount_path,
-        )
-
-    def build_docker_command(
-        self,
-        command: str,
-        container_name: str,
         inbox_mount_path: Path | None = None,
         handoffs_mount_path: Path | None = None,
         user_mount_path: Path | None = None,
@@ -389,22 +371,6 @@ class AppleContainerSandbox(_ContainerSandbox):
         command: str,
         container_name: str,
         *,
-        inbox_mount_path: Path | None,
-        handoffs_mount_path: Path | None,
-        user_mount_path: Path | None,
-    ) -> list[str]:
-        return self.build_container_command(
-            command,
-            container_name,
-            inbox_mount_path=inbox_mount_path,
-            handoffs_mount_path=handoffs_mount_path,
-            user_mount_path=user_mount_path,
-        )
-
-    def build_container_command(
-        self,
-        command: str,
-        container_name: str,
         inbox_mount_path: Path | None = None,
         handoffs_mount_path: Path | None = None,
         user_mount_path: Path | None = None,

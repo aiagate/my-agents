@@ -4,7 +4,6 @@ import pytest
 
 from my_agents.agents.harness import build_system_prompt
 from my_agents.agents.harness.prompt import HEARTBEAT_SILENT, resolve_agent_paths
-from my_agents.config import Settings
 
 
 class _MountSandbox:
@@ -31,23 +30,25 @@ def test_build_system_prompt(tmp_path: Path) -> None:
     assert "Long-Term Memory Index" not in base
     assert "Extra" not in base
 
-    isolated = build_system_prompt(workspace, vault, sandbox_mode="gvisor")
+    isolated = build_system_prompt(Path("/workspace"), Path("/vault"))
     assert "/workspace" in isolated
     assert "/vault" in isolated
     assert "/vault/00_inbox/" in isolated and "/vault/01_handoffs/" in isolated
     assert str(workspace) not in isolated
     assert str(vault) not in isolated
 
-    apple = build_system_prompt(workspace, vault, sandbox_mode="apple_container")
-    assert "/workspace" in apple and "/vault" in apple
-
-    background = build_system_prompt(workspace, vault, sandbox_mode="gvisor", foreground=False)
+    background = build_system_prompt(Path("/workspace"), Path("/vault"), foreground=False)
     assert "dispatch_worker" not in background
     assert "prune" not in background
     assert "history.json" not in background
     assert "/vault/00_inbox/" in background
 
-    with_memory = build_system_prompt(workspace, vault, memory_index="- note A", extra_instructions="Extra rules")
+    with_memory = build_system_prompt(
+        workspace,
+        vault,
+        notes={"MEMORY.md": "- note A"},
+        extra_instructions="Extra rules",
+    )
     assert "## Long-Term Memory Index\n- note A" in with_memory
     assert with_memory.index("Extra rules") < with_memory.index("Long-Term Memory Index")
 
@@ -69,48 +70,28 @@ def test_prompt_keeps_notes_after_role_and_runtime(
 ) -> None:
     names = ["TOOLS", "USER", "MEMORY", "SOUL", "AGENTS", "IDENTITY", "PROACTIVE_PREFERENCES", "OTHER"]
     notes = {f"{name}.md": f"note-{name}" for name in names}
-    prompt = build_system_prompt(
-        tmp_path, notes=notes, foreground=foreground, proactive=proactive, memory_index="old index"
-    )
+    prompt = build_system_prompt(tmp_path, notes=notes, foreground=foreground, proactive=proactive)
     assert prompt.startswith("## Conversation" if foreground else "## Background work")
     assert ("agent_event" in prompt) is proactive
-    assert "old index" not in prompt
     assert [line for line in prompt.splitlines() if line.startswith("note-")] == [f"note-{name}" for name in expected]
     assert prompt.index("Workspace:") < prompt.index("note-")
 
 
-def test_resolve_agent_paths_prefers_the_sandbox_over_sandbox_mode(tmp_path: Path) -> None:
+def test_resolve_agent_paths_returns_sandbox_paths(tmp_path: Path) -> None:
     host_workspace, host_vault = tmp_path / "workspace", tmp_path / "vault"
-    # Settings claim local_dev, an injected sandbox reports mounts: the sandbox wins.
-    settings = Settings(workspace_path=host_workspace, obsidian_vault_path=host_vault, sandbox_mode="local_dev")
-    assert resolve_agent_paths(_MountSandbox(Path("/workspace"), Path("/vault")), settings) == (
+    assert resolve_agent_paths(_MountSandbox(Path("/workspace"), Path("/vault"))) == (
         Path("/workspace"),
         Path("/vault"),
     )
-
-    # A real host path is kept and an absent vault stays absent.
-    assert resolve_agent_paths(_MountSandbox(host_workspace, None), settings) == (host_workspace, None)
-
-    # No such properties (fakes, test doubles): fall back to settings.
-    assert resolve_agent_paths(object(), settings) == (host_workspace, host_vault)
-    isolated = settings.model_copy(update={"sandbox_mode": "gvisor"})
-    assert resolve_agent_paths(object(), isolated) == (Path("/workspace"), Path("/vault"))
-    injected = _MountSandbox(host_workspace, host_vault)
-    assert str(host_workspace) in build_system_prompt(*resolve_agent_paths(injected, isolated))
+    assert resolve_agent_paths(_MountSandbox(host_workspace, None)) == (host_workspace, None)
+    assert resolve_agent_paths(_MountSandbox(host_workspace, host_vault)) == (host_workspace, host_vault)
 
 
 def test_foreground_and_background_prompts_share_the_same_paths(tmp_path: Path) -> None:
-    settings = Settings(
-        workspace_path=tmp_path / "workspace",
-        obsidian_vault_path=tmp_path / "vault",
-        sandbox_mode="local_dev",
-    )
-    workspace, vault = resolve_agent_paths(_MountSandbox(Path("/workspace"), Path("/vault")), settings)
+    workspace, vault = resolve_agent_paths(_MountSandbox(Path("/workspace"), Path("/vault")))
 
-    foreground = build_system_prompt(workspace, vault, sandbox_mode=settings.sandbox_mode)
-    background = build_system_prompt(
-        workspace, vault, sandbox_mode=settings.sandbox_mode, foreground=False, can_dispatch=False
-    )
+    foreground = build_system_prompt(workspace, vault)
+    background = build_system_prompt(workspace, vault, foreground=False, can_dispatch=False)
 
     for prompt in (foreground, background):
         assert "Workspace: /workspace" in prompt

@@ -16,7 +16,6 @@ from my_agents.execution.sandbox import (
     AppleContainerSandbox,
     BashSandbox,
     DockerGVisorSandbox,
-    LocalDevSandbox,
     create_bash_sandbox,
     staging,
     validate_timeout_sec,
@@ -51,7 +50,7 @@ def _mounts(argv: list[str]) -> list[str]:
 def test_docker_command_uses_gvisor_and_default_network(tmp_workspace: Path) -> None:
     sandbox = DockerGVisorSandbox(tmp_workspace)
 
-    argv = sandbox.build_docker_command("echo hi", "my-agents-test")
+    argv = sandbox._build_exec_argv("echo hi", "my-agents-test")
 
     assert argv[:3] == ["docker", "run", "--rm"]
     assert "--runtime=runsc" in argv
@@ -67,7 +66,7 @@ def test_docker_mounts_workspace_rw_and_vault_read_only(tmp_workspace: Path, tmp
     (tmp_vault / "MEMORY.md").write_text("memory\n", encoding="utf-8")
     sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
 
-    argv = sandbox.build_docker_command("true", "c")
+    argv = sandbox._build_exec_argv("true", "c")
 
     vault = tmp_vault.resolve()
     assert _mounts(argv) == [
@@ -91,7 +90,7 @@ def test_docker_mounts_staged_vault_rw_dirs(tmp_workspace: Path, tmp_vault: Path
     handoffs_staging.mkdir()
     sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
 
-    argv = sandbox.build_docker_command(
+    argv = sandbox._build_exec_argv(
         "true",
         "c",
         inbox_mount_path=inbox_staging,
@@ -112,7 +111,7 @@ def test_docker_mounts_staged_vault_rw_dirs(tmp_workspace: Path, tmp_vault: Path
 def test_apple_container_command_uses_vm_flags(tmp_workspace: Path) -> None:
     sandbox = AppleContainerSandbox(tmp_workspace)
 
-    argv = sandbox.build_container_command("echo hi", "my-agents-test")
+    argv = sandbox._build_exec_argv("echo hi", "my-agents-test")
 
     assert argv[:3] == ["container", "run", "--rm"]
     assert argv[argv.index("--progress") + 1] == "none"
@@ -129,7 +128,7 @@ def test_apple_container_bounds_vault_mounts(tmp_workspace: Path, tmp_vault: Pat
     (tmp_vault / "MEMORY.md").write_text("memory\n", encoding="utf-8")
     sandbox = AppleContainerSandbox(tmp_workspace, vault_path=tmp_vault)
 
-    argv = sandbox.build_container_command("true", "c")
+    argv = sandbox._build_exec_argv("true", "c")
 
     vault = tmp_vault.resolve()
     assert _mounts(argv) == [
@@ -151,9 +150,7 @@ def test_only_user_note_is_writable_among_allowlisted_vault_notes(
     sandbox = runtime(tmp_workspace, vault_path=tmp_vault)
 
     def mounts() -> list[str]:
-        if isinstance(sandbox, DockerGVisorSandbox):
-            return _mounts(sandbox.build_docker_command("true", "c", user_mount_path=tmp_vault / "USER.md"))
-        return _mounts(sandbox.build_container_command("true", "c", user_mount_path=tmp_vault / "USER.md"))
+        return _mounts(sandbox._build_exec_argv("true", "c", user_mount_path=tmp_vault / "USER.md"))
 
     workspace = f"{tmp_workspace.resolve()}:/workspace:rw"
     assert mounts() == [
@@ -181,7 +178,7 @@ def test_symlinked_handoffs_dir_is_never_mounted(tmp_workspace: Path, tmp_vault:
     (tmp_vault / "01_handoffs").symlink_to(target, target_is_directory=True)
     sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
 
-    argv = sandbox.build_docker_command("true", "c")
+    argv = sandbox._build_exec_argv("true", "c")
 
     assert not any(mount.endswith(":/vault/01_handoffs:rw") for mount in _mounts(argv))
     assert not any(mount.endswith(":/vault/00_inbox:rw") for mount in _mounts(argv))
@@ -1051,12 +1048,12 @@ def _pid_alive(pid: int) -> bool:
 
 @pytest.fixture
 def sandbox(tmp_workspace: Path) -> BashSandbox:
-    return BashSandbox(tmp_workspace, default_timeout_sec=5)
+    return BashSandbox(tmp_workspace)
 
 
 @pytest.mark.anyio
 async def test_local_runs_on_host_in_workspace(sandbox: BashSandbox, tmp_workspace: Path) -> None:
-    result = await sandbox.execute("printf hi; pwd")
+    result = await sandbox.execute("printf hi; pwd", 5)
 
     assert result.stdout == f"hi{tmp_workspace}\n"
     assert result.stderr == ""
@@ -1067,7 +1064,7 @@ async def test_local_runs_on_host_in_workspace(sandbox: BashSandbox, tmp_workspa
 
 @pytest.mark.anyio
 async def test_local_reports_stderr_and_exit_code(sandbox: BashSandbox) -> None:
-    result = await sandbox.execute("echo out; echo err >&2; exit 3")
+    result = await sandbox.execute("echo out; echo err >&2; exit 3", 5)
 
     assert result.stdout == "out\n"
     assert result.stderr == "err\n"
@@ -1080,7 +1077,7 @@ async def test_local_creates_missing_workspace(tmp_path: Path) -> None:
     workspace = tmp_path / "nested" / "workspace"
     sandbox = BashSandbox(workspace)
 
-    result = await sandbox.execute("pwd")
+    result = await sandbox.execute("pwd", 5)
 
     assert workspace.is_dir()
     assert result.stdout.strip() == str(workspace)
@@ -1090,7 +1087,7 @@ async def test_local_creates_missing_workspace(tmp_path: Path) -> None:
 @pytest.mark.parametrize("command", ["", "   \n"])
 async def test_local_rejects_empty_command(sandbox: BashSandbox, command: str) -> None:
     with pytest.raises(ValueError):
-        await sandbox.execute(command)
+        await sandbox.execute(command, 5)
 
 
 @pytest.mark.anyio
@@ -1119,7 +1116,7 @@ async def test_local_timeout_kills_child_processes(sandbox: BashSandbox, tmp_pat
 @pytest.mark.anyio
 async def test_local_cancel_raises_and_kills_process_group(sandbox: BashSandbox, tmp_path: Path) -> None:
     pid_file = tmp_path / "cancel.pid"
-    task = asyncio.create_task(sandbox.execute(f"sleep 30 & echo $! > {pid_file}; wait"))
+    task = asyncio.create_task(sandbox.execute(f"sleep 30 & echo $! > {pid_file}; wait", 30))
 
     for _ in range(100):
         if pid_file.exists() and pid_file.read_text().strip():
@@ -1196,7 +1193,6 @@ def test_create_bash_sandbox_selects_mode(tmp_workspace: Path, tmp_vault: Path) 
     )
 
     assert isinstance(gvisor, DockerGVisorSandbox)
-    assert isinstance(local, LocalDevSandbox)
     assert isinstance(local, BashSandbox)
     assert isinstance(apple, AppleContainerSandbox)
     assert gvisor.workspace_path == tmp_workspace

@@ -17,7 +17,7 @@ def execution_tools(sandbox: BashExecutor, runner: CuaRunner | None) -> Function
     async def execute_bash(command: NonEmpty, timeout_sec: Timeout):
         """Run a shell command in the workspace with a positive timeout in seconds, without an upper limit."""
         result = await sandbox.execute(command, timeout_sec)
-        if getattr(result, "timed_out", False):
+        if result.timed_out:
             timing.mark_failure()
         return result
 

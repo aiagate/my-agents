@@ -13,6 +13,9 @@ from my_agents.main import create_app
 
 
 class Sandbox:
+    agent_workspace_path = Path("/workspace")
+    agent_vault_path = Path("/vault")
+
     def __init__(self):
         self.commands = []
 

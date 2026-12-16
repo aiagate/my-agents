@@ -54,6 +54,9 @@ def _settings(tmp_path: Path) -> Settings:
 
 
 class FakeSandbox:
+    agent_workspace_path = Path("/workspace")
+    agent_vault_path = Path("/vault")
+
     def __init__(self) -> None:
         self.commands: list[str] = []
 

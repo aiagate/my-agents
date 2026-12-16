@@ -42,7 +42,7 @@ class AgentHarness:
         heartbeat: bool = False,
     ) -> str:
         # Re-read on every turn: the model or a batch may have edited the Vault.
-        paths = resolve_agent_paths(self.bash, self.settings)
+        paths = resolve_agent_paths(self.bash)
         notes = self.notes.read_prompt_notes(foreground=foreground, proactive=proactive) if self.notes else {}
         return build_system_prompt(
             *paths,

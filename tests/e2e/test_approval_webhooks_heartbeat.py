@@ -17,25 +17,24 @@ from pydantic_ai.models.test import TestModel as AgentTestModel
 from my_agents.agents.harness.prompt import HEARTBEAT_SILENT
 from my_agents.config import Settings
 from my_agents.events import HeartbeatEvent
+from my_agents.execution import CuaResult, CuaRunner
 from my_agents.execution.sandbox import BashSandbox
 from my_agents.main import create_app
 
 _WEBHOOK_SECRET = "test-webhook-secret"
 
 
-def _settings(tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: str = "") -> Settings:
+def _settings(tmp_path: Path, *, webhook_secret: str = "") -> Settings:
     return Settings(
         obsidian_vault_path=tmp_path / "vault",
         workspace_path=tmp_path / "workspace",
         db_path=tmp_path / "db" / "events.db",
-        dev_disposable=skip_confirmation,
-        dev_no_external_accounts=skip_confirmation,
         mcp_webhook_secret=webhook_secret,
     )
 
 
-def _client(tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: str = "") -> tuple[TestClient, Any]:
-    settings = _settings(tmp_path, skip_confirmation=skip_confirmation, webhook_secret=webhook_secret)
+def _client(tmp_path: Path, *, webhook_secret: str = "") -> tuple[TestClient, Any]:
+    settings = _settings(tmp_path, webhook_secret=webhook_secret)
     app = create_app(
         settings,
         llm=AgentTestModel(custom_output_text="handled", call_tools=[]),
@@ -46,6 +45,13 @@ def _client(tmp_path: Path, *, skip_confirmation: bool = False, webhook_secret: 
 
 def _run_cua(app: Any, task_id: str, prompt: str, timeout_sec: int = 5) -> Any:
     return functools.partial(app.state.cua_runner.run, task_id, prompt, timeout_sec=timeout_sec)
+
+
+def _attach_fake_cua(app: Any, *, auto_approve: bool = False) -> None:
+    async def backend(action):
+        return CuaResult(output=f"fake CUA: {action.prompt}")
+
+    app.state.cua_runner = CuaRunner(app.state.approvals, backend, auto_approve=auto_approve)
 
 
 def _portal(test_client: TestClient) -> Any:
@@ -71,16 +77,18 @@ def _wait_for_approval(client: TestClient, timeout: float = 5.0) -> dict[str, An
     raise AssertionError("no approval request appeared")
 
 
-def test_cua_confirmation_is_skipped_only_with_both_dev_flags(tmp_path: Path) -> None:
-    test_client, app = _client(tmp_path, skip_confirmation=True)
+def test_cua_auto_approve_backend_runs_without_gate(tmp_path: Path) -> None:
+    test_client, app = _client(tmp_path)
+    _attach_fake_cua(app, auto_approve=True)
     with test_client:
         result = _portal(test_client).call(_run_cua(app, "t-auto", "click the button"))
-        assert "click the button" in result.output
+        assert result.output == "fake CUA: click the button"
         assert app.state.approvals.pending_requests() == []
 
 
 def test_cua_confirmation_is_required_by_default(tmp_path: Path) -> None:
     test_client, app = _client(tmp_path)
+    _attach_fake_cua(app)
     assert app.state.cua_runner.auto_approve is False
     with test_client:
         task = _portal(test_client).start_task_soon(_run_cua(app, "t-default", "click"))
@@ -93,6 +101,7 @@ def test_cua_confirmation_is_required_by_default(tmp_path: Path) -> None:
 
 def test_cua_approval_via_http_api(client) -> None:
     test_client, app = client
+    _attach_fake_cua(app)
     assert test_client.get("/api/approvals").json() == []
 
     run = _portal(test_client).start_task_soon(_run_cua(app, "t-http", "delete a file"))
@@ -222,7 +231,7 @@ async def test_builtin_heartbeat_starts_the_agent_and_stays_quiet_without_change
 def test_cua_tool_not_exposed_without_driver(tmp_path: Path) -> None:
     test_client, app = _client(tmp_path)
     assert "run_cua" not in app.state.workers.harness.tools().tools
-    assert app.state.cua_runner is not None
+    assert app.state.cua_runner is None
 
 
 @pytest.mark.anyio

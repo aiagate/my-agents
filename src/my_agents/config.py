@@ -19,7 +19,6 @@ class Settings(BaseModel):
     llm_api_key: str = ""
     llm_model: str = ""
     llm_timeout_sec: float = 120.0
-    light_llm_model: str = ""
     searxng_port: int | None = None
     cua_driver_bin: str = ""
     obsidian_vault_path: Path = Path.home() / ".my-agents" / "vault"
@@ -38,10 +37,6 @@ class Settings(BaseModel):
     dev_no_external_accounts: bool = False
     dev_dummy_vault: bool = False
     heartbeat_interval_sec: int = 1800
-
-    @property
-    def effective_light_model(self) -> str:
-        return self.light_llm_model or self.llm_model
 
     @model_validator(mode="after")
     def _disposable_defaults(self) -> "Settings":

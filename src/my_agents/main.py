@@ -120,23 +120,16 @@ def create_app(
             push.notify("approval", event.request_id)
 
     gate = ApprovalGate(event_bus.publish, on_request=notify_approval)
-    cua = (
-        cua_runner
-        if cua_runner is not None
-        else CuaRunner(
+    if cua_runner is not None:
+        cua = cua_runner
+    elif app_settings.cua_driver_bin:
+        cua = CuaRunner(
             gate=gate,
-            backend=Browser(app_settings.cua_driver_bin, worker_llm or chat_llm, trusted_hosts, app_settings.port)
-            if app_settings.cua_driver_bin
-            else None,
-            auto_approve=app_settings.cua_skip_confirmation and not app_settings.cua_driver_bin,
+            backend=Browser(app_settings.cua_driver_bin, worker_llm or chat_llm, trusted_hosts, app_settings.port),
         )
-    )
-    harness = AgentHarness(
-        app_settings,
-        bash,
-        vault,
-        cua if cua_runner is not None or app_settings.cua_driver_bin else None,
-    )
+    else:
+        cua = None
+    harness = AgentHarness(app_settings, bash, vault, cua)
     jobs = SQLiteJobStore(app_settings.db_path)
     workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
 
@@ -184,7 +177,7 @@ def create_app(
         if enable_scheduler:
             scheduler.add_cron_job(
                 _CONSOLIDATION_SCHEDULE_ID,
-                hour=getattr(app_settings, "consolidation_hour", 3),
+                hour=3,
                 callback=consolidation.run,
                 builtin=True,
             )

@@ -68,7 +68,6 @@ def test_env_overrides_and_coercion() -> None:
         env={
             "LLM_BASE_URL": "http://llm.local/v1",
             "LLM_MODEL": "big",
-            "LIGHT_LLM_MODEL": "small",
             "WORKSPACE_PATH": "/tmp/ws",
             "PORT": "9000",
             "DEV_ALLOW_INSECURE_HOST_ORIGIN": "true",
@@ -97,8 +96,3 @@ def test_arbitrary_paths_are_allowed(tmp_path: Path) -> None:
     assert load_settings(env={"WORKSPACE_PATH": "data/workspace"}).workspace_path == Path("data/workspace")
     nested = load_settings(env={"WORKSPACE_PATH": str(workspace / "a" / "b")})
     assert nested.workspace_path.parent.parent == workspace
-
-
-def test_effective_light_model() -> None:
-    assert load_settings(env={"LLM_MODEL": "big"}).effective_light_model == "big"
-    assert load_settings(env={"LLM_MODEL": "big", "LIGHT_LLM_MODEL": "small"}).effective_light_model == "small"

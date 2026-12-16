@@ -5,22 +5,21 @@ from time import monotonic
 from my_agents.config import Settings
 from my_agents.execution.models import BashResult
 
-from .container import _DEFAULT_IMAGE, AppleContainerSandbox, DockerGVisorSandbox
-from .process import _decode, _kill_process_group, _resolve_timeout, _validate_command, _validate_non_overlapping_mounts
+from .container import AppleContainerSandbox, DockerGVisorSandbox
+from .process import (
+    _decode,
+    _kill_process_group,
+    _validate_command,
+    _validate_non_overlapping_mounts,
+    validate_timeout_sec,
+)
 
 
 class BashSandbox:
     """Run commands on the host. Local dev only: the workspace is not a boundary."""
 
-    def __init__(
-        self,
-        workspace_path: Path,
-        default_timeout_sec: int = 120,
-        *,
-        vault_path: Path | None = None,
-    ) -> None:
+    def __init__(self, workspace_path: Path, *, vault_path: Path | None = None) -> None:
         self.workspace_path = workspace_path
-        self.default_timeout_sec = default_timeout_sec
         self.vault_path = vault_path
 
     @property
@@ -31,16 +30,16 @@ class BashSandbox:
     def agent_vault_path(self) -> Path | None:
         return self.vault_path.expanduser().resolve() if self.vault_path is not None else None
 
-    async def execute(self, command: str, timeout_sec: int | None = None, cwd: Path | None = None) -> BashResult:
+    async def execute(self, command: str, timeout_sec: int) -> BashResult:
         _validate_non_overlapping_mounts(self.workspace_path, self.vault_path)
         command = _validate_command(command)
-        timeout = _resolve_timeout(timeout_sec, self.default_timeout_sec)
+        timeout = validate_timeout_sec(timeout_sec)
         self.workspace_path.mkdir(parents=True, exist_ok=True)
         start = monotonic()
         spawn = asyncio.create_task(
             asyncio.create_subprocess_shell(
                 command,
-                cwd=cwd or self.workspace_path,
+                cwd=self.workspace_path,
                 executable="/bin/bash",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -75,16 +74,12 @@ class BashSandbox:
         )
 
 
-# Local dev adapter used by the factory; kept as an alias for the former name.
-LocalDevSandbox = BashSandbox
-
-
 def create_bash_sandbox(settings: Settings) -> BashSandbox | DockerGVisorSandbox | AppleContainerSandbox:
     """Pick the adapter from settings. ``gvisor`` is the default isolation mode."""
     workspace = settings.workspace_path
-    vault = getattr(settings, "obsidian_vault_path", None)
-    image = getattr(settings, "docker_image", _DEFAULT_IMAGE)
-    mode = getattr(settings, "sandbox_mode", "gvisor")
+    vault = settings.obsidian_vault_path
+    image = settings.docker_image
+    mode = settings.sandbox_mode
     if mode == "local_dev":
         return BashSandbox(workspace, vault_path=vault)
     if mode == "apple_container":

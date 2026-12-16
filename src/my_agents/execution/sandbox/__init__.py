@@ -11,7 +11,6 @@ from my_agents.execution.models import BashResult
 
 from .bash import (
     BashSandbox,
-    LocalDevSandbox,
     create_bash_sandbox,
 )
 from .container import AppleContainerSandbox, DockerGVisorSandbox
@@ -22,7 +21,6 @@ __all__ = [
     "BashResult",
     "BashSandbox",
     "DockerGVisorSandbox",
-    "LocalDevSandbox",
     "create_bash_sandbox",
     "validate_timeout_sec",
 ]
