@@ -166,7 +166,7 @@ it("sizes standalone layout to 100vh without losing the keyboard view height", (
 });
 
 it("uses the full layout at rest and confines keyboard panning to the visual viewport", () => {
-  const viewport = Object.assign(new EventTarget(), { height: 780, offsetTop: 0, scale: 1 });
+  const viewport = Object.assign(new EventTarget(), { width: 390, height: 780, offsetTop: 0, scale: 1 });
   vi.stubGlobal("visualViewport", viewport);
   const scrollTo = vi.fn();
   vi.stubGlobal("scrollTo", scrollTo);
@@ -182,6 +182,12 @@ it("uses the full layout at rest and confines keyboard panning to the visual vie
   expect(height()).toBe("440px");
   expect(style.top).toBe("100px");
 
+  // Blurring the editor (e.g. tapping the send button) while the keyboard is
+  // still visible must not snap the composer down before the click completes.
+  editor.blur();
+  expect(height()).toBe("440px");
+  expect(style.top).toBe("100px");
+
   vi.stubGlobal("scrollY", 32);
   window.dispatchEvent(new Event("scroll"));
   expect(scrollTo).toHaveBeenCalledWith(0, 0);
@@ -194,13 +200,15 @@ it("uses the full layout at rest and confines keyboard panning to the visual vie
 
   viewport.scale = 1;
   viewport.height = 780;
+  viewport.offsetTop = 0;
   viewport.dispatchEvent(new Event("resize"));
   expect(height()).toBe("");
   expect(style.top).toBe("");
 
-  viewport.height = 440;
+  // Orientation change resets the resting height to the new viewport bounds.
+  viewport.width = 844;
+  viewport.height = 390;
   viewport.dispatchEvent(new Event("resize"));
-  editor.blur();
   expect(height()).toBe("");
   expect(style.top).toBe("");
 });
