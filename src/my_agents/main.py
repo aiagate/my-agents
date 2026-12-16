@@ -188,12 +188,13 @@ def create_app(
                 callback=consolidation.run,
                 builtin=True,
             )
-            scheduler.add_interval_job(
-                _HEARTBEAT_SCHEDULE_ID,
-                seconds=app_settings.heartbeat_interval_sec,
-                callback=heartbeat,
-                builtin=True,
-            )
+            if chat_llm is not None:
+                scheduler.add_interval_job(
+                    _HEARTBEAT_SCHEDULE_ID,
+                    seconds=app_settings.heartbeat_interval_sec,
+                    callback=heartbeat,
+                    builtin=True,
+                )
             scheduler.start()
         try:
             await workers.start()

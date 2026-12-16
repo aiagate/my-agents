@@ -184,6 +184,8 @@ class ForegroundSession:
         # A periodic self-check never interrupts or queues behind a user turn.
         if heartbeat and self._turn_lock.locked():
             return ""
+        if (event is None or isinstance(event, UserMessageEvent)) and self._heartbeat_hidden and self._active_task:
+            self._active_task.cancel()
         user_message: dict[str, Any] = {"role": "user", "content": user_text}
         if isinstance(event, WorkerCompletedEvent) and event.status == "failed":
             user_message["name"] = "worker_failure"
@@ -225,6 +227,9 @@ class ForegroundSession:
             return result
         except asyncio.CancelledError:
             turn_status = "cancelled"
+            if heartbeat and self._heartbeat_hidden:
+                result = ""
+                return ""
             if self.bus and self._owner and self._owner.data.get("stopped"):
                 await self.bus.mark_interrupted(turn_id)
             raise
@@ -321,13 +326,13 @@ class ForegroundSession:
         committed = not heartbeat or started
         if heartbeat and committed:
             self._reveal_heartbeat()
-        buffered: list[dict[str, Any]] = []
+        pending_user: dict[str, Any] | None = None
         if not started:
             current = user_message["content"]
             if isinstance(current, list):
                 current = model_history([user_message])[0].parts[0].content
             if heartbeat:
-                buffered.append(user_message)
+                pending_user = user_message
             else:
                 if owner:
                     owner.save(offset=len(history))
@@ -344,11 +349,9 @@ class ForegroundSession:
                 return
             if owner:
                 owner.save(offset=len(history))
-            if buffered:
-                entries = list(buffered)
-                buffered.clear()
-                self.history.append(*entries)
-                history.extend(entries)
+            if pending_user is not None:
+                self.history.append(pending_user)
+                history.append(pending_user)
             if owner:
                 owner.save(started=True)
             committed = True
@@ -359,9 +362,7 @@ class ForegroundSession:
                 # AG-UI stores the original thinking field and provider in encrypted_value.
                 exclude = {"id"} if item.role == "reasoning" else {"id", "encrypted_value"}
                 entry = item.model_dump(mode="json", exclude_none=True, exclude=exclude)
-                if not committed:
-                    buffered.append(entry)
-                    continue
+                assert committed
                 self.history.append(entry)
                 history.append(entry)
                 self._notify_change()

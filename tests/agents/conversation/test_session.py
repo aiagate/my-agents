@@ -476,6 +476,38 @@ async def test_heartbeat_quiet_check_hides_its_internal_busy_state(tmp_path: Pat
 
 
 @pytest.mark.anyio
+async def test_user_message_cancels_hidden_heartbeat(tmp_path: Path, bus: EventBus) -> None:
+    entered = asyncio.Event()
+    calls = 0
+
+    class SlowModel(ScriptedModel):
+        async def answer(self, messages, info):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await asyncio.Event().wait()
+            return await super().answer(messages, info)
+
+    session = _session(tmp_path, bus, SlowModel([reply("user reply")]))
+    finished = []
+    session.on_finish = lambda *args: finished.append(args)
+    heartbeat = asyncio.create_task(session.handle_event(HeartbeatEvent()))
+    await asyncio.wait_for(entered.wait(), 1)
+    assert session.snapshot().busy is False
+
+    async with asyncio.timeout(2):
+        assert await session.run_turn("hello") == "user reply"
+    assert await heartbeat == ""
+    assert session.history.load() == [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "user reply"},
+    ]
+    assert len(finished) == 1
+    assert finished[0][0] is None and finished[0][2] == "user reply"
+
+
+@pytest.mark.anyio
 async def test_heartbeat_failure_keeps_the_error_notification_path(tmp_path: Path, bus: EventBus) -> None:
     session = _session(tmp_path, bus, ScriptedModel([RuntimeError("llm down")]))
     finished = []

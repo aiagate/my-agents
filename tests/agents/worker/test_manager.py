@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from models import ScriptedModel, call, reply
@@ -218,6 +219,61 @@ async def test_get_and_list_jobs(tmp_path: Path, bus: EventBus, store: SQLiteJob
 
         with pytest.raises(ValueError):
             await manager.submit("unknown", "x")
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_resuming_dedupe_only_reuses_matching_jobs(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    manager = await _start_manager(tmp_path, bus, store, llm=ScriptedModel([reply("worker done")] * 3))
+    try:
+        parent = store.checkpoint("turn:parent")
+        parent.save(resuming=True)
+        base = {"parent": parent.owner, "timeout_sec": 10}
+        await store.create_job("failed", "general", {**base, "prompt": "work", "dispatch_id": "old"}, status="failed")
+        await store.create_job("done", "general", {**base, "prompt": "same", "dispatch_id": "done"}, status="completed")
+        await store.create_job(
+            "other-timeout", "general", {**base, "prompt": "timeout", "timeout_sec": 20}, status="completed"
+        )
+        await store.create_job(
+            "running", "general", {**base, "prompt": "active", "dispatch_id": "active"}, status="running"
+        )
+        with parent.activate():
+            assert (
+                await manager.submit("general", "active", timeout_sec=10, dispatch_id="different")
+            ).job_id == "running"
+            assert (await manager.submit("general", "other", timeout_sec=10, dispatch_id="done")).job_id == "done"
+            assert (await manager.submit("general", "work", timeout_sec=10, dispatch_id="old")).job_id == "failed"
+            retried = await manager.submit("general", "work", timeout_sec=10, dispatch_id="new")
+            assert retried.job_id not in {"failed", "done"}
+            new_timeout = await manager.submit("general", "timeout", timeout_sec=30, dispatch_id="new-timeout")
+            assert new_timeout.job_id not in {"other-timeout", "failed", "done"}
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("initial", ["running", "completed"])
+async def test_restart_finish_notifies_once_and_publishes_pending_completion(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore, initial: Literal["running", "completed"]
+) -> None:
+    event = WorkerCompletedEvent(task_id="job", kind="general", status="completed", summary="saved")
+    await store.create_job("job", "general", {"prompt": "work", "timeout_sec": None}, status=initial)
+    store.checkpoint("job").save(completion=event.model_dump())
+    manager = BackgroundWorkerManager(
+        bus.publish,
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        ScriptedModel([]),
+        jobs=store,
+    )
+    seen = []
+    manager.on_status = lambda job, status: seen.append((job.job_id, status))
+    try:
+        await manager.start()
+        assert seen == ([("job", "completed")] if initial == "running" else [])
+        assert store.checkpoint("job").data == {}
+        published = await asyncio.wait_for(bus.next_event(), timeout=2)
+        assert published.event_id == event.event_id
     finally:
         await manager.stop()
 

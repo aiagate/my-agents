@@ -223,3 +223,13 @@ def test_cua_tool_not_exposed_without_driver(tmp_path: Path) -> None:
     test_client, app = _client(tmp_path)
     assert "run_cua" not in app.state.workers.harness.tools().tools
     assert app.state.cua_runner is not None
+
+
+@pytest.mark.anyio
+async def test_unconfigured_llm_does_not_register_heartbeat(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    app = create_app(settings, bash_sandbox=BashSandbox(settings.workspace_path))
+    async with app.router.lifespan_context(app):
+        job_ids = {job.id for job in app.state.scheduler.list_jobs(builtin=True)}
+        assert "daily_consolidation" in job_ids
+        assert "heartbeat" not in job_ids

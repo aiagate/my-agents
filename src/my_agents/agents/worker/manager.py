@@ -108,12 +108,22 @@ class BackgroundWorkerManager:
         if parent := recovery.current.get():
             payload.update(parent=parent.owner, dispatch_id=dispatch_id)
             if parent.data.get("resuming"):
-                for previous in await self.list_jobs():
+                previous_jobs = await self.list_jobs()
+                for previous in previous_jobs:
+                    if (
+                        previous.payload.get("parent") == parent.owner
+                        and dispatch_id is not None
+                        and previous.payload.get("dispatch_id") == dispatch_id
+                    ):
+                        return previous
+                for previous in previous_jobs:
                     if (
                         previous.payload.get("parent") == parent.owner
                         and previous.kind == kind
                         and previous.payload["prompt"] == prompt
                         and previous.payload.get("metadata") == payload.get("metadata")
+                        and previous.payload.get("timeout_sec") == timeout_sec
+                        and previous.status in ("queued", "running", "completed")
                     ):
                         return previous
         job = await self.jobs.create_job(task_id or uuid4().hex[:12], kind, payload)
@@ -251,7 +261,10 @@ class BackgroundWorkerManager:
                 item.mark("failed")
             # Keep the same event ID across a crash on either side of publication.
             status = "completed" if event.status == "completed" else "failed"
-            self._notify_status(await self.jobs.update_job(event.task_id, status=status, result_summary=event.summary))
+            previous = await self.jobs.get_job(event.task_id)
+            updated = await self.jobs.update_job(event.task_id, status=status, result_summary=event.summary)
+            if previous.status not in ("completed", "failed"):
+                self._notify_status(updated)
             await self.publish(event)
             self.jobs.checkpoint(event.task_id).clear()
 
