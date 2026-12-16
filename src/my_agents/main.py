@@ -55,6 +55,14 @@ _CONSOLIDATION_SCHEDULE_ID = "daily_consolidation"
 _HEARTBEAT_SCHEDULE_ID = "heartbeat"
 
 
+class _PwaFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if path in {".", "index.html", "sw.js"}:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def _is_allowed_host_origin(headers: Mapping[str, str], scheme: str, allowed_hosts: set[str]) -> bool:
     """Reject DNS rebinding and cross-site hijacking before serving."""
     host_header = headers.get("host")
@@ -275,7 +283,7 @@ def create_app(
         async def pwa_redirect() -> RedirectResponse:
             return RedirectResponse(url="/pwa/", status_code=307)
 
-        app.mount("/pwa", StaticFiles(directory=str(resolved_pwa_dir), html=True), name="pwa")
+        app.mount("/pwa", _PwaFiles(directory=str(resolved_pwa_dir), html=True), name="pwa")
     else:
 
         @app.get("/pwa", include_in_schema=False)

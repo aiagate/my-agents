@@ -321,6 +321,8 @@ def test_pwa_static_serving_and_manifest(tmp_path: Path) -> None:
     (pwa_dist / "index.html").write_text("<!doctype html><html><body>my-agents pwa</body></html>", encoding="utf-8")
     (pwa_dist / "manifest.webmanifest").write_text('{"name":"my-agents"}', encoding="utf-8")
     (pwa_dist / "sw.js").write_text("self.addEventListener('install', () => {});", encoding="utf-8")
+    (pwa_dist / "assets").mkdir()
+    (pwa_dist / "assets" / "app.js").write_text("console.log('app');", encoding="utf-8")
 
     app = create_app(
         settings,
@@ -336,6 +338,7 @@ def test_pwa_static_serving_and_manifest(tmp_path: Path) -> None:
         index = client.get("/pwa/")
         assert index.status_code == 200
         assert "my-agents pwa" in index.text
+        assert index.headers["cache-control"] == "no-cache"
 
         manifest = client.get("/pwa/manifest.webmanifest")
         assert manifest.status_code == 200
@@ -344,6 +347,11 @@ def test_pwa_static_serving_and_manifest(tmp_path: Path) -> None:
         sw = client.get("/pwa/sw.js")
         assert sw.status_code == 200
         assert "javascript" in sw.headers["content-type"]
+        assert sw.headers["cache-control"] == "no-cache"
+
+        asset = client.get("/pwa/assets/app.js")
+        assert asset.status_code == 200
+        assert "cache-control" not in asset.headers
 
 
 async def _next_event(stream, event_type: str) -> dict[str, Any]:
