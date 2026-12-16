@@ -2,6 +2,7 @@
   import {
     mdiArrowUp,
     mdiCheck,
+    mdiChevronRight,
     mdiClose,
     mdiDownload,
     mdiPlus,
@@ -544,27 +545,25 @@
               {#each calls as call (call.id)}
                 {@const result = toolResults.get(call.id)}
                 {@const args = formatToolArgs(call.function.name, call.function.arguments)}
-                <div class="tool-card">
-                  <div class="tool-header">
+                <details class="tool-card">
+                  <summary class="tool-header">
+                    <span class="tool-chevron"><Icon path={mdiChevronRight} size={16} /></span>
                     <span class="tool-name">{call.function.name}</span>
                     {#if result}
                       <span class="tool-status tool-status-done" role="img" aria-label="完了" title="完了">
-                        <Icon path={mdiCheck} />
+                        <Icon path={mdiCheck} size={16} />
                       </span>
                     {:else}
                       <span class="tool-status tool-status-running" role="img" aria-label="実行中" title="実行中">
                         <span class="spinner"></span>
                       </span>
                     {/if}
+                  </summary>
+                  <div class="tool-body">
+                    {#if args}<pre class="tool-pre">{args}</pre>{/if}
+                    {#if result}<pre class="tool-pre">{formatToolOutput(call.function.name, result) || "(empty)"}</pre>{/if}
                   </div>
-                  {#if args}<pre class="tool-pre">{args}</pre>{/if}
-                  {#if result}
-                    <details class="tool-details">
-                      <summary>結果を表示</summary>
-                      <pre class="tool-pre">{formatToolOutput(call.function.name, result) || "(empty)"}</pre>
-                    </details>
-                  {/if}
-                </div>
+                </details>
               {/each}
             </div>
           {/if}

@@ -93,6 +93,42 @@ it("labels worker approvals but not approvals for the active turn", () => {
     .toEqual(["承認リクエスト", "承認リクエスト worker-1"]);
 });
 
+it("collapses tool calls with name and status, revealing args and result on expand", () => {
+  const { source, target } = render();
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "MESSAGES_SNAPSHOT",
+      messages: [
+        {
+          id: "assistant-1",
+          role: "assistant",
+          content: "",
+          toolCalls: [{
+            id: "call-1",
+            type: "function",
+            function: { name: "dispatch_worker", arguments: JSON.stringify({ task: "調査" }) },
+          }],
+        },
+        { id: "tool-1", role: "tool", toolCallId: "call-1", content: "RESULT_TEXT" },
+      ],
+    }),
+  });
+  flushSync();
+  const card = target.querySelector<HTMLDetailsElement>("details.tool-card")!;
+  expect(card).toBeTruthy();
+  expect(card.open).toBe(false);
+  expect(card.querySelector(".tool-name")?.textContent).toBe("dispatch_worker");
+  expect(card.querySelector(".tool-header .tool-chevron svg")).toBeTruthy();
+  expect(card.querySelector('[aria-label="完了"]')).toBeTruthy();
+  expect(card.querySelector(".tool-details")).toBeNull();
+
+  card.open = true;
+  card.dispatchEvent(new Event("toggle"));
+  flushSync();
+  const pres = [...card.querySelectorAll(".tool-body .tool-pre")].map((el) => el.textContent);
+  expect(pres).toEqual(['{\n  "task": "調査"\n}', "RESULT_TEXT"]);
+});
+
 it("keeps multiline drafts editable during a turn and offline without sending on IME confirmation or reconnection", () => {
   sessionStorage.setItem("my-agents.draft", "前の下書き");
   const { fetch, editor, button, source } = render();

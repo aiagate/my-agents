@@ -16,7 +16,6 @@
   --danger-border: #592629;
   --danger-text: #ffd5d5;
   --danger-button-text: #ffd7d7;
-  --tool-name: #b7d7ca;
   --tool-status-done: #8be2be;
   --tool-pre-bg: #0b0d11;
   --tool-pre-text: #d6deeb;
@@ -45,7 +44,6 @@
     --danger-border: #ffa198;
     --danger-text: #82071e;
     --danger-button-text: #a40e26;
-    --tool-name: #116149;
     --tool-status-done: #0f7b52;
     --tool-pre-bg: #f0f3f6;
     --tool-pre-text: #24292f;
@@ -73,7 +71,6 @@
   --danger-border: #ffa198;
   --danger-text: #82071e;
   --danger-button-text: #a40e26;
-  --tool-name: #116149;
   --tool-status-done: #0f7b52;
   --tool-pre-bg: #f0f3f6;
   --tool-pre-text: #24292f;
@@ -294,26 +291,57 @@ body,
 
 .tool-card {
   align-self: stretch;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tool-card[open] {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px 12px;
-  font-size: 13px;
+  border-color: var(--border);
 }
 
 .tool-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 8px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  color: var(--muted);
+}
+
+.tool-header::-webkit-details-marker {
+  display: none;
+}
+
+.tool-chevron {
+  display: inline-flex;
+  flex: 0 0 auto;
+  transition: transform 0.15s ease;
+}
+
+.tool-card[open] .tool-chevron {
+  transform: rotate(90deg);
 }
 
 .tool-name {
   overflow-wrap: anywhere;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 600;
-  color: var(--tool-name);
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tool-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 8px 8px;
 }
 
 .tool-status {
@@ -321,10 +349,9 @@ body,
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+  width: 20px;
+  height: 20px;
   border-radius: 999px;
-  background: var(--surface-alt);
   color: var(--muted);
 }
 
@@ -362,22 +389,6 @@ body,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--tool-pre-text);
-}
-
-.tool-details {
-  margin-top: 8px;
-}
-
-.tool-details summary {
-  cursor: pointer;
-  color: var(--muted);
-  font-size: 14px;
-  padding-block: 8px;
-  user-select: none;
-}
-
-.tool-details .tool-pre {
-  margin-top: 6px;
 }
 
 .approval-card {
@@ -441,6 +452,10 @@ body,
   .status-dot,
   .spinner {
     animation: none;
+  }
+
+  .tool-chevron {
+    transition: none;
   }
 }
 
