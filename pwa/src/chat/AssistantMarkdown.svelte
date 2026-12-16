@@ -2,16 +2,16 @@
   import { Streamdown, createCodePlugin, createMathPlugin, mermaid } from "streamdown-svelte";
   import DiagramError from "./DiagramError.svelte";
   import "./markdown.css";
-
-  const streamingPlugins = {
-    code: createCodePlugin({ themes: ["github-dark", "github-dark"] }),
-    math: createMathPlugin({ singleDollarTextMath: true }),
-  };
-  const plugins = { ...streamingPlugins, mermaid };
 </script>
 
 <script lang="ts">
-  let { text, streaming }: { text: string; streaming: boolean } = $props();
+  let { text, streaming, theme = "dark" }: { text: string; streaming: boolean; theme?: "light" | "dark" } = $props();
+  const codeTheme = $derived(theme === "light" ? "github-light" : "github-dark");
+  const streamingPlugins = $derived({
+    code: createCodePlugin({ themes: [codeTheme, codeTheme] }),
+    math: createMathPlugin({ singleDollarTextMath: true }),
+  });
+  const plugins = $derived({ ...streamingPlugins, mermaid });
 </script>
 
 <div class="bubble bubble-assistant">
@@ -20,7 +20,7 @@
     mode={streaming ? "streaming" : "static"}
     isAnimating={streaming}
     plugins={streaming ? streamingPlugins : plugins}
-    mermaidConfig={{ theme: "dark", securityLevel: "strict" }}
+    mermaidConfig={{ theme: theme === "light" ? "default" : "dark", securityLevel: "strict" }}
     mermaid={{ errorComponent: DiagramError }}
     skipHtml
   >

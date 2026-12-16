@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { mdiClockOutline, mdiClose } from "@mdi/js";
+  import Icon from "../Icon.svelte";
+
   type Schedule = {
     job_id: string;
     builtin: boolean;
@@ -112,12 +115,17 @@
   }
 </script>
 
-<button class="btn" type="button" aria-haspopup="dialog" onclick={open}>定時タスク</button>
+<button class="btn icon-btn" type="button" aria-haspopup="dialog" aria-label="定時タスク" title="定時タスク"
+  onclick={open}>
+  <Icon path={mdiClockOutline} />
+</button>
 
 <dialog bind:this={dialog} aria-labelledby="schedules-title">
   <div class="row">
     <h2 id="schedules-title">{adding ? "タスクの設定" : "定時タスク"}</h2>
-    <button class="btn close" type="button" aria-label="閉じる" onclick={() => dialog.close()}>×</button>
+    <button class="btn close icon-btn" type="button" aria-label="閉じる" title="閉じる" onclick={() => dialog.close()}>
+      <Icon path={mdiClose} />
+    </button>
   </div>
   {#if adding}
     <form onsubmit={save}>
@@ -199,7 +207,7 @@
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .row > div { flex: 1; min-width: 0; }
   h2 { margin: 0; font-size: 18px; }
-  .close { font-size: 22px; margin-right: -10px; background: transparent; border: none; }
+  .close { margin-right: -10px; background: transparent; border: none; }
   p { margin: 6px 0 0; color: var(--muted); line-height: 1.5; font-size: 13px; }
   .empty { margin: 28px 0; text-align: center; }
   ul { margin: 14px 0; padding: 0; }
@@ -233,6 +241,6 @@
     cursor: pointer;
   }
   .frequency label:has(:checked) { border-color: var(--accent); background: var(--user-bg); }
-  [role="alert"] { color: #ffd5d5; }
-  [role="status"] { color: #8be2be; }
+  [role="alert"] { color: var(--danger-text); }
+  [role="status"] { color: var(--tool-status-done); }
 </style>

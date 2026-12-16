@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { mdiBell, mdiBellOutline } from "@mdi/js";
   import { onMount } from "svelte";
+  import Icon from "../Icon.svelte";
   import { getServiceWorkerRegistration } from "../sw";
 
   const kinds = [
@@ -141,7 +143,10 @@
   }
 </script>
 
-<button type="button" class="btn" aria-expanded={open} onclick={() => open = !open}>通知</button>
+<button type="button" class="btn icon-btn" aria-label="通知" title="通知" aria-expanded={open}
+  onclick={() => open = !open}>
+  <Icon path={subscription ? mdiBell : mdiBellOutline} />
+</button>
 {#if open}
   <section aria-label="通知設定">
     <strong>この端末の通知</strong>
@@ -192,7 +197,7 @@
     border-radius: 12px;
     padding: 16px;
     background: var(--surface);
-    box-shadow: 0 8px 28px #0006;
+    box-shadow: 0 8px 28px var(--shadow);
     font-size: 14px;
   }
   fieldset { margin: 12px 0; padding: 0; border: 0; }

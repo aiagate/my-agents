@@ -13,6 +13,21 @@
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa/icons/icon-192.png" />
     <link rel="apple-touch-icon" sizes="192x192" href="/pwa/icons/icon-192.png" />
     <title>my-agents</title>
+    <script>
+      (() => {
+        const media = matchMedia("(prefers-color-scheme: dark)");
+        let mode = "system";
+        try {
+          const saved = localStorage.getItem("my-agents-theme");
+          if (saved === "system" || saved === "light" || saved === "dark") mode = saved;
+        } catch {}
+        const resolved = mode === "system" ? (media.matches ? "dark" : "light") : mode;
+        if (mode === "system") document.documentElement.removeAttribute("data-theme");
+        else document.documentElement.dataset.theme = mode;
+        document.querySelector('meta[name="theme-color"]')
+          ?.setAttribute("content", resolved === "dark" ? "#0f1115" : "#f6f8fa");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

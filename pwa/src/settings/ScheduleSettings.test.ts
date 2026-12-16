@@ -31,7 +31,8 @@ async function render(...tasks: (typeof daily)[]) {
   dialog.showModal = () => { dialog.open = true; };
   dialog.close = () => { dialog.open = false; };
   const click = (text: string) => {
-    const button = [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === text);
+    const button = [...target.querySelectorAll("button")].find((b) =>
+      b.getAttribute("aria-label") === text || b.textContent?.trim() === text);
     expect(button?.disabled, text).toBe(false);
     button!.click();
     flushSync();

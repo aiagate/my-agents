@@ -1,4 +1,17 @@
 <script lang="ts">
+  import {
+    mdiArrowUp,
+    mdiCheck,
+    mdiClose,
+    mdiDownload,
+    mdiPlus,
+    mdiRefresh,
+    mdiStop,
+    mdiThemeLightDark,
+    mdiWeatherNight,
+    mdiWhiteBalanceSunny,
+  } from "@mdi/js";
+  import Icon from "./Icon.svelte";
   import PushSettings from "./settings/PushSettings.svelte";
   import ScheduleSettings from "./settings/ScheduleSettings.svelte";
   import AssistantMarkdown from "./chat/AssistantMarkdown.svelte";
@@ -26,6 +39,26 @@
 
   const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
   const DRAFT_KEY = "my-agents.draft";
+  const THEME_KEY = "my-agents-theme";
+
+  type ThemeMode = "system" | "light" | "dark";
+  const themeLabels: Record<ThemeMode, string> = { system: "OS に合わせる", light: "ライト", dark: "ダーク" };
+  const themeIcons: Record<ThemeMode, string> = {
+    system: mdiThemeLightDark,
+    light: mdiWhiteBalanceSunny,
+    dark: mdiWeatherNight,
+  };
+  const themeColors: Record<"light" | "dark", string> = { light: "#f6f8fa", dark: "#0f1115" };
+
+  function readTheme(): ThemeMode {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === "system" || saved === "light" || saved === "dark") return saved;
+    } catch {
+      // Fall back to the OS theme when browser storage is unavailable.
+    }
+    return "system";
+  }
 
   interface BeforeInstallPromptEvent extends Event {
     prompt(): Promise<void>;
@@ -114,6 +147,9 @@
   let isHydrating = $state(true);
   let errorText = $state<string | null>(null);
   let installPrompt = $state<BeforeInstallPromptEvent | null>(null);
+  let theme = $state<ThemeMode>(readTheme());
+  let systemDark = $state(false);
+  const resolvedTheme: "light" | "dark" = $derived(theme === "system" ? (systemDark ? "dark" : "light") : theme);
   let timingLocalId = "";
   let sendStartedAt = 0;
   let firstDisplayMeasured = false;
@@ -176,6 +212,15 @@
       },
     };
   }
+
+  onMount(() => {
+    const media = typeof window.matchMedia === "function" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    if (!media) return;
+    systemDark = media.matches;
+    const onChange = (event: MediaQueryListEvent) => { systemDark = event.matches; };
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  });
 
   onMount(() => {
     const onBeforeInstallPrompt = (event: Event) => {
@@ -255,6 +300,23 @@
       agent.abortRun();
     };
   });
+
+  $effect(() => {
+    const root = document.documentElement;
+    if (theme === "system") root.removeAttribute("data-theme");
+    else root.dataset.theme = theme;
+    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+      ?.setAttribute("content", themeColors[resolvedTheme]);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Theme switching still works in memory when browser storage is unavailable.
+    }
+  });
+
+  function cycleTheme() {
+    theme = theme === "system" ? "light" : theme === "light" ? "dark" : "system";
+  }
 
   function reconnect() {
     offline = !navigator.onLine;
@@ -411,13 +473,22 @@
       {/if}
     </div>
     <div class="header-actions">
+      <button type="button" class="btn icon-btn" onclick={cycleTheme}
+        aria-label={`テーマ: ${themeLabels[theme]}`} title={`テーマ: ${themeLabels[theme]}`}>
+        <Icon path={themeIcons[theme]} />
+      </button>
       {#if !connected}
-        <button type="button" class="btn" onclick={reconnect}>再接続</button>
+        <button type="button" class="btn icon-btn" aria-label="再接続" title="再接続" onclick={reconnect}>
+          <Icon path={mdiRefresh} />
+        </button>
       {/if}
       <ScheduleSettings />
       <PushSettings />
       {#if installPrompt}
-        <button type="button" class="btn btn-primary" onclick={handleInstall}>インストール</button>
+        <button type="button" class="btn btn-primary icon-btn" aria-label="インストール" title="インストール"
+          onclick={handleInstall}>
+          <Icon path={mdiDownload} />
+        </button>
       {/if}
     </div>
   </header>
@@ -425,7 +496,10 @@
   {#if errorText}
     <div class="error-banner" role="alert">
       <span>{errorText}</span>
-      <button type="button" class="error-close" aria-label="エラーを閉じる" onclick={() => errorText = null}>×</button>
+      <button type="button" class="error-close" aria-label="エラーを閉じる" title="エラーを閉じる"
+        onclick={() => errorText = null}>
+        <Icon path={mdiClose} />
+      </button>
     </div>
   {/if}
 
@@ -465,7 +539,7 @@
           {#if text.trim() || calls.length}
             <div class="msg-row">
               {#if text.trim()}
-                <AssistantMarkdown {text} streaming={message.id === streamingId} />
+                <AssistantMarkdown {text} streaming={message.id === streamingId} theme={resolvedTheme} />
               {/if}
               {#each calls as call (call.id)}
                 {@const result = toolResults.get(call.id)}
@@ -473,7 +547,15 @@
                 <div class="tool-card">
                   <div class="tool-header">
                     <span class="tool-name">{call.function.name}</span>
-                    <span class="tool-status" class:tool-status-done={!!result}>{result ? "完了" : "実行中"}</span>
+                    {#if result}
+                      <span class="tool-status tool-status-done" role="img" aria-label="完了" title="完了">
+                        <Icon path={mdiCheck} />
+                      </span>
+                    {:else}
+                      <span class="tool-status tool-status-running" role="img" aria-label="実行中" title="実行中">
+                        <span class="spinner"></span>
+                      </span>
+                    {/if}
                   </div>
                   {#if args}<pre class="tool-pre">{args}</pre>{/if}
                   {#if result}
@@ -527,8 +609,10 @@
         void selectAttachments(Array.from(event.currentTarget.files ?? []));
         event.currentTarget.value = "";
       }} />
-    <button class="btn attach" type="button" onclick={() => fileRef.click()} disabled={reading}
-      aria-label="画像・音声ファイルを添付" title="画像・音声ファイルを添付">＋</button>
+    <button class="btn attach icon-btn" type="button" onclick={() => fileRef.click()} disabled={reading}
+      aria-label="画像・音声ファイルを添付" title="画像・音声ファイルを添付">
+      <Icon path={mdiPlus} />
+    </button>
     <textarea
       bind:this={editor}
       class="composer-input"
@@ -545,12 +629,14 @@
       }}
     ></textarea>
     {#if session.activeTurnId}
-      <button type="button" class="btn btn-danger" disabled={stopping || !connected} onclick={stop}>
-        {stopping ? "停止中…" : "停止"}
+      <button type="button" class="btn btn-danger icon-btn" disabled={stopping || !connected} onclick={stop}
+        aria-label={stopping ? "停止中" : "停止"} title={stopping ? "停止中" : "停止"}>
+        <Icon path={mdiStop} />
       </button>
     {:else}
-      <button type="submit" class="btn btn-primary" disabled={blocked || (!input.trim() && !attachments.length)}>
-        送信
+      <button type="submit" class="btn btn-primary icon-btn" aria-label="送信" title="送信"
+        disabled={blocked || (!input.trim() && !attachments.length)}>
+        <Icon path={mdiArrowUp} />
       </button>
     {/if}
   </form>

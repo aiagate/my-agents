@@ -37,7 +37,8 @@ function render() {
     fetch,
     target,
     editor: target.querySelector("textarea")!,
-    button: (text: string) => [...target.querySelectorAll("button")].find((b) => b.textContent?.trim() === text),
+    button: (label: string) => [...target.querySelectorAll("button")].find((b) =>
+      b.getAttribute("aria-label") === label || b.textContent?.trim() === label),
     source: () => SessionSource.instances.at(-1)!,
   };
 }
@@ -45,6 +46,8 @@ function render() {
 afterEach(() => {
   SessionSource.instances = [];
   sessionStorage.clear();
+  localStorage.clear();
+  document.documentElement.removeAttribute("data-theme");
   vi.unstubAllGlobals();
 });
 
@@ -226,4 +229,109 @@ it("logs local receive-to-display timing without message content", async () => {
   expect(lines).toContain('"clock":"performance"');
   expect(lines).toContain('"turn_id":"' + "a".repeat(32) + '"');
   expect(lines).not.toContain("SECRET_MESSAGE");
+});
+
+function stubColorScheme(initialDark: boolean) {
+  let matches = initialDark;
+  const listeners = new Set<(event: MediaQueryListEvent) => void>();
+  const media = {
+    get matches() { return matches; },
+    addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.add(listener),
+    removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => listeners.delete(listener),
+  };
+  vi.stubGlobal("matchMedia", () => media);
+  return {
+    set(dark: boolean) {
+      matches = dark;
+      for (const listener of listeners) listener({ matches: dark } as MediaQueryListEvent);
+      flushSync();
+    },
+  };
+}
+
+it("cycles the theme, persists it, and updates data-theme and theme-color", () => {
+  const meta = document.createElement("meta");
+  meta.name = "theme-color";
+  document.head.append(meta);
+  onTestFinished(() => meta.remove());
+  stubColorScheme(false);
+  const { button } = render();
+  const theme = () => button("テーマ: OS に合わせる") ?? [...document.querySelectorAll<HTMLButtonElement>("button")]
+    .find((b) => b.getAttribute("aria-label")?.startsWith("テーマ: "))!;
+  expect(theme().getAttribute("aria-label")).toBe("テーマ: OS に合わせる");
+  expect(theme().title).toBe("テーマ: OS に合わせる");
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  expect(meta.content).toBe("#f6f8fa");
+
+  theme().click();
+  flushSync();
+  expect(theme().getAttribute("aria-label")).toBe("テーマ: ライト");
+  expect(document.documentElement.dataset.theme).toBe("light");
+  expect(meta.content).toBe("#f6f8fa");
+  expect(localStorage.getItem("my-agents-theme")).toBe("light");
+
+  theme().click();
+  flushSync();
+  expect(theme().getAttribute("aria-label")).toBe("テーマ: ダーク");
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(meta.content).toBe("#0f1115");
+  expect(localStorage.getItem("my-agents-theme")).toBe("dark");
+
+  theme().click();
+  flushSync();
+  expect(theme().getAttribute("aria-label")).toBe("テーマ: OS に合わせる");
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  expect(meta.content).toBe("#f6f8fa");
+  expect(localStorage.getItem("my-agents-theme")).toBe("system");
+});
+
+it("restores the saved theme before render", () => {
+  localStorage.setItem("my-agents-theme", "dark");
+  stubColorScheme(false);
+  render();
+  expect(document.documentElement.dataset.theme).toBe("dark");
+});
+
+it("follows OS color-scheme changes while using the system theme", () => {
+  const meta = document.createElement("meta");
+  meta.name = "theme-color";
+  document.head.append(meta);
+  onTestFinished(() => meta.remove());
+  const colorScheme = stubColorScheme(false);
+  render();
+  expect(meta.content).toBe("#f6f8fa");
+
+  colorScheme.set(true);
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  expect(meta.content).toBe("#0f1115");
+
+  const theme = [...document.querySelectorAll<HTMLButtonElement>("button")]
+    .find((b) => b.getAttribute("aria-label")?.startsWith("テーマ: "))!;
+  theme.click();
+  flushSync();
+  theme.click();
+  flushSync();
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(theme.getAttribute("aria-label")).toBe("テーマ: ダーク");
+
+  colorScheme.set(false);
+  expect(document.documentElement.dataset.theme).toBe("dark");
+  expect(meta.content).toBe("#0f1115");
+
+  theme.click();
+  flushSync();
+  expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+  expect(meta.content).toBe("#f6f8fa");
+});
+
+it("icon-only buttons keep accessible names", () => {
+  const { button, source, target } = render();
+  expect(button("画像・音声ファイルを添付")?.title).toBe("画像・音声ファイルを添付");
+  expect(button("送信")?.title).toBe("送信");
+  expect(button("定時タスク")?.title).toBe("定時タスク");
+  expect(button("通知")?.title).toBe("通知");
+  expect(button("再接続")?.title).toBe("再接続");
+  expect(target.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+  source().sync("turn-1");
+  expect(button("停止")?.title).toBe("停止");
 });

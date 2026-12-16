@@ -30,7 +30,10 @@ it("restores device preferences, saves changes and rolls back a failed update", 
     vi.unstubAllGlobals();
   });
   flushSync();
-  target.querySelector("button")!.click();
+  const trigger = target.querySelector("button")!;
+  expect(trigger.getAttribute("aria-label")).toBe("通知");
+  expect(trigger.title).toBe("通知");
+  trigger.click();
   const checked = () => [...target.querySelectorAll("input")].map(input => input.checked);
   await vi.waitFor(() => expect(checked()).toEqual([true, false, true, true, true, true, true, true, false]));
   expect(fetch.mock.calls[1][0]).toBe("/api/push/subscriptions");

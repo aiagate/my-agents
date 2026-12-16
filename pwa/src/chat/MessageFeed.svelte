@@ -78,6 +78,6 @@
     gap: 5px;
     border-radius: 24px;
     background: var(--surface-alt);
-    box-shadow: 0 3px 12px #0006;
+    box-shadow: 0 3px 12px var(--shadow);
   }
 </style>
