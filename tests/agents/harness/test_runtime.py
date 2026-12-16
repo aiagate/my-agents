@@ -1,14 +1,19 @@
-"""Harness toolsets and raw CUA MCP integration."""
+"""Harness toolsets and generic MCP integration."""
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
 import pytest
-from fastmcp.client.transports import StdioTransport
+from mcp_server import write_mcp_server
 from models import ScriptedModel, call, reply
 from pydantic_ai import Agent
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import RunContext
+from pydantic_ai.toolsets import PrefixedToolset
+from pydantic_ai.usage import RunUsage
 
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
@@ -25,55 +30,118 @@ class FakeSandbox:
         return BashResult("", "", 0, False, 1)
 
 
-def _settings(tmp_path: Path, *, cua_driver_bin: str = "") -> Settings:
+def _settings(tmp_path: Path, *, mcp_config_path: Path | None = None) -> Settings:
     return Settings(
         workspace_path=tmp_path / "workspace",
         obsidian_vault_path=tmp_path / "vault",
         db_path=tmp_path / "db",
-        cua_driver_bin=cua_driver_bin,
+        mcp_config_path=mcp_config_path,
     )
 
 
-def _driver(tmp_path: Path) -> Path:
-    path = tmp_path / "cua-driver"
-    path.write_text(
-        f"""#!{sys.executable}
-from mcp.server import MCPServer
-
-server = MCPServer("cua-server")
-
-
-@server.tool()
-def echo(text: str) -> str:
-    return text
-
-
-server.run()
-""",
-        encoding="utf-8",
-    )
-    path.chmod(0o755)
+def _config(tmp_path: Path, servers: dict) -> Path:
+    path = tmp_path / "mcp.json"
+    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
     return path
 
 
-def test_cua_driver_is_connected_as_raw_mcp_toolset(tmp_path: Path) -> None:
-    driver = _driver(tmp_path)
-    harness = AgentHarness(_settings(tmp_path, cua_driver_bin=str(driver)), FakeSandbox())
+def _ctx() -> RunContext[None]:
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
-    [toolset] = harness.cua_toolsets()
-    assert isinstance(toolset, MCPToolset)
-    transport = toolset.client.transport
-    assert isinstance(transport, StdioTransport)
-    assert transport.command == str(driver)
-    assert transport.args == ["mcp"]
 
-    assert AgentHarness(_settings(tmp_path), FakeSandbox()).cua_toolsets() == []
-    assert set(AgentHarness(_settings(tmp_path), FakeSandbox()).tools().tools) == {"execute_bash"}
+def test_without_mcp_config_no_toolsets(tmp_path: Path) -> None:
+    harness = AgentHarness(_settings(tmp_path), FakeSandbox())
+
+    assert harness.mcp_toolsets() == []
+    assert set(harness.tools().tools) == {"execute_bash"}
+
+
+def test_mcp_config_loads_stdio_and_http_servers_with_env_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    monkeypatch.setenv("MCP_SERVER_SCRIPT", str(script))
+    monkeypatch.setenv("MCP_HOST", "127.0.0.1")
+    config = _config(
+        tmp_path,
+        {
+            "local": {"command": sys.executable, "args": ["${MCP_SERVER_SCRIPT}"]},
+            "remote": {"url": "http://${MCP_HOST}:8765/mcp"},
+        },
+    )
+    harness = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox())
+
+    local, remote = harness.mcp_toolsets()
+
+    assert isinstance(local, PrefixedToolset)
+    assert isinstance(local.wrapped, MCPToolset)
+    assert local.prefix == "local"
+    assert local.wrapped.client.transport.command == sys.executable
+    assert local.wrapped.client.transport.args == [str(script)]
+    assert isinstance(remote, PrefixedToolset)
+    assert isinstance(remote.wrapped, MCPToolset)
+    assert remote.prefix == "remote"
+    assert remote.wrapped.client.transport.url == "http://127.0.0.1:8765/mcp"
 
 
 @pytest.mark.anyio
-async def test_cua_mcp_tools_work_with_approval_hooks(tmp_path: Path) -> None:
-    harness = AgentHarness(_settings(tmp_path, cua_driver_bin=str(_driver(tmp_path))), FakeSandbox())
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ({}, {"srv_echo", "srv_ping", "srv_hidden"}),
+        ({"tools": ["echo"]}, {"srv_echo"}),
+        ({"tools": []}, set()),
+        ({"exclude_tools": ["ping"]}, {"srv_echo", "srv_hidden"}),
+        ({"tools": ["echo", "ping"], "exclude_tools": ["ping"]}, {"srv_echo"}),
+    ],
+)
+async def test_mcp_tool_filters_use_raw_tool_names(tmp_path: Path, filters: dict, expected: set[str]) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    config = _config(tmp_path, {"srv": {"command": sys.executable, "args": [str(script)], **filters}})
+    [toolset] = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox()).mcp_toolsets()
+
+    assert set(await toolset.get_tools(_ctx())) == expected
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_filters_only_apply_to_the_configured_server(tmp_path: Path) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    config = _config(
+        tmp_path,
+        {
+            "first": {"command": sys.executable, "args": [str(script)], "tools": ["echo"]},
+            "second": {"command": sys.executable, "args": [str(script)]},
+        },
+    )
+    first, second = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox()).mcp_toolsets()
+
+    assert set(await first.get_tools(_ctx())) == {"first_echo"}
+    assert set(await second.get_tools(_ctx())) == {"second_echo", "second_ping", "second_hidden"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("tools", "not_a_list"),
+        ("tools", [1]),
+        ("exclude_tools", "not_a_list"),
+        ("exclude_tools", ["echo", None]),
+    ],
+)
+def test_mcp_tool_filters_reject_invalid_types(tmp_path: Path, key: str, value: object) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    config = _config(tmp_path, {"srv": {"command": sys.executable, "args": [str(script)], key: value}})
+    harness = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox())
+
+    with pytest.raises(ValueError, match=key):
+        harness.mcp_toolsets()
+
+
+@pytest.mark.anyio
+async def test_mcp_tools_work_with_approval_hooks(tmp_path: Path) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    config = _config(tmp_path, {"cua": {"command": sys.executable, "args": [str(script)]}})
+    harness = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox())
     events = []
 
     async def publish(event):
@@ -83,11 +151,11 @@ async def test_cua_mcp_tools_work_with_approval_hooks(tmp_path: Path) -> None:
     llm = ScriptedModel(
         [
             reply("", [call("ask", "request_approval", {"action": "click the button", "detail": "submits form"})]),
-            reply("", [call("mcp", "echo", {"text": "hello"})]),
+            reply("", [call("mcp", "cua_echo", {"text": "hello"})]),
             reply("done"),
         ]
     )
-    agent = Agent(llm, toolsets=[approval_tools(gate), *harness.cua_toolsets()])
+    agent = Agent(llm, toolsets=[approval_tools(gate), *harness.mcp_toolsets()])
 
     async def approve():
         while not gate.pending_requests():

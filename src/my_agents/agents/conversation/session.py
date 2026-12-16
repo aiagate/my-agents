@@ -415,7 +415,7 @@ class ForegroundSession:
                     toolsets=(
                         []
                         if proactive and not heartbeat
-                        else [*self.chat_tools, *self.harness.web_tools(), *self.harness.cua_toolsets()]
+                        else [*self.chat_tools, *self.harness.web_tools(), *self.harness.mcp_toolsets()]
                     ),
                     capabilities=[hooks, timing.supplement()],
                     event_stream_handler=stream,

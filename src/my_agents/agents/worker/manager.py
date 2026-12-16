@@ -178,7 +178,7 @@ class BackgroundWorkerManager:
                 None if history else args["prompt"],
                 message_history=history,
                 instructions=instructions,
-                toolsets=[*self.harness.web_tools(), *self.harness.cua_toolsets()],
+                toolsets=[*self.harness.web_tools(), *self.harness.mcp_toolsets()],
                 run_id=job.job_id,
                 capabilities=[
                     approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished),

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 type SandboxMode = Literal["gvisor", "apple_container", "local_dev"]
 
@@ -20,7 +20,7 @@ class Settings(BaseModel):
     llm_model: str = ""
     llm_timeout_sec: float = 120.0
     searxng_port: int | None = None
-    cua_driver_bin: str = ""
+    mcp_config_path: Path | None = None
     obsidian_vault_path: Path = Path.home() / ".my-agents" / "vault"
     workspace_path: Path = Path("data/workspace")
     db_path: Path = Path("data/my_agents.db")
@@ -36,6 +36,13 @@ class Settings(BaseModel):
     dev_disposable: bool = False
     dev_dummy_vault: bool = False
     heartbeat_interval_sec: int = 1800
+
+    @field_validator("mcp_config_path", mode="before")
+    @classmethod
+    def _blank_mcp_config_path(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def _disposable_defaults(self) -> "Settings":

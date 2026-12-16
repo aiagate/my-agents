@@ -16,7 +16,15 @@ def test_defaults() -> None:
     assert settings.docker_image == "python:3.13-slim"
     assert settings.dev_allow_insecure_host_origin is False
     assert settings.heartbeat_interval_sec == 1800
+    assert settings.mcp_config_path is None
     assert load_settings(env={"HEARTBEAT_INTERVAL_SEC": "600"}).heartbeat_interval_sec == 600
+
+
+def test_mcp_config_path_blank_is_none_and_nonblank_is_path() -> None:
+    for blank in ("", "   ", "\t\n"):
+        assert load_settings(env={"MCP_CONFIG_PATH": blank}).mcp_config_path is None
+        assert Settings(mcp_config_path=blank).mcp_config_path is None
+    assert load_settings(env={"MCP_CONFIG_PATH": "/tmp/mcp.json"}).mcp_config_path == Path("/tmp/mcp.json")
 
 
 def test_sandbox_mode_and_image_overrides() -> None:

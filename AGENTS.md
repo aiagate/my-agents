@@ -11,7 +11,7 @@
 - `interfaces/` は HTTP API、AG-UI、MCP、プッシュ通知を扱う。
 - `events/` はイベント定義（`models.py`）、キューと永続化（`store.py`）、配信（`consumer.py`）を扱う。
 - `scheduling.py` はスケジュールとハートビートを扱う。
-- `execution/` は承認と Bash 実行を扱う。CUA は `CUA_DRIVER_BIN` を Pydantic AI の `MCPToolset` として直接接続する。`sandbox/` の実行環境選択は `bash.py`、コンテナは `container.py`、子プロセス管理は `process.py`。
+- `execution/` は承認と Bash 実行を扱う。MCP 接続は `MCP_CONFIG_PATH` の `mcpServers` 設定を Pydantic AI の `load_mcp_toolsets` で読み込む。`sandbox/` の実行環境選択は `bash.py`、コンテナは `container.py`、子プロセス管理は `process.py`。
 - `memory/` は Vault と日次集約を扱う。書き込み権限を変更するときは `memory/policy.py` と `execution/sandbox/` のマウント設定・書き戻し処理（`staging.py`）を確認する。
 
 リポジトリ直下の `tests/` は機能別に探し、横断テストは `tests/e2e/` を見る。PWA は `pwa/src/App.svelte` を起点に、会話は `chat/`、設定は `settings/`、テストは対象の隣に置く。

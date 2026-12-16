@@ -3,11 +3,13 @@
 import asyncio
 import json
 import sqlite3
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx2
 import pytest
+from mcp_server import write_mcp_server
 from models import ScriptedModel, reply
 from models import call as tool_call
 from openai import AsyncOpenAI
@@ -74,8 +76,18 @@ class FakeGate:
         return True
 
 
-def _session(tmp_path: Path, bus: EventBus, llm, *, sandbox=None, registry=None, gate=None, worker_manager=None):
-    settings = _settings(tmp_path)
+def _session(
+    tmp_path: Path,
+    bus: EventBus,
+    llm,
+    *,
+    sandbox=None,
+    registry=None,
+    gate=None,
+    worker_manager=None,
+    settings=None,
+):
+    settings = settings or _settings(tmp_path)
     return ForegroundSession(
         AgentHarness(settings, sandbox or FakeSandbox(), Vault(tmp_path / "vault")),
         llm,
@@ -110,6 +122,30 @@ async def test_turn_succeeds_without_memory_index(tmp_path: Path, bus: EventBus)
     saved = session.history.load()
     assert saved[-1] == {"role": "assistant", "content": "hello"}
     assert any(m.get("content") == "hi" for m in saved)
+
+
+@pytest.mark.anyio
+async def test_mcp_tools_reach_foreground(tmp_path: Path, bus: EventBus) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    config = tmp_path / "mcp.json"
+    config.write_text(
+        json.dumps({"mcpServers": {"srv": {"command": sys.executable, "args": [str(script)]}}}),
+        encoding="utf-8",
+    )
+    settings = Settings(
+        workspace_path=tmp_path / "workspace",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "bus.db",
+        mcp_config_path=config,
+    )
+    llm = ScriptedModel([reply(content="hello", tool_calls=())])
+    session = _session(tmp_path, bus, llm, settings=settings)
+
+    assert await session.run_turn("hi") == "hello"
+    call_args = llm.respond.await_args
+    assert call_args is not None
+    names = {tool.name for tool in call_args.kwargs["tools"]}
+    assert {"srv_echo", "srv_ping", "srv_hidden"} <= names
 
 
 def _seed_prompt_notes(vault: Vault) -> None:

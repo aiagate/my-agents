@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
 
 import pytest
+from mcp_server import write_mcp_server
 from models import ScriptedModel, call, reply
 from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
@@ -98,6 +100,35 @@ async def test_submit_general_completes_without_inbox(tmp_path: Path, bus: Event
         event = await asyncio.wait_for(bus.next_event(), timeout=2)
         assert isinstance(event, WorkerCompletedEvent)
         assert (event.task_id, event.kind, event.status) == (job.job_id, "general", "completed")
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_mcp_tools_reach_worker(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    config = tmp_path / "mcp.json"
+    config.write_text(
+        json.dumps({"mcpServers": {"srv": {"command": sys.executable, "args": [str(script)]}}}),
+        encoding="utf-8",
+    )
+    settings = _settings(tmp_path).model_copy(update={"mcp_config_path": config})
+    llm = ScriptedModel([reply("worker done")])
+    manager = BackgroundWorkerManager(
+        bus.publish,
+        AgentHarness(settings, FakeSandbox()),
+        llm,
+        jobs=store,
+    )
+    await manager.start()
+    try:
+        job = await manager.submit("do work")
+        await _wait_job(manager, job.job_id)
+
+        call_args = llm.respond.await_args
+        assert call_args is not None
+        names = {tool.name for tool in call_args.kwargs["tools"]}
+        assert {"srv_echo", "srv_ping", "srv_hidden"} <= names
     finally:
         await manager.stop()
 

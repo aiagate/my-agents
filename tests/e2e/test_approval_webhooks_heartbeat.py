@@ -200,9 +200,9 @@ async def test_builtin_heartbeat_starts_the_agent_and_stays_quiet_without_change
         assert "periodic heartbeat" in llm.calls[0][0]["content"]
 
 
-def test_cua_toolset_not_exposed_without_driver(tmp_path: Path) -> None:
+def test_mcp_toolsets_not_exposed_without_config(tmp_path: Path) -> None:
     test_client, app = _client(tmp_path)
-    assert app.state.workers.harness.cua_toolsets() == []
+    assert app.state.workers.harness.mcp_toolsets() == []
 
 
 @pytest.mark.anyio
