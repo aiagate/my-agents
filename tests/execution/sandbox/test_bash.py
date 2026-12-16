@@ -1,12 +1,16 @@
 """Tests for the Bash sandboxes: local dev, Docker/gVisor and Apple Container."""
 
 import asyncio
+import json
+import logging
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from my_agents import timing
 from my_agents.config import Settings
 from my_agents.execution.sandbox import (
     AppleContainerSandbox,
@@ -221,6 +225,134 @@ def _make_stream(data: bytes) -> asyncio.StreamReader:
     reader.feed_data(data)
     reader.feed_eof()
     return reader
+
+
+@pytest.fixture
+def timing_logs() -> Iterator[list[str]]:
+    records: list[str] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = Handler()
+    old_level = timing._LOG.level
+    timing._LOG.addHandler(handler)
+    timing._LOG.setLevel(logging.INFO)
+    try:
+        yield records
+    finally:
+        timing._LOG.removeHandler(handler)
+        timing._LOG.setLevel(old_level)
+
+
+def _timing_entries(records: list[str]) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in records]
+
+
+class _TimedProc(_FakeProc):
+    def __init__(self, *, wait_delay: float = 0.0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._wait_delay = wait_delay
+
+    async def wait(self) -> int:
+        if self._wait_delay:
+            await asyncio.sleep(self._wait_delay)
+            self._wait_delay = 0.0
+        return await super().wait()
+
+
+@pytest.mark.anyio
+async def test_apple_container_timing_spans_are_separate_and_redacted(
+    monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, tmp_vault: Path, timing_logs: list[str]
+) -> None:
+    (tmp_vault / "00_inbox").mkdir()
+    (tmp_vault / "00_inbox" / "note.md").write_text("dummy note\n", encoding="utf-8")
+    run_proc = _TimedProc(wait_delay=0.05, stdout=b"SECRET_OUTPUT", stderr=b"SECRET_ERROR")
+
+    async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        if argv[1] in ("kill", "delete"):
+            return _FakeProc()
+        await asyncio.sleep(0.03)
+        return run_proc
+
+    monkeypatch.setattr(container_module.shutil, "which", lambda name: "/opt/homebrew/bin/container")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    sandbox = AppleContainerSandbox(tmp_workspace, vault_path=tmp_vault)
+
+    result = await sandbox.execute("echo SECRET_COMMAND", 5)
+
+    assert result.stdout == "SECRET_OUTPUT"
+    assert result.stderr == "SECRET_ERROR"
+    assert result.exit_code == 0
+    entries = _timing_entries(timing_logs)
+    assert [entry["span"] for entry in entries] == [
+        "sandbox_prepare",
+        "sandbox_host_cli_spawn",
+        "sandbox_container_run_combined",
+        "sandbox_finalize",
+        "sandbox_host_cleanup",
+    ]
+    by_span = {entry["span"]: entry for entry in entries}
+    assert by_span["sandbox_host_cli_spawn"]["duration_ms"] >= 20
+    assert by_span["sandbox_container_run_combined"]["duration_ms"] >= 40
+    assert all(entry["tool"] == "execute_bash" for entry in entries)
+    text = "\n".join(timing_logs)
+    for secret in ("SECRET_COMMAND", "SECRET_OUTPUT", "SECRET_ERROR", "note.md", "dummy note"):
+        assert secret not in text
+
+
+class _TimeoutWaitProc(_FakeProc):
+    def __init__(self) -> None:
+        super().__init__(stdout=b"partial\n")
+        self.wait_calls = 0
+
+    async def wait(self) -> int:
+        self.wait_calls += 1
+        if self.wait_calls == 1:
+            raise TimeoutError
+        return await super().wait()
+
+
+@pytest.mark.anyio
+async def test_apple_container_timing_separates_timeout_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, timing_logs: list[str]
+) -> None:
+    run_proc = _TimeoutWaitProc()
+
+    async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
+        if argv[1] == "kill":
+            await asyncio.sleep(0.03)
+            run_proc.kill()
+            return _FakeProc()
+        if argv[1] == "delete":
+            await asyncio.sleep(0.03)
+            return _FakeProc()
+        return run_proc
+
+    monkeypatch.setattr(container_module.shutil, "which", lambda name: "/opt/homebrew/bin/container")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    sandbox = AppleContainerSandbox(tmp_workspace)
+
+    result = await sandbox.execute("sleep 30", 1)
+
+    assert result.timed_out is True
+    assert result.exit_code == -1
+    assert result.stdout == "partial\n"
+    entries = _timing_entries(timing_logs)
+    assert [entry["span"] for entry in entries] == [
+        "sandbox_prepare",
+        "sandbox_host_cli_spawn",
+        "sandbox_container_run_combined",
+        "sandbox_cleanup",
+        "sandbox_finalize",
+        "sandbox_host_cleanup",
+    ]
+    by_span = {entry["span"]: entry for entry in entries}
+    assert by_span["sandbox_container_run_combined"]["status"] == "error"
+    assert by_span["sandbox_cleanup"]["status"] == "ok"
+    assert by_span["sandbox_cleanup"]["duration_ms"] >= 40
+    assert all(entry["tool"] == "execute_bash" for entry in entries)
 
 
 @pytest.mark.anyio

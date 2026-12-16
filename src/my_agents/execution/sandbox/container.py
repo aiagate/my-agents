@@ -7,6 +7,7 @@ from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 
+from my_agents import timing
 from my_agents.execution.models import BashResult
 
 from .process import (
@@ -185,32 +186,33 @@ class _ContainerSandbox:
         staged_user_note: Path | None = None
         original_user_bytes: bytes | None = None
         try:
-            if self.vault_path is not None:
-                inbox = self.vault_path / "00_inbox"
-                if _is_mountable_dir(inbox):
-                    try:
-                        inbox_staging, inbox_originals = _stage_regular_files(inbox, "my-agents-inbox-")
-                    except OSError as exc:
-                        raise RuntimeError("failed to stage inbox") from exc
-                handoffs = self.vault_path / "01_handoffs"
-                if _is_mountable_dir(handoffs):
-                    try:
-                        handoffs_staging, handoffs_originals = _stage_regular_files(handoffs, "my-agents-handoffs-")
-                    except OSError as exc:
-                        raise RuntimeError("failed to stage handoffs") from exc
-                # Apple Container shares permissions for file mounts from the same host directory.
-                user_note_path = self.vault_path / "USER.md"
-                original_user_bytes = _read_staged_file(str(user_note_path))
-                if original_user_bytes is not None:
-                    staged_user_note = Path(tempfile.mkdtemp(prefix="my-agents-user-")) / "USER.md"
-                    staged_user_note.write_bytes(original_user_bytes)
-            argv = self._build_exec_argv(
-                command,
-                container_name,
-                inbox_mount_path=inbox_staging,
-                handoffs_mount_path=handoffs_staging,
-                user_mount_path=staged_user_note,
-            )
+            with timing.measure("sandbox_prepare", tool="execute_bash"):
+                if self.vault_path is not None:
+                    inbox = self.vault_path / "00_inbox"
+                    if _is_mountable_dir(inbox):
+                        try:
+                            inbox_staging, inbox_originals = _stage_regular_files(inbox, "my-agents-inbox-")
+                        except OSError as exc:
+                            raise RuntimeError("failed to stage inbox") from exc
+                    handoffs = self.vault_path / "01_handoffs"
+                    if _is_mountable_dir(handoffs):
+                        try:
+                            handoffs_staging, handoffs_originals = _stage_regular_files(handoffs, "my-agents-handoffs-")
+                        except OSError as exc:
+                            raise RuntimeError("failed to stage handoffs") from exc
+                    # Apple Container shares permissions for file mounts from the same host directory.
+                    user_note_path = self.vault_path / "USER.md"
+                    original_user_bytes = _read_staged_file(str(user_note_path))
+                    if original_user_bytes is not None:
+                        staged_user_note = Path(tempfile.mkdtemp(prefix="my-agents-user-")) / "USER.md"
+                        staged_user_note.write_bytes(original_user_bytes)
+                argv = self._build_exec_argv(
+                    command,
+                    container_name,
+                    inbox_mount_path=inbox_staging,
+                    handoffs_mount_path=handoffs_staging,
+                    user_mount_path=staged_user_note,
+                )
             started = monotonic()
             spawn = asyncio.create_task(
                 asyncio.create_subprocess_exec(
@@ -220,31 +222,83 @@ class _ContainerSandbox:
                 )
             )
             try:
-                proc = await asyncio.shield(spawn)
+                # Host CLI process creation only; this is not VM startup.
+                with timing.measure("sandbox_host_cli_spawn", tool="execute_bash"):
+                    proc = await asyncio.shield(spawn)
             except asyncio.CancelledError:
-                with suppress(OSError):
-                    spawned = await spawn
-                    spawned.kill()
-                    await _reap(spawned)
-                with suppress(RuntimeError):
-                    await self._kill_container(container_name)
+                with timing.measure("sandbox_cleanup", tool="execute_bash"):
+                    with suppress(OSError):
+                        spawned = await spawn
+                        spawned.kill()
+                        await _reap(spawned)
+                    with suppress(RuntimeError):
+                        await self._kill_container(container_name)
                 raise
             except OSError as exc:
                 raise RuntimeError(f"failed to start {self._binary} container") from exc
 
             stdout_task, stderr_task = await _start_streams(proc)
             try:
-                await asyncio.wait_for(proc.wait(), timeout=timeout)
+                # container run includes VM start, command execution and --rm teardown together.
+                with timing.measure("sandbox_container_run_combined", tool="execute_bash"):
+                    await asyncio.wait_for(proc.wait(), timeout=timeout)
             except TimeoutError:
                 cleanup_error: RuntimeError | None = None
-                try:
-                    await self._kill_container(container_name)
-                except RuntimeError as exc:
-                    cleanup_error = exc
-                await _reap(proc)
+                with timing.measure("sandbox_cleanup", tool="execute_bash"):
+                    try:
+                        await self._kill_container(container_name)
+                    except RuntimeError as exc:
+                        cleanup_error = exc
+                    await _reap(proc)
                 if cleanup_error is not None:
                     await _discard_streams(stdout_task, stderr_task)
                     raise cleanup_error from None
+                with timing.measure("sandbox_finalize", tool="execute_bash"):
+                    stdout, stderr = await _gather_output_tasks(stdout_task, stderr_task)
+                    commit_report = _commit_staged(
+                        inbox_staging,
+                        inbox,
+                        inbox_originals,
+                        handoffs_staging,
+                        handoffs,
+                        handoffs_originals,
+                        staged_user_note,
+                        user_note_path,
+                        original_user_bytes,
+                    )
+                return BashResult(
+                    stdout=_decode(stdout),
+                    stderr=_decode(stderr) + commit_report,
+                    exit_code=-1,
+                    timed_out=True,
+                    duration_ms=round((monotonic() - started) * 1000),
+                )
+            except asyncio.CancelledError:
+                with timing.measure("sandbox_cleanup", tool="execute_bash"):
+                    try:
+                        await self._kill_container(container_name)
+                    except RuntimeError as exc:
+                        logging.getLogger(__name__).warning(
+                            "%s cleanup failed for %s: %s", self._binary, container_name, exc
+                        )
+                    await _reap(proc)
+                    await _discard_streams(stdout_task, stderr_task)
+                raise
+            except OSError as exc:
+                cleanup_error = None
+                with timing.measure("sandbox_cleanup", tool="execute_bash"):
+                    try:
+                        await self._kill_container(container_name)
+                    except RuntimeError as cleanup_exc:
+                        cleanup_error = cleanup_exc
+                    await _reap(proc)
+                    await _discard_streams(stdout_task, stderr_task)
+                detail = str(exc)
+                if cleanup_error is not None:
+                    detail += f"; cleanup: {cleanup_error}"
+                raise RuntimeError(f"{self._binary} execution failed: {detail}") from exc
+
+            with timing.measure("sandbox_finalize", tool="execute_bash"):
                 stdout, stderr = await _gather_output_tasks(stdout_task, stderr_task)
                 commit_report = _commit_staged(
                     inbox_staging,
@@ -257,48 +311,6 @@ class _ContainerSandbox:
                     user_note_path,
                     original_user_bytes,
                 )
-                return BashResult(
-                    stdout=_decode(stdout),
-                    stderr=_decode(stderr) + commit_report,
-                    exit_code=-1,
-                    timed_out=True,
-                    duration_ms=round((monotonic() - started) * 1000),
-                )
-            except asyncio.CancelledError:
-                try:
-                    await self._kill_container(container_name)
-                except RuntimeError as exc:
-                    logging.getLogger(__name__).warning(
-                        "%s cleanup failed for %s: %s", self._binary, container_name, exc
-                    )
-                await _reap(proc)
-                await _discard_streams(stdout_task, stderr_task)
-                raise
-            except OSError as exc:
-                cleanup_error = None
-                try:
-                    await self._kill_container(container_name)
-                except RuntimeError as cleanup_exc:
-                    cleanup_error = cleanup_exc
-                await _reap(proc)
-                await _discard_streams(stdout_task, stderr_task)
-                detail = str(exc)
-                if cleanup_error is not None:
-                    detail += f"; cleanup: {cleanup_error}"
-                raise RuntimeError(f"{self._binary} execution failed: {detail}") from exc
-
-            stdout, stderr = await _gather_output_tasks(stdout_task, stderr_task)
-            commit_report = _commit_staged(
-                inbox_staging,
-                inbox,
-                inbox_originals,
-                handoffs_staging,
-                handoffs,
-                handoffs_originals,
-                staged_user_note,
-                user_note_path,
-                original_user_bytes,
-            )
             return BashResult(
                 stdout=_decode(stdout),
                 stderr=_decode(stderr) + commit_report,
@@ -307,12 +319,13 @@ class _ContainerSandbox:
                 duration_ms=round((monotonic() - started) * 1000),
             )
         finally:
-            if staged_user_note is not None:
-                shutil.rmtree(staged_user_note.parent, ignore_errors=True)
-            if inbox_staging is not None:
-                shutil.rmtree(inbox_staging, ignore_errors=True)
-            if handoffs_staging is not None:
-                shutil.rmtree(handoffs_staging, ignore_errors=True)
+            with timing.measure("sandbox_host_cleanup", tool="execute_bash"):
+                if staged_user_note is not None:
+                    shutil.rmtree(staged_user_note.parent, ignore_errors=True)
+                if inbox_staging is not None:
+                    shutil.rmtree(inbox_staging, ignore_errors=True)
+                if handoffs_staging is not None:
+                    shutil.rmtree(handoffs_staging, ignore_errors=True)
 
     async def _kill_container(self, container_name: str) -> None:
         await _stop_container(self._binary, container_name, delete=self._delete_on_stop)
