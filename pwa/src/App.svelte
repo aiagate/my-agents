@@ -183,10 +183,19 @@
   function fitViewport(node: HTMLElement) {
     const viewport = window.visualViewport;
     if (!viewport) return;
-    // A standalone PWA can report a shorter visual viewport even at rest.
-    // Use the fixed layout bounds until the keyboard shrinks that viewport.
+    // A standalone PWA can settle shorter than 100vh by safe-area-inset-top (~60px)
+    // after the keyboard closes. Treat only larger shrinks as an open keyboard, and
+    // defer blur cleanup so tapping the send button never moves it before click fires.
+    const KEYBOARD_MIN_SHRINK = 100;
+    const isEditable = (el: Element | null) =>
+      el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement;
     let restingHeight = viewport.height;
     let restingWidth = viewport.width;
+    let blurTimer: ReturnType<typeof setTimeout> | undefined;
+    const clear = () => {
+      node.style.removeProperty("top");
+      node.style.removeProperty("--view-height");
+    };
     const fit = () => {
       if (viewport.scale !== 1) return;
       // WebKit can scroll the document independently of the visual viewport.
@@ -197,20 +206,38 @@
       } else if (viewport.height > restingHeight) {
         restingHeight = viewport.height;
       }
-      if (viewport.height >= restingHeight - 1) {
-        node.style.removeProperty("top");
-        node.style.removeProperty("--view-height");
+      const keyboardOpen = restingHeight - viewport.height > KEYBOARD_MIN_SHRINK || viewport.offsetTop > 0;
+      if (!keyboardOpen || (!isEditable(document.activeElement) && blurTimer === undefined)) {
+        clear();
         return;
       }
       node.style.top = `${viewport.offsetTop}px`;
       node.style.setProperty("--view-height", `${viewport.height}px`);
     };
+    const onFocusIn = () => {
+      if (!isEditable(document.activeElement)) return;
+      clearTimeout(blurTimer);
+      blurTimer = undefined;
+      fit();
+    };
+    const onFocusOut = () => {
+      clearTimeout(blurTimer);
+      blurTimer = setTimeout(() => {
+        blurTimer = undefined;
+        fit();
+      }, 350);
+    };
     fit();
+    node.addEventListener("focusin", onFocusIn);
+    node.addEventListener("focusout", onFocusOut);
     window.addEventListener("scroll", fit);
     viewport.addEventListener("resize", fit);
     viewport.addEventListener("scroll", fit);
     return {
       destroy() {
+        clearTimeout(blurTimer);
+        node.removeEventListener("focusin", onFocusIn);
+        node.removeEventListener("focusout", onFocusOut);
         window.removeEventListener("scroll", fit);
         viewport.removeEventListener("resize", fit);
         viewport.removeEventListener("scroll", fit);

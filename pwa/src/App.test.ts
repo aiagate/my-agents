@@ -189,7 +189,9 @@ it("sizes standalone layout to 100vh without losing the keyboard view height", (
 });
 
 it("uses the full layout at rest and confines keyboard panning to the visual viewport", () => {
-  const viewport = Object.assign(new EventTarget(), { width: 390, height: 780, offsetTop: 0, scale: 1 });
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const viewport = Object.assign(new EventTarget(), { width: 390, height: 912, offsetTop: 0, scale: 1 });
   vi.stubGlobal("visualViewport", viewport);
   const scrollTo = vi.fn();
   vi.stubGlobal("scrollTo", scrollTo);
@@ -199,18 +201,19 @@ it("uses the full layout at rest and confines keyboard panning to the visual vie
   expect(height()).toBe("");
 
   editor.focus();
-  viewport.height = 440;
+  viewport.height = 500;
   viewport.offsetTop = 100;
   viewport.dispatchEvent(new Event("resize"));
-  expect(height()).toBe("440px");
+  expect(height()).toBe("500px");
   expect(style.top).toBe("100px");
 
   // Blurring the editor (e.g. tapping the send button) while the keyboard is
-  // still visible must not snap the composer down before the click completes.
+  // still visible must not snap the composer down synchronously before click.
   editor.blur();
-  expect(height()).toBe("440px");
+  expect(height()).toBe("500px");
   expect(style.top).toBe("100px");
 
+  // Pinch zoom leaves the viewport under user control.
   vi.stubGlobal("scrollY", 32);
   window.dispatchEvent(new Event("scroll"));
   expect(scrollTo).toHaveBeenCalledWith(0, 0);
@@ -219,17 +222,31 @@ it("uses the full layout at rest and confines keyboard panning to the visual vie
   viewport.dispatchEvent(new Event("resize"));
   window.dispatchEvent(new Event("scroll"));
   expect(scrollTo).toHaveBeenCalledTimes(1);
-  expect(height()).toBe("440px");
+  expect(height()).toBe("500px");
 
+  // In iOS standalone, visualViewport.height can settle ~62px short of restingHeight
+  // (missing safe-area-inset-top) after the keyboard closes. Clear --view-height anyway.
   viewport.scale = 1;
-  viewport.height = 780;
+  viewport.height = 850;
   viewport.offsetTop = 0;
   viewport.dispatchEvent(new Event("resize"));
   expect(height()).toBe("");
   expect(style.top).toBe("");
 
-  // Orientation change resets the resting height to the new viewport bounds.
-  viewport.width = 844;
+  // Even if WebKit omits the final resize on keyboard dismiss, deferred blur cleanup clears it.
+  editor.focus();
+  viewport.height = 500;
+  viewport.offsetTop = 40;
+  viewport.dispatchEvent(new Event("resize"));
+  expect(height()).toBe("500px");
+  editor.blur();
+  expect(height()).toBe("500px");
+  vi.advanceTimersByTime(350);
+  expect(height()).toBe("");
+  expect(style.top).toBe("");
+
+  // Orientation change resets resting bounds.
+  viewport.width = 912;
   viewport.height = 390;
   viewport.dispatchEvent(new Event("resize"));
   expect(height()).toBe("");
