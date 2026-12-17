@@ -15,7 +15,9 @@ Python 3.13 以上、uv、Node.js、npm を用意し、`.env` に `LLM_BASE_URL`
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | `""` | OpenAI 互換 LLM 接続先とモデル（未設定時はチャット・Heartbeat 無効） |
 | `LLM_TIMEOUT_SEC` | `300.0` | LLM HTTP タイムアウト（秒） |
 | `OBSIDIAN_VAULT_PATH` | `~/.my-agents/vault` | 記憶の正本となる外部 Obsidian Vault（リポジトリ内は原則禁止） |
-| `WORKSPACE_PATH` | `data/workspace` | 作業ディレクトリ（会話履歴 `history.json` もここに保存） |
+| `AGENT_PROFILE_DIR` | `agents/default` | Vault 内のエージェント固有設定ディレクトリ（空白なら Vault ルート直下） |
+| `CONSOLIDATION_L1_MODEL` / `CONSOLIDATION_L2_MODEL` | `""` | Consolidation Stage 1 / Stage 2 のモデル名（空なら `LLM_MODEL`） |
+| `WORKSPACE_PATH` | `data/workspace` | 作業ディレクトリ（会話履歴 `context.json` もここに保存） |
 | `DB_PATH` | `data/my_agents.db` | イベント・ワーカー・チェックポイント・Push 購読用 SQLite DB |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | バインド先ホストとポート |
 | `PUBLIC_HOST` | `""` | Tailscale / Tunnel 経由でアクセスする公開ホスト名（Host/Origin 検証に追加） |
@@ -163,7 +165,7 @@ PC・スマホとも、実際に使う URL で確認します。
 
 ## 記憶・定時実行・Heartbeat
 
-- **Obsidian Vault（`OBSIDIAN_VAULT_PATH`）**: 通常セッションとワーカーが書き込めるのは `00_inbox/`、`01_handoffs/`、`USER.md`（削除不可）のみです。`10_memory/` と `MEMORY.md` は日次集約バッチ（毎日 3:00、または `POST /api/consolidation/run`）だけが更新します。
+- **Obsidian Vault（`OBSIDIAN_VAULT_PATH`）**: サンドボックスには Vault 全体が `/vault:rw` の単一マウントで公開され、通常セッションとワーカーから読み書きできます。破壊的な変更は Git スナップショットから復旧できます。会話は `raw/conversations/` に L0 ログとして決定的に追記され、日次集約バッチ（毎日 3:00、または `POST /api/consolidation/run`）が 2 段 Staged Consolidation で `memory/l1/`、`memory/l2/`、`MEMORY.md` を更新します。
 - **定時実行**: チャット内の `schedule_task` ツールまたは PWA のスケジュール設定から日次・一回限りのタスクを登録できます。
 - **Heartbeat**: LLM が設定されている場合、`HEARTBEAT_INTERVAL_SEC`（既定 1800 秒）ごとに未処理作業や状況を確認します。報告不要なら履歴を残さず終了し、非表示チェック中にユーザー入力が来た場合は即座に譲ります。
 

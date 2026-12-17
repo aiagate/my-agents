@@ -18,7 +18,20 @@ def test_defaults() -> None:
     assert settings.dev_allow_insecure_host_origin is False
     assert settings.heartbeat_interval_sec == 1800
     assert settings.mcp_config_path is None
+    assert settings.agent_profile_dir == "agents/default"
+    assert settings.consolidation_l1_model == ""
+    assert settings.consolidation_l2_model == ""
     assert load_settings(env={"HEARTBEAT_INTERVAL_SEC": "600"}).heartbeat_interval_sec == 600
+    overridden = load_settings(
+        env={
+            "AGENT_PROFILE_DIR": "agents/work",
+            "CONSOLIDATION_L1_MODEL": "small",
+            "CONSOLIDATION_L2_MODEL": "large",
+        }
+    )
+    assert overridden.agent_profile_dir == "agents/work"
+    assert overridden.consolidation_l1_model == "small"
+    assert overridden.consolidation_l2_model == "large"
 
 
 def test_mcp_config_path_blank_is_none_and_nonblank_is_path() -> None:

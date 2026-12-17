@@ -1,177 +1,170 @@
-"""Plain Markdown vault: notes under a fixed directory layout.
+"""Plain Markdown vault with safe relative I/O and deterministic conversation logging."""
 
-There is no schema enforcement and no git automation. Notes stay plain
-Markdown files on disk. Reads accept whatever is already there; writes are
-bounded to the areas an agent may touch, while the long-term memory notes and
-the index belong to the consolidation batch.
-"""
-
+import json
 import os
 import stat
+import subprocess
 import tempfile
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from .policy import (
-    ARCHIVE_DIR,
-    INBOX_DIR,
-    LAYOUT_DIRS,
-    MEMORY_DIR,
-    MEMORY_INDEX_NAME,
-    VaultRole,
-)
+MEMORY_INDEX_NAME = "MEMORY.md"
 
 _FOREGROUND_NOTES = (
     "SOUL.md",
     "IDENTITY.md",
     "AGENTS.md",
     "USER.md",
-    MEMORY_INDEX_NAME,
+    "MEMORY.md",
     "PROACTIVE_PREFERENCES.md",
 )
-# MEMORY.md remains owned by consolidation.
-_PROMPT_TEMPLATES = {
-    "SOUL.md": "# Personality\n\n## Values\n\n## Tone\n",
-    "IDENTITY.md": "# Identity\n\n## Name\n\n## Character\n",
-    "USER.md": "# User\n\n## Preferred name\n\n## Time zone\n\n## Preferences\n",
-    "AGENTS.md": "# Working conventions\n",
-    "TOOLS.md": "# Local tool notes\n",
-    "PROACTIVE_PREFERENCES.md": (
-        "# Proactive preferences\n\n## Tell me about\n\n## Never tell me about\n\n## When\n\n## How\n"
-    ),
+_WORKER_NOTES = ("AGENTS.md", "TOOLS.md", "USER.md", "MEMORY.md")
+_SHARED_NOTES = frozenset({"USER.md", MEMORY_INDEX_NAME})
+_PROMPT_TITLES = {
+    "SOUL.md": "Personality",
+    "IDENTITY.md": "Identity",
+    "AGENTS.md": "Working conventions",
+    "TOOLS.md": "Local tool notes",
+    "USER.md": "User",
+    MEMORY_INDEX_NAME: "Long-Term Memory Index",
+    "PROACTIVE_PREFERENCES.md": "Proactive preferences",
 }
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_GIT_TIMEOUT_SEC = 30.0
 
 __all__ = [
-    "ARCHIVE_DIR",
-    "INBOX_DIR",
-    "LAYOUT_DIRS",
-    "MEMORY_DIR",
     "MEMORY_INDEX_NAME",
     "Vault",
-    "VaultRole",
     "prompt_note_names",
     "prompt_note_title",
 ]
 
 
 def prompt_note_title(name: str) -> str:
-    if name == MEMORY_INDEX_NAME:
-        return "Long-Term Memory Index"
-    return _PROMPT_TEMPLATES[name].splitlines()[0].removeprefix("# ")
+    return _PROMPT_TITLES[name]
 
 
 def prompt_note_names(*, foreground: bool) -> tuple[str, ...]:
-    return _FOREGROUND_NOTES if foreground else ("AGENTS.md", "TOOLS.md")
+    return _FOREGROUND_NOTES if foreground else _WORKER_NOTES
+
+
+def _one_line(text: str, limit: int | None = None) -> str:
+    collapsed = " ".join(text.splitlines())
+    return collapsed[:limit] if limit is not None else collapsed
+
+
+def _user_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                kind = part.get("type")
+                if kind == "text":
+                    text = part.get("text", part.get("content"))
+                    if isinstance(text, str):
+                        parts.append(text)
+                elif kind is not None:
+                    parts.append(f"[attachment: {kind}]")
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _tool_call_lines(tool_calls: Any) -> list[str]:
+    lines: list[str] = []
+    if not isinstance(tool_calls, list):
+        return lines
+    for call in tool_calls:
+        if not isinstance(call, Mapping):
+            continue
+        function = call.get("function")
+        if not isinstance(function, Mapping):
+            continue
+        name = str(function.get("name") or "tool")
+        arguments = function.get("arguments", "")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments, ensure_ascii=False)
+        lines.append(f"- [tool_call] {name}({_one_line(arguments, 200)})")
+    return lines
 
 
 class Vault:
-    """A directory of Markdown notes, addressed by relative paths."""
+    """A directory of Markdown notes, addressed by vault-relative paths."""
 
-    def __init__(self, root: Path | str, role: VaultRole | str = VaultRole.SESSION) -> None:
+    def __init__(self, root: Path | str, *, profile_dir: str = "agents/default") -> None:
         # Keep the configured path as-is so ``root`` stays comparable; all
         # containment checks work on resolved paths.
         self._root = Path(root).expanduser()
-        self._role = VaultRole(role)
+        self._profile_dir = profile_dir.strip()
 
     @property
     def root(self) -> Path:
         return self._root
 
     @property
-    def role(self) -> VaultRole:
-        return self._role
+    def profile_dir(self) -> str:
+        return self._profile_dir
 
-    def ensure_initialized(self, *, create_prompt_notes: bool = False) -> Path:
-        """Initialize the layout, optionally adding editable templates on application startup."""
+    def ensure_initialized(self) -> Path:
+        """Create only the Vault root directory."""
         self._root.mkdir(parents=True, exist_ok=True)
-        for name in LAYOUT_DIRS:
-            directory = self._root / name
-            if directory.is_symlink():
-                raise ValueError(f"symbolic links are not allowed in the vault: {name}")
-            directory.mkdir(parents=True, exist_ok=True)
-        if create_prompt_notes:
-            for name, template in _PROMPT_TEMPLATES.items():
-                path = self._root / name
-                try:
-                    self._create_new(path, template)
-                except FileExistsError:
-                    self._require_regular_file(path)
         return self._root
 
+    def _prompt_note_rel_path(self, name: str) -> Path:
+        if name in _SHARED_NOTES or not self._profile_dir:
+            return Path(name)
+        return Path(self._profile_dir) / name
+
     def read_prompt_notes(self, *, foreground: bool) -> dict[str, str]:
-        notes = {}
+        notes: dict[str, str] = {}
         for name in prompt_note_names(foreground=foreground):
             try:
-                content = self.read_note(name)
+                content = self.read_note(self._prompt_note_rel_path(name))
             except FileNotFoundError:
                 continue
-            if content.strip() and content.split() != _PROMPT_TEMPLATES.get(name, "").split():
+            if content.strip():
                 notes[name] = content
         return notes
 
     def read_memory_index(self) -> str:
         """Return ``MEMORY.md``, or ``""`` when it does not exist yet."""
-        path = self._root / MEMORY_INDEX_NAME
-        if not path.exists() and not path.is_symlink():
+        try:
+            return self.read_note(MEMORY_INDEX_NAME)
+        except FileNotFoundError:
             return ""
-        return self._read_file(path)
 
     def write_memory_index(self, content: str) -> Path:
-        """Replace ``MEMORY.md`` atomically. Consolidation only."""
-        self._role.require_consolidation("write the memory index")
-        return self._atomic_write(self._root / MEMORY_INDEX_NAME, content)
+        return self.write_note(MEMORY_INDEX_NAME, content)
 
     def read_note(self, rel_path: str | Path) -> str:
         """Read a note. Raises ``FileNotFoundError`` when it does not exist."""
         return self._read_file(self._resolve(rel_path))
 
     def write_note(self, rel_path: str | Path, content: str) -> Path:
-        """Write a note in an agent-writable area, replacing it atomically."""
+        """Write a note atomically."""
         path = self._resolve(rel_path)
         if path == self._root:
             raise ValueError("note path must not be the vault root")
-        self._role.require_write(path.relative_to(self._root))
         return self._atomic_write(path, content)
 
-    def create_memory_note(self, rel_path: str | Path, content: str) -> Path:
-        """Create a new long-term note without overwriting one. Consolidation only."""
-        self._role.require_consolidation("create memory notes")
-        path = self._resolve(rel_path)
-        if self._top_area(path) != MEMORY_DIR:
-            raise ValueError(f"memory notes must live under {MEMORY_DIR}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return self._create_new(path, content)
-
-    def archive_note(self, rel_path: str | Path) -> Path:
-        """Move a top-level ``00_inbox`` note to the archive. Consolidation only."""
-        self._role.require_consolidation("archive inbox notes")
-        path = self._resolve(rel_path)
-        if path.parent != self._root / INBOX_DIR or self._top_area(path) != INBOX_DIR:
-            raise ValueError(f"only notes directly in {INBOX_DIR} can be archived")
-        self._require_regular_file(path)
-        archive = self._root / ARCHIVE_DIR
-        if archive.is_symlink():
-            raise ValueError("symbolic links are not allowed in the vault")
-        archive.mkdir(parents=True, exist_ok=True)
-        destination = archive / path.name
-        index = 1
-        while destination.exists() or destination.is_symlink():
-            index += 1
-            destination = archive / f"{path.stem}-{index}{path.suffix}"
-            if index > 9999:
-                raise FileExistsError(f"no free archive name for {path.name}")
-        os.replace(path, destination)
-        return destination
-
     def delete_note(self, rel_path: str | Path) -> None:
-        """Delete a note from an agent-writable area if it exists."""
+        """Delete a note if it exists."""
         path = self._resolve(rel_path)
-        self._role.require_delete(path.relative_to(self._root))
+        if path == self._root:
+            raise ValueError("note path must not be the vault root")
+        self._require_regular_file(path)
         path.unlink(missing_ok=True)
 
-    def list_notes(self, subdir: str = "") -> list[Path]:
-        """List ``.md`` notes under ``subdir`` as sorted root-relative paths."""
+    def list_files(self, subdir: str = "", *, suffixes: tuple[str, ...] = (".md",)) -> list[Path]:
+        """List files under ``subdir`` as sorted root-relative paths."""
         base = self._root if not subdir else self._resolve(subdir)
         if not base.is_dir():
             return []
@@ -180,13 +173,93 @@ class Vault:
             current = Path(dirpath)
             dirnames[:] = sorted(name for name in dirnames if not current.joinpath(name).is_symlink())
             files.extend(
-                current / name for name in filenames if name.endswith(".md") and not current.joinpath(name).is_symlink()
+                current / name
+                for name in filenames
+                if name.endswith(suffixes) and not current.joinpath(name).is_symlink()
             )
         return sorted((path.relative_to(self._root) for path in files), key=lambda path: path.as_posix())
 
-    def _top_area(self, path: Path) -> str:
-        relative = path.relative_to(self._root)
-        return relative.parts[0] if relative.parts else ""
+    def append_raw_conversation(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        when: datetime | None = None,
+    ) -> Path | None:
+        """Deterministically append the turn's human-readable events to today's L0 log."""
+        timestamp = when or datetime.now()
+        sections: list[str] = []
+        for entry in entries:
+            role = entry.get("role")
+            if role == "user":
+                text = _user_content(entry.get("content"))
+                if not text.strip():
+                    continue
+                name = entry.get("name")
+                heading = f"Event ({name})" if isinstance(name, str) and name else "User"
+                sections.append(f"## [{timestamp:%H:%M:%S}] {heading}\n\n{text.rstrip()}\n")
+            elif role == "assistant":
+                text = _user_content(entry.get("content"))
+                call_lines = _tool_call_lines(entry.get("tool_calls"))
+                if not text.strip() and not call_lines:
+                    continue
+                body: list[str] = []
+                if text.strip():
+                    body.append(text.rstrip())
+                if call_lines:
+                    body.extend(call_lines)
+                sections.append(f"## [{timestamp:%H:%M:%S}] Assistant\n\n" + "\n".join(body) + "\n")
+            # Tool results (including huge execute_bash stdout) are deliberately omitted from L0.
+        if not sections:
+            return None
+        rel_path = Path("raw") / "conversations" / f"{timestamp:%Y-%m-%d}.md"
+        path = self._resolve(rel_path)
+        existing = ""
+        if path.exists() or path.is_symlink():
+            existing = self._read_file(path)
+        if not existing:
+            separator = ""
+        elif existing.endswith("\n\n"):
+            separator = ""
+        elif existing.endswith("\n"):
+            separator = "\n"
+        else:
+            separator = "\n\n"
+        return self._atomic_write(path, existing + separator + "\n\n".join(sections))
+
+    def git_snapshot(self, message: str) -> bool:
+        """Commit all Vault changes when the Vault is a Git repository."""
+        if not (self._root / ".git").exists():
+            return False
+        try:
+            added = self._git(["add", "-A"])
+            if added is None or added.returncode != 0:
+                return False
+            staged = self._git(["diff", "--cached", "--quiet"])
+            if staged is None:
+                return False
+            if staged.returncode == 0:
+                return False
+            if staged.returncode != 1:
+                return False
+            committed = self._git(
+                ["-c", "user.name=my-agents", "-c", "user.email=my-agents@local", "commit", "-m", message]
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return committed is not None and committed.returncode == 0
+
+    def _git(self, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", *args],
+                cwd=self._root,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT_SEC,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     def _resolved_root(self) -> Path:
         return self._root.resolve()
@@ -243,20 +316,6 @@ class Vault:
         except OSError:
             Path(temp_name).unlink(missing_ok=True)
             raise
-        return path
-
-    def _create_new(self, path: Path, content: str) -> Path:
-        if path.exists() or path.is_symlink():
-            raise FileExistsError(f"note already exists: {path.name}")
-        temp_name = self._stage(path, content)
-        try:
-            # A hard link publishes the finished file, so a reader never sees
-            # a partial note and an existing note is never replaced.
-            os.link(temp_name, path)
-        except FileExistsError:
-            raise FileExistsError(f"note already exists: {path.name}") from None
-        finally:
-            Path(temp_name).unlink(missing_ok=True)
         return path
 
     def _stage(self, path: Path, content: str) -> str:

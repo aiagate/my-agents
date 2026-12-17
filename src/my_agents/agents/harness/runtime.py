@@ -102,4 +102,5 @@ class AgentHarness:
             notes=notes,
             foreground=foreground,
             can_dispatch=can_dispatch,
+            profile_dir=self.settings.agent_profile_dir,
         )

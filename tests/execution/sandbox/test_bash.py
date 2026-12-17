@@ -17,7 +17,6 @@ from my_agents.execution.sandbox import (
     BashSandbox,
     DockerGVisorSandbox,
     create_bash_sandbox,
-    staging,
     validate_timeout_sec,
 )
 from my_agents.execution.sandbox import container as container_module
@@ -60,11 +59,9 @@ def test_docker_command_uses_gvisor_and_default_network(tmp_workspace: Path) -> 
     assert argv[-4:] == ["python:3.13-slim", "bash", "-lc", "echo hi"]
 
 
-def test_docker_mounts_workspace_and_allowed_vault_paths(tmp_workspace: Path, tmp_vault: Path) -> None:
-    for name in ("00_inbox", "01_handoffs", "10_memory", "99_archive", "90_templates", ".git"):
+def test_docker_mounts_workspace_and_whole_vault(tmp_workspace: Path, tmp_vault: Path) -> None:
+    for name in ("memory", "raw", ".git"):
         (tmp_vault / name).mkdir()
-    (tmp_vault / "MEMORY.md").write_text("memory\n", encoding="utf-8")
-    (tmp_vault / "USER.md").write_text("user\n", encoding="utf-8")
     sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
 
     argv = sandbox._build_exec_argv("true", "c")
@@ -72,38 +69,20 @@ def test_docker_mounts_workspace_and_allowed_vault_paths(tmp_workspace: Path, tm
     vault = tmp_vault.resolve()
     assert _mounts(argv) == [
         f"{tmp_workspace.resolve()}:/workspace:rw",
-        f"{vault}/00_inbox:/vault/00_inbox:rw",
-        f"{vault}/01_handoffs:/vault/01_handoffs:rw",
-        f"{vault}/10_memory:/vault/10_memory:ro",
-        f"{vault}/MEMORY.md:/vault/MEMORY.md:ro",
+        f"{vault}:/vault:rw",
     ]
-    sources = {mount.split(":")[0] for mount in _mounts(argv)}
-    assert str(vault) not in sources
-    for denied in ("99_archive", "90_templates", ".git", "USER.md"):
-        assert str(vault / denied) not in sources
 
 
-def test_docker_mounts_staged_user_note_and_skips_symlink_dirs(tmp_workspace: Path, tmp_vault: Path) -> None:
-    outside = tmp_workspace / "outside"
-    outside.mkdir()
-    (tmp_vault / "00_inbox").symlink_to(outside, target_is_directory=True)
-    for name in ("01_handoffs", "10_memory"):
-        (tmp_vault / name).mkdir()
-    (tmp_vault / "MEMORY.md").write_text("memory\n", encoding="utf-8")
-    staged_user = tmp_workspace / "USER.md"
-    staged_user.write_text("user\n", encoding="utf-8")
-    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
+def test_vault_mount_requires_regular_directory(tmp_workspace: Path, tmp_vault: Path, tmp_path: Path) -> None:
+    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault / "missing")
+    assert _mounts(sandbox._build_exec_argv("true", "c")) == [f"{tmp_workspace.resolve()}:/workspace:rw"]
 
-    argv = sandbox._build_exec_argv("true", "c", user_mount_path=staged_user)
-
-    vault = tmp_vault.resolve()
-    assert _mounts(argv) == [
-        f"{tmp_workspace.resolve()}:/workspace:rw",
-        f"{vault}/01_handoffs:/vault/01_handoffs:rw",
-        f"{vault}/10_memory:/vault/10_memory:ro",
-        f"{vault}/MEMORY.md:/vault/MEMORY.md:ro",
-        f"{staged_user}:/vault/USER.md:rw",
-    ]
+    target = tmp_path / "real-vault"
+    target.mkdir()
+    link = tmp_path / "vault-link"
+    link.symlink_to(target, target_is_directory=True)
+    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=link)
+    assert _mounts(sandbox._build_exec_argv("true", "c")) == [f"{tmp_workspace.resolve()}:/workspace:rw"]
 
 
 def test_apple_container_command_uses_vm_flags(tmp_workspace: Path) -> None:
@@ -120,10 +99,7 @@ def test_apple_container_command_uses_vm_flags(tmp_workspace: Path) -> None:
     assert argv[-4:] == ["python:3.13-slim", "bash", "-lc", "echo hi"]
 
 
-def test_apple_container_bounds_vault_mounts(tmp_workspace: Path, tmp_vault: Path) -> None:
-    for name in ("00_inbox", "01_handoffs", "10_memory", "99_archive", "90_templates", ".git"):
-        (tmp_vault / name).mkdir()
-    (tmp_vault / "MEMORY.md").write_text("memory\n", encoding="utf-8")
+def test_apple_container_mounts_single_rw_vault(tmp_workspace: Path, tmp_vault: Path) -> None:
     sandbox = AppleContainerSandbox(tmp_workspace, vault_path=tmp_vault)
 
     argv = sandbox._build_exec_argv("true", "c")
@@ -131,57 +107,23 @@ def test_apple_container_bounds_vault_mounts(tmp_workspace: Path, tmp_vault: Pat
     vault = tmp_vault.resolve()
     assert _mounts(argv) == [
         f"{tmp_workspace.resolve()}:/workspace:rw",
-        f"{vault}/00_inbox:/vault/00_inbox:rw",
-        f"{vault}/01_handoffs:/vault/01_handoffs:rw",
-        f"{vault}/10_memory:/vault/10_memory:ro",
-        f"{vault}/MEMORY.md:/vault/MEMORY.md:ro",
+        f"{vault}:/vault:rw",
     ]
     assert sandbox.agent_workspace_path == Path("/workspace")
     assert sandbox.agent_vault_path == Path("/vault")
 
 
 @pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
-def test_only_user_note_is_writable_among_allowlisted_vault_notes(
-    tmp_workspace: Path, tmp_vault: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
+def test_container_skips_symlink_vault(
+    tmp_workspace: Path, tmp_path: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
 ) -> None:
-    allowed = {"MEMORY.md": "ro", "TOOLS.md": "ro", "USER.md": "rw"}
-    for name in (*allowed, "SOUL.md", "AGENTS.md", "IDENTITY.md", "PROACTIVE_PREFERENCES.md"):
-        (tmp_vault / name).touch()
-    sandbox = runtime(tmp_workspace, vault_path=tmp_vault)
-
-    def mounts() -> list[str]:
-        return _mounts(sandbox._build_exec_argv("true", "c", user_mount_path=tmp_vault / "USER.md"))
-
-    workspace = f"{tmp_workspace.resolve()}:/workspace:rw"
-    assert mounts() == [
-        workspace,
-        *(f"{tmp_vault.resolve()}/{name}:/vault/{name}:{mode}" for name, mode in allowed.items()),
-    ]
-
-    for name in allowed:
-        (tmp_vault / name).unlink()
-    (tmp_vault / "TOOLS.md").symlink_to(tmp_vault / "SOUL.md")
-    user = tmp_vault / "USER.md"
-    user.symlink_to(tmp_vault / "SOUL.md")
-    assert mounts() == [workspace]
-    user.unlink()
-    user.mkdir()
-    os.mkfifo(tmp_vault / "MEMORY.md")
-    assert mounts() == [workspace]
-
-
-def test_symlinked_rw_dirs_are_never_mounted(tmp_workspace: Path, tmp_vault: Path) -> None:
-    target = tmp_vault / "10_memory"
+    target = tmp_path / "real-vault"
     target.mkdir()
-    (tmp_vault / "MEMORY.md").write_text("memory\n", encoding="utf-8")
-    (tmp_vault / "00_inbox").symlink_to(target, target_is_directory=True)
-    (tmp_vault / "01_handoffs").symlink_to(target, target_is_directory=True)
-    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
+    link = tmp_path / "vault-link"
+    link.symlink_to(target, target_is_directory=True)
+    sandbox = runtime(tmp_workspace, vault_path=link)
 
-    argv = sandbox._build_exec_argv("true", "c")
-
-    assert not any(mount.endswith(":/vault/01_handoffs:rw") for mount in _mounts(argv))
-    assert not any(mount.endswith(":/vault/00_inbox:rw") for mount in _mounts(argv))
+    assert _mounts(sandbox._build_exec_argv("true", "c")) == [f"{tmp_workspace.resolve()}:/workspace:rw"]
 
 
 # ---------------------------------------------------------------------------
@@ -263,8 +205,7 @@ class _TimedProc(_FakeProc):
 async def test_apple_container_timing_spans_are_separate_and_redacted(
     monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, tmp_vault: Path, timing_logs: list[str]
 ) -> None:
-    (tmp_vault / "00_inbox").mkdir()
-    (tmp_vault / "00_inbox" / "note.md").write_text("dummy note\n", encoding="utf-8")
+    (tmp_vault / "note.md").write_text("dummy note\n", encoding="utf-8")
     run_proc = _TimedProc(wait_delay=0.05, stdout=b"SECRET_OUTPUT", stderr=b"SECRET_ERROR")
 
     async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
@@ -284,11 +225,9 @@ async def test_apple_container_timing_spans_are_separate_and_redacted(
     assert result.exit_code == 0
     entries = _timing_entries(timing_logs)
     assert [entry["span"] for entry in entries] == [
-        "sandbox_prepare",
         "sandbox_host_cli_spawn",
         "sandbox_container_run_combined",
         "sandbox_finalize",
-        "sandbox_host_cleanup",
     ]
     by_span = {entry["span"]: entry for entry in entries}
     assert by_span["sandbox_host_cli_spawn"]["duration_ms"] >= 20
@@ -338,12 +277,10 @@ async def test_apple_container_timing_separates_timeout_cleanup(
     assert result.stdout == "partial\n"
     entries = _timing_entries(timing_logs)
     assert [entry["span"] for entry in entries] == [
-        "sandbox_prepare",
         "sandbox_host_cli_spawn",
         "sandbox_container_run_combined",
         "sandbox_cleanup",
         "sandbox_finalize",
-        "sandbox_host_cleanup",
     ]
     by_span = {entry["span"]: entry for entry in entries}
     assert by_span["sandbox_container_run_combined"]["status"] == "error"
@@ -713,7 +650,7 @@ async def test_apple_container_cancel_with_wait_oserror_keeps_cancelled(
 
 
 # ---------------------------------------------------------------------------
-# Vault direct rw mounts and USER.md staging
+# Vault single rw mount execution
 # ---------------------------------------------------------------------------
 
 
@@ -722,26 +659,21 @@ def _mount_source(argv: list[str], target: str) -> Path:
 
 
 @pytest.mark.anyio
-async def test_inbox_and_handoffs_mount_directly_rw(
+async def test_vault_single_mount_exposes_whole_tree_rw(
     monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, tmp_vault: Path
 ) -> None:
-    inbox = tmp_vault / "00_inbox"
-    handoffs = tmp_vault / "01_handoffs"
-    inbox.mkdir()
-    handoffs.mkdir()
-    (inbox / "existing.md").write_text("original\n", encoding="utf-8")
-    (inbox / "delete-me.md").write_text("gone\n", encoding="utf-8")
+    (tmp_vault / "raw").mkdir()
+    (tmp_vault / "raw" / "existing.md").write_text("original\n", encoding="utf-8")
+    (tmp_vault / "delete-me.md").write_text("gone\n", encoding="utf-8")
 
     async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
-        inbox_source = _mount_source(list(argv), "/vault/00_inbox:rw")
-        handoffs_source = _mount_source(list(argv), "/vault/01_handoffs:rw")
-        assert inbox_source == inbox.resolve()
-        assert handoffs_source == handoffs.resolve()
-        (inbox_source / "existing.md").write_text("updated\n", encoding="utf-8")
-        (inbox_source / "delete-me.md").unlink()
-        (inbox_source / "nested").mkdir()
-        (inbox_source / "nested" / "deep.md").write_text("deep\n", encoding="utf-8")
-        (handoffs_source / "summary.md").write_text("handoff\n", encoding="utf-8")
+        assert len(_mounts(list(argv))) == 2
+        source = _mount_source(list(argv), "/vault:rw")
+        assert source == tmp_vault.resolve()
+        (source / "raw" / "existing.md").write_text("updated\n", encoding="utf-8")
+        (source / "delete-me.md").unlink()
+        (source / "memory" / "l2").mkdir(parents=True)
+        (source / "memory" / "l2" / "topic.md").write_text("topic\n", encoding="utf-8")
         return _FakeProc()
 
     monkeypatch.setattr(container_module.shutil, "which", lambda name: "/usr/bin/docker")
@@ -751,85 +683,9 @@ async def test_inbox_and_handoffs_mount_directly_rw(
     result = await sandbox.execute("true", 5)
 
     assert result.stderr == ""
-    assert (inbox / "existing.md").read_text(encoding="utf-8") == "updated\n"
-    assert not (inbox / "delete-me.md").exists()
-    assert (inbox / "nested" / "deep.md").read_text(encoding="utf-8") == "deep\n"
-    assert (handoffs / "summary.md").read_text(encoding="utf-8") == "handoff\n"
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("concurrent_edit", [False, True])
-async def test_user_note_staging_preserves_concurrent_edits(
-    monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, tmp_vault: Path, concurrent_edit: bool
-) -> None:
-    user = tmp_vault / "USER.md"
-    user.write_text("original", encoding="utf-8")
-    staged: list[Path] = []
-
-    async def fake_spawn(*argv: str, **kwargs: Any) -> _FakeProc:
-        source = _mount_source(list(argv), "/vault/USER.md:rw")
-        staged.append(source)
-        assert source.parent != user.parent
-        assert source.read_text(encoding="utf-8") == "original"
-        source.write_text("updated", encoding="utf-8")
-        if concurrent_edit:
-            user.write_text("concurrent", encoding="utf-8")
-        return _FakeProc()
-
-    monkeypatch.setattr(container_module.shutil, "which", lambda name: "/usr/bin/docker")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
-    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
-    result = await sandbox.execute("true", 5)
-
-    assert user.read_text(encoding="utf-8") == ("concurrent" if concurrent_edit else "updated")
-    assert ("USER.md: skipped" in result.stderr) == concurrent_edit
-    assert staged and not staged[0].parent.exists()
-
-
-@pytest.mark.anyio
-async def test_user_note_staging_blocks_deletion_and_invalid_utf8(
-    monkeypatch: pytest.MonkeyPatch, tmp_workspace: Path, tmp_vault: Path
-) -> None:
-    user = tmp_vault / "USER.md"
-    user.write_text("original", encoding="utf-8")
-
-    async def fake_delete(*argv: str, **kwargs: Any) -> _FakeProc:
-        _mount_source(list(argv), "/vault/USER.md:rw").unlink()
-        return _FakeProc()
-
-    monkeypatch.setattr(container_module.shutil, "which", lambda name: "/usr/bin/docker")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_delete)
-    sandbox = DockerGVisorSandbox(tmp_workspace, vault_path=tmp_vault)
-
-    result = await sandbox.execute("true", 5)
-    assert result.stderr == ""
-    assert user.read_text(encoding="utf-8") == "original"
-
-    async def fake_bad_utf8(*argv: str, **kwargs: Any) -> _FakeProc:
-        _mount_source(list(argv), "/vault/USER.md:rw").write_bytes(b"\xff\xfe")
-        return _FakeProc()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_bad_utf8)
-    result = await sandbox.execute("true", 5)
-    assert "USER.md: skipped (invalid UTF-8)" in result.stderr
-    assert user.read_text(encoding="utf-8") == "original"
-
-
-def test_read_staged_file_uses_nonblock_when_swapped_to_fifo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    staged = tmp_path / "entry.md"
-    staged.write_text("original\n", encoding="utf-8")
-    real_lstat = os.lstat
-
-    def swap_after_lstat(path: Any) -> os.stat_result:
-        stat_result = real_lstat(path)
-        if Path(path) == staged:
-            staged.unlink()
-            os.mkfifo(staged)
-        return stat_result
-
-    monkeypatch.setattr(staging.os, "lstat", swap_after_lstat)
-
-    assert staging._read_staged_file(str(staged)) is None
+    assert (tmp_vault / "raw" / "existing.md").read_text(encoding="utf-8") == "updated\n"
+    assert not (tmp_vault / "delete-me.md").exists()
+    assert (tmp_vault / "memory" / "l2" / "topic.md").read_text(encoding="utf-8") == "topic\n"
 
 
 # ---------------------------------------------------------------------------

@@ -26,12 +26,14 @@
    - 固定閾値での自動要約（Auto-compaction）は実装しない。代わりに、モデル自身による履歴ファイル編集（剪定）を提供する。
    - 長い調査や作業はバックエンドワーカーに委譲する。
 3. **記憶DBをリポジトリ内に作らない:**
-   - 記憶の正本は外部の Obsidian Vault（Markdown + YAML Front Matter + Git）とする。Obsidian Vaultの運用は利用するユーザー次第であり、特定のディレクトリ構成に依存する場合は明示すること。
+   - 記憶の正本は外部の Obsidian Vault（Markdown + Git）とする。固定サブフォルダは設けず、L0 会話ログは `raw/conversations/` へ決定的に追記し、2 段 Staged Consolidation（日次または手動実行）が `memory/l1/`、`memory/l2/`、`MEMORY.md` を LLM で更新する。
+   - エージェント固有のプロンプトノートは `agent_profile_dir`（既定 `agents/default`）に配置し、共有ノート `USER.md`・`MEMORY.md` は Vault ルートに置く。
    - Vault から再構築可能な索引はリポジトリ内に置いてよい。Vault 本体はリポジトリ内に置かず、テスト用のダミー Vault のみ許可する。
    - 現状はベクトル索引を含む検索索引は不要と判断（現状は `MEMORY.md` の常時注入 + `ripgrep` 検索で足りる）。
-4. **権限境界はコードで強制する:**（プロンプトの指示だけに頼らない）
-   - 通常セッション・バックグラウンドワーカーが書き込めるのは Vault 内の `00_inbox/`（既存ノートの編集も可）、`01_handoffs/`（行数上限なし）、`USER.md`（編集可、削除不可）のみ。
-   - `10_memory/` の更新は日次集約バッチ（Consolidation、手動実行も可）のみに限定する。
+4. **サンドボックス境界と Vault の安全性:**
+   - コンテナには workspace を `/workspace:rw`、通常ディレクトリの Vault を `/vault:rw` として単一マウントする。シンボリックリンクの Vault はマウントしない。
+   - Vault 全体の固定パス権限やロール別書き込み制限は設けない。通常セッション・ワーカーも Vault 全体を読み書きできる。
+   - Vault の破壊的な変更は Git スナップショット（Consolidation 前後の `git add -A` + commit）から復旧する。
 5. **過剰なミドルウェアを導入しない:**
    - Python 単一プロセス（`asyncio.Queue` + SQLite 永続化）を維持する。Redis やメッセージブローカーは導入しない。
    - MCP接続のためだけにラッパー層を追加しない。

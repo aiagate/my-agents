@@ -1,48 +1,33 @@
-"""Tests for the deterministic daily consolidation batch."""
+"""Tests for the two-stage staged LLM consolidation batch."""
 
 import asyncio
 import hashlib
+import json
 import shutil
-from datetime import date
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic_ai.models.test import TestModel as AgentTestModel
+from models import ScriptedModel
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
 
 from my_agents.config import Settings
 from my_agents.execution.sandbox import BashSandbox
 from my_agents.main import create_app
-from my_agents.memory import DailyConsolidation, Vault, VaultRole
+from my_agents.memory import DailyConsolidation, Vault
 
-_RULE_NOTE = """---
-id: 2025-01-01-testing-rule
-type: rule
-area: testing
-status: unmerged
-created: 2025-01-01
----
-# Test rule
+_L2_OUTPUT = """=== FILE: MEMORY.md ===
+# 記憶
 
-## Why
-Because.
-
-## How to apply
-Always.
+- トピック: `memory/l2/topic.md`
+=== END ===
+=== FILE: memory/l2/topic.md ===
+本文トピック
+=== END ===
 """
-
-
-@pytest.fixture
-def vault(tmp_vault: Path) -> Vault:
-    instance = Vault(tmp_vault, VaultRole.CONSOLIDATION)
-    instance.ensure_initialized()
-    return instance
-
-
-@pytest.fixture
-def batch(vault: Vault) -> DailyConsolidation:
-    return DailyConsolidation(vault)
 
 
 def _write(vault: Vault, rel_path: str, text: str) -> None:
@@ -51,122 +36,234 @@ def _write(vault: Vault, rel_path: str, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def test_promotes_archives_and_rebuilds_index(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-    _write(vault, "00_inbox/plain.md", "# Plain note\n\nbody text\n")
+def _model(text: str, captured: list[Any] | None = None) -> FunctionModel:
+    def respond(messages, info):
+        if captured is not None:
+            captured.append(info)
+        return ModelResponse(parts=[TextPart(text)])
+
+    return FunctionModel(respond)
+
+
+def _length_model() -> FunctionModel:
+    def respond(messages, info):
+        return ModelResponse(parts=[TextPart("cut")], finish_reason="length")
+
+    return FunctionModel(respond)
+
+
+@pytest.fixture
+def vault(tmp_vault: Path) -> Vault:
+    instance = Vault(tmp_vault)
+    instance.ensure_initialized()
+    return instance
+
+
+def test_staged_l0_l1_l2_and_end_delimited_parser(vault: Vault) -> None:
+    _write(vault, "raw/conversations/2025-01-01.md", "ユーザーは紅茶が好き\n")
+    l1_instructions: list[Any] = []
+    l2_instructions: list[Any] = []
+    l1 = _model("<thought>内部思考</thought>日本語のL1抽出", l1_instructions)
+    l2 = _model(_L2_OUTPUT, l2_instructions)
+    batch = DailyConsolidation(vault, l1_model=l1, l2_model=l2)
 
     report = asyncio.run(batch.run())
 
-    assert report.processed_inbox == ("plain.md", "rule.md")
-    assert report.promoted[0].endswith("-plain")
-    assert report.promoted[1] == "2025-01-01-testing-rule"
-    assert report.archived == ("99_archive/plain.md", "99_archive/rule.md")
-    assert report.skipped == ()
+    assert report.processed_raw == ("raw/conversations/2025-01-01.md",)
+    assert report.updated_l1 == ("memory/l1/conversations__2025-01-01.md",)
+    assert report.updated_l2 == ("memory/l2/topic.md",)
     assert report.index_updated is True
-
-    rule = vault.read_note("10_memory/rules/2025-01-01-testing-rule.md")
-    assert "id: 2025-01-01-testing-rule" in rule
-    assert "source: 00_inbox/rule.md" in rule
-    assert "## How to apply\nAlways." in rule
-    plain = vault.read_note(f"10_memory/decisions/{report.promoted[0]}.md")
-    assert "body text" in plain
-
-    assert not (vault.root / "00_inbox" / "rule.md").exists()
-    assert (vault.root / "99_archive" / "rule.md").read_text(encoding="utf-8") == _RULE_NOTE
-
-    index = vault.read_memory_index()
-    assert "[2025-01-01-testing-rule] (rule/testing) Test rule" in index
-    assert "`10_memory/rules/2025-01-01-testing-rule.md`" in index
+    assert report.git_committed is False
+    assert vault.read_note("memory/l1/conversations__2025-01-01.md") == "日本語のL1抽出"
+    assert vault.read_note("memory/l2/topic.md") == "本文トピック"
+    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert l1_instructions[0].instructions is not None
+    assert "日本語" in l1_instructions[0].instructions
+    assert "memory/l2/" in l2_instructions[0].instructions
+    saved_state = json.loads(vault.read_note("memory/.consolidation_state.json"))
+    assert saved_state == {
+        "raw/conversations/2025-01-01.md": hashlib.sha256("ユーザーは紅茶が好き\n".encode()).hexdigest()
+    }
 
 
-def test_rerun_does_not_ingest_twice(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
+def test_unchanged_raw_skips_llm_when_index_exists(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "same\n")
+    calls = 0
+
+    def respond(messages, info):
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart(_L2_OUTPUT if calls > 1 else "L1")])
+
+    model = FunctionModel(respond)
+    batch = DailyConsolidation(vault, l1_model=model, l2_model=model)
     first = asyncio.run(batch.run())
+    assert first.processed_raw == ("raw/note.md",)
+    calls_before = calls
 
     second = asyncio.run(batch.run())
 
-    assert first.promoted == ("2025-01-01-testing-rule",)
-    assert second.processed_inbox == ()
-    assert second.promoted == ()
-    assert second.archived == ()
+    assert second.processed_raw == ()
+    assert second.updated_l1 == ()
+    assert second.updated_l2 == ()
     assert second.index_updated is False
-    assert len(vault.list_notes("10_memory")) == 1
+    assert second.git_committed is False
+    assert calls == calls_before
 
 
-def test_already_ingested_note_is_only_archived(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-    asyncio.run(batch.run())
-    shutil.copyfile(vault.root / "99_archive" / "rule.md", vault.root / "00_inbox" / "rule.md")
+def test_changed_raw_is_reprocessed_and_state_updates(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    l1_calls: list[str] = []
 
-    report = asyncio.run(batch.run())
+    def l1_respond(messages, info):
+        l1_calls.append(str(messages))
+        return ModelResponse(parts=[TextPart(f"L1-{len(l1_calls)}")])
 
-    assert report.promoted == ()
-    assert report.skipped == ("rule.md",)
-    assert report.archived == ("99_archive/rule-2.md",)
-    assert len(vault.list_notes("10_memory")) == 1
-
-
-def test_unreadable_note_is_skipped_and_kept(vault: Vault, batch: DailyConsolidation) -> None:
-    (vault.root / "00_inbox" / "binary.md").write_bytes(b"\xff\xfe\x00\x01")
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-
-    report = asyncio.run(batch.run())
-
-    assert report.skipped == ("binary.md",)
-    assert report.promoted == ("2025-01-01-testing-rule",)
-    assert (vault.root / "00_inbox" / "binary.md").exists()
-    assert len(vault.list_notes("10_memory")) == 1
-
-
-def test_nested_inbox_notes_are_left_alone(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/sub/pending.md", "# Not ready\n")
-
-    report = asyncio.run(batch.run())
-
-    assert report.processed_inbox == ()
-    assert report.promoted == ()
-    assert (vault.root / "00_inbox" / "sub" / "pending.md").exists()
-
-
-def test_id_collision_keeps_the_existing_memory(vault: Vault, batch: DailyConsolidation) -> None:
-    vault.create_memory_note("10_memory/rules/2025-01-01-shared.md", "---\nid: 2025-01-01-shared\n---\nold\n")
-    _write(
+    batch = DailyConsolidation(
         vault,
-        "00_inbox/shared.md",
-        "---\nid: 2025-01-01-shared\ntype: rule\n---\n# New rule\n\nnew body\n",
+        l1_model=FunctionModel(l1_respond),
+        l2_model=_model(_L2_OUTPUT),
+    )
+    asyncio.run(batch.run())
+    _write(vault, "raw/note.md", "v2\n")
+
+    report = asyncio.run(batch.run())
+
+    assert report.processed_raw == ("raw/note.md",)
+    assert vault.read_note("memory/l1/note.md") == "L1-2"
+    state = json.loads(vault.read_note("memory/.consolidation_state.json"))
+    assert state["raw/note.md"] == hashlib.sha256(b"v2\n").hexdigest()
+
+
+def test_stage2_removes_stale_l2_files(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "memory/l2/old.md", "old\n")
+    batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT))
+
+    report = asyncio.run(batch.run())
+
+    assert report.updated_l2 == ("memory/l2/topic.md",)
+    assert not (vault.root / "memory" / "l2" / "old.md").exists()
+    assert (vault.root / "memory" / "l2" / "topic.md").is_file()
+
+
+def test_stage2_rejects_other_paths_and_traversal_without_overwriting(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "MEMORY.md", "existing\n")
+    for bad_path in ("notes/evil.md", "../evil.md", "memory/l1/evil.md", "/tmp/evil.md"):
+        output = f"""=== FILE: MEMORY.md ===
+new
+=== END ===
+=== FILE: {bad_path} ===
+evil
+=== END ===
+"""
+        batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output))
+        with pytest.raises((ValueError, RuntimeError)):
+            asyncio.run(batch.run())
+        assert vault.read_memory_index() == "existing\n"
+        assert not (vault.root / "notes" / "evil.md").exists()
+
+
+@pytest.mark.parametrize("stage", ["l1", "l2"])
+def test_finish_reason_length_aborts_without_corrupting_memory(vault: Vault, stage: str) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "MEMORY.md", "existing\n")
+    batch = DailyConsolidation(
+        vault,
+        l1_model=_length_model() if stage == "l1" else _model("L1"),
+        l2_model=_length_model() if stage == "l2" else _model(_L2_OUTPUT),
     )
 
+    with pytest.raises(RuntimeError, match="finish_reason=length"):
+        asyncio.run(batch.run())
+
+    assert vault.read_memory_index() == "existing\n"
+    assert not (vault.root / "memory" / ".consolidation_state.json").exists()
+
+
+def test_stage2_missing_memory_index_keeps_existing(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "MEMORY.md", "existing\n")
+    output = """=== FILE: memory/l2/topic.md ===
+body
+=== END ===
+"""
+    batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output))
+
+    with pytest.raises(RuntimeError, match="MEMORY.md"):
+        asyncio.run(batch.run())
+
+    assert vault.read_memory_index() == "existing\n"
+    assert not (vault.root / "memory" / "l2" / "topic.md").exists()
+
+
+def test_missing_memory_index_runs_stage2_even_without_new_raw(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+    (vault.root / "MEMORY.md").unlink()
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("unused"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.processed_raw == ()
+    assert report.index_updated is True
+    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
+def test_consolidation_creates_git_snapshots(vault: Vault) -> None:
+    subprocess.run(["git", "init"], cwd=vault.root, check=True, capture_output=True)
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "MEMORY.md", "before\n")
+    batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT))
+
     report = asyncio.run(batch.run())
 
-    assert report.promoted == ("2025-01-01-shared-2",)
-    assert vault.read_note("10_memory/rules/2025-01-01-shared.md").endswith("old\n")
-    assert "new body" in vault.read_note("10_memory/rules/2025-01-01-shared-2.md")
-
-
-def test_archive_collision_uses_a_suffix(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "99_archive/rule.md", "older\n")
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-
-    report = asyncio.run(batch.run())
-
-    assert report.archived == ("99_archive/rule-2.md",)
-    assert (vault.root / "99_archive" / "rule.md").read_text(encoding="utf-8") == "older\n"
+    assert report.git_committed is True
+    log = subprocess.run(
+        ["git", "log", "--pretty=%s"],
+        cwd=vault.root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "chore(memory): daily consolidation" in log
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=vault.root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert status == ""
 
 
 @pytest.mark.anyio
-async def test_concurrent_runs_are_serialized(vault: Vault, batch: DailyConsolidation) -> None:
-    for index in range(5):
-        _write(vault, f"00_inbox/note-{index}.md", f"# Note {index}\n")
-
-    reports = await asyncio.gather(batch.run(), batch.run(), batch.run())
-
-    assert sum(len(report.promoted) for report in reports) == 5
-    assert len(vault.list_notes("10_memory")) == 5
+async def test_missing_model_raises_value_error(vault: Vault) -> None:
+    with pytest.raises(ValueError, match="consolidation requires a configured LLM model"):
+        await DailyConsolidation(vault).run()
+    with pytest.raises(ValueError, match="consolidation requires a configured LLM model"):
+        await DailyConsolidation(vault, l1_model=_model("L1")).run()
 
 
-def test_session_role_cannot_consolidate(tmp_vault: Path) -> None:
-    with pytest.raises(PermissionError):
-        DailyConsolidation(Vault(tmp_vault))
+@pytest.mark.anyio
+async def test_concurrent_runs_are_serialized(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    calls = 0
+
+    def respond(messages, info):
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart(_L2_OUTPUT if calls % 2 == 0 else "L1")])
+
+    model = FunctionModel(respond)
+    batch = DailyConsolidation(vault, l1_model=model, l2_model=model)
+
+    first, second = await asyncio.gather(batch.run(), batch.run())
+
+    assert first.processed_raw == ("raw/note.md",)
+    assert second.processed_raw == ()
+    assert calls == 2
 
 
 def test_manual_endpoint_and_daily_job(tmp_path: Path) -> None:
@@ -175,12 +272,14 @@ def test_manual_endpoint_and_daily_job(tmp_path: Path) -> None:
         workspace_path=tmp_path / "workspace",
         db_path=tmp_path / "db" / "agents.db",
     )
-    inbox = settings.obsidian_vault_path / "00_inbox"
-    inbox.mkdir(parents=True)
-    (inbox / "note.md").write_text("# Filed\n\nbody\n", encoding="utf-8")
+    raw = settings.obsidian_vault_path / "raw"
+    raw.mkdir(parents=True)
+    (raw / "note.md").write_text("ユーザーのメモ\n", encoding="utf-8")
     app = create_app(
         settings,
-        llm=AgentTestModel(custom_output_text="acknowledged", call_tools=[]),
+        llm=ScriptedModel([ModelResponse(parts=[TextPart("acknowledged")])]),
+        consolidation_l1_llm=_model("L1"),
+        consolidation_l2_llm=_model(_L2_OUTPUT),
         bash_sandbox=BashSandbox(settings.workspace_path),
     )
 
@@ -190,100 +289,24 @@ def test_manual_endpoint_and_daily_job(tmp_path: Path) -> None:
 
         assert response.status_code == 200
         report: dict[str, Any] = response.json()
-        assert report["processed_inbox"] == ["note.md"]
-        assert len(report["promoted"]) == 1
+        assert report["processed_raw"] == ["raw/note.md"]
+        assert report["updated_l1"] == ["memory/l1/note.md"]
+        assert report["updated_l2"] == ["memory/l2/topic.md"]
         assert report["index_updated"] is True
-        assert not (inbox / "note.md").exists()
-        assert "10_memory/decisions/" in (settings.obsidian_vault_path / "MEMORY.md").read_text(encoding="utf-8")
+        assert "memory/l2/topic.md" in (settings.obsidian_vault_path / "MEMORY.md").read_text(encoding="utf-8")
 
 
-def test_default_index_day_is_today(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/today.md", "# Today\n")
-
-    report = asyncio.run(batch.run())
-
-    assert report.promoted == (f"{date.today().isoformat()}-today",)
-
-
-def test_same_source_with_new_content_is_ingested(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-    first = asyncio.run(batch.run())
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE.replace("Always.", "Only on Fridays."))
-
-    second = asyncio.run(batch.run())
-
-    assert first.promoted == ("2025-01-01-testing-rule",)
-    assert second.promoted == ("2025-01-01-testing-rule-2",)
-    assert second.skipped == ()
-    assert second.archived == ("99_archive/rule-2.md",)
-    assert len(vault.list_notes("10_memory")) == 2
-    assert "Only on Fridays." in vault.read_note("10_memory/rules/2025-01-01-testing-rule-2.md")
-    assert "Always." in vault.read_note("10_memory/rules/2025-01-01-testing-rule.md")
-
-
-def test_interrupted_run_archives_without_reingesting(vault: Vault, batch: DailyConsolidation) -> None:
-    digest = hashlib.sha256(_RULE_NOTE.encode("utf-8")).hexdigest()
-    vault.create_memory_note(
-        "10_memory/rules/2025-01-01-testing-rule.md",
-        "---\nid: 2025-01-01-testing-rule\ntype: rule\narea: testing\ncreated: 2025-01-01\n"
-        f"source: 00_inbox/rule.md\nsource_digest: {digest}\n---\n# Test rule\n\nfiled earlier\n",
+def test_unconfigured_manual_endpoint_returns_500_but_builtin_job_exists(tmp_path: Path) -> None:
+    settings = Settings(
+        obsidian_vault_path=tmp_path / "vault",
+        workspace_path=tmp_path / "workspace",
+        db_path=tmp_path / "db" / "agents.db",
     )
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
+    app = create_app(settings, bash_sandbox=BashSandbox(settings.workspace_path))
 
-    report = asyncio.run(batch.run())
+    with TestClient(app) as client:
+        assert "daily_consolidation" in {job.id for job in app.state.scheduler.list_jobs(builtin=True)}
+        response = client.post("/api/consolidation/run")
 
-    assert report.promoted == ()
-    assert report.skipped == ("rule.md",)
-    assert report.archived == ("99_archive/rule.md",)
-    assert len(vault.list_notes("10_memory")) == 1
-
-
-_HAND_WRITTEN_INDEX = "# Memory\n\n- hand-written rule: ship small changes\n"
-
-
-def test_hand_written_index_is_kept_on_first_run(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "MEMORY.md", _HAND_WRITTEN_INDEX)
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-
-    report = asyncio.run(batch.run())
-
-    index = vault.read_memory_index()
-    assert report.index_updated is True
-    assert index.startswith(_HAND_WRITTEN_INDEX)
-    assert "- [2025-01-01-testing-rule] (rule/testing) Test rule" in index
-
-
-def test_hand_written_index_survives_empty_and_repeated_runs(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "MEMORY.md", _HAND_WRITTEN_INDEX)
-
-    empty = asyncio.run(batch.run())
-
-    assert empty.processed_inbox == ()
-    assert empty.index_updated is False
-    assert vault.read_memory_index() == _HAND_WRITTEN_INDEX
-
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-    asyncio.run(batch.run())
-    _write(vault, "00_inbox/plain.md", "# Plain note\n")
-    rerun = asyncio.run(batch.run())
-
-    index = vault.read_memory_index()
-    assert rerun.index_updated is True
-    assert index.count(_HAND_WRITTEN_INDEX.strip()) == 1
-    assert index.count("<!-- my-agents:index:begin -->") == 1
-    assert index.count("- [2025-01-01-testing-rule]") == 1
-    assert index.startswith(_HAND_WRITTEN_INDEX)
-
-
-def test_generated_index_updates_in_place(vault: Vault, batch: DailyConsolidation) -> None:
-    _write(vault, "00_inbox/rule.md", _RULE_NOTE)
-    asyncio.run(batch.run())
-    assert vault.read_memory_index().startswith("# Memory\n\n<!-- my-agents:index:begin -->")
-
-    _write(vault, "00_inbox/plain.md", "# Plain note\n")
-    asyncio.run(batch.run())
-
-    index = vault.read_memory_index()
-    assert index.count("<!-- my-agents:index:begin -->") == 1
-    assert "- [2025-01-01-testing-rule]" in index
-    assert index.count("`10_memory/") == 2
+    assert response.status_code == 500
+    assert response.json()["code"] == "consolidation_failed"

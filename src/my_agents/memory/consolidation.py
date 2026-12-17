@@ -1,268 +1,251 @@
-"""Daily consolidation: file ``00_inbox`` notes into long-term memory.
-
-Deterministic on purpose: an inbox note is copied verbatim into ``10_memory``
-with generated front matter, the inbox file is then moved to ``99_archive``,
-and the generated part of ``MEMORY.md`` is refreshed. A note whose ``source``
-is already recorded with the same content is only archived, so a rerun never
-ingests it twice and an interrupted run never loses the original. The same file
-name with different content is a new note. Hand-written index text outside the
-generated block is preserved.
-"""
+"""Two-stage LLM consolidation from deterministic L0 logs to the long-term index."""
 
 import asyncio
 import hashlib
+import json
 import re
 from dataclasses import dataclass
-from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
-import yaml
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
+from pydantic_ai.settings import ModelSettings
 
-from my_agents.memory.policy import (
-    INBOX_DIR,
-    MEMORY_DIR,
-    NoteStore,
-    VaultRole,
-)
+from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault
 
-NOTE_TYPES = ("user", "decision", "rule", "mistake", "project", "reference")
-_TYPE_SUBDIRS: dict[str, str] = {
-    "user": "decisions",
-    "decision": "decisions",
-    "project": "decisions",
-    "reference": "decisions",
-    "rule": "rules",
-    "mistake": "mistakes",
-}
-_MEMORY_HEADER = "# Memory\n\n"
-_INDEX_BEGIN = "<!-- my-agents:index:begin -->"
-_INDEX_END = "<!-- my-agents:index:end -->"
-_INDEX_MARKERS = re.compile(r"<!-- my-agents:index:(?:begin|end) -->[ \t]*\n?")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_UNSAFE = re.compile(r"[^A-Za-z0-9_-]+")
-_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-_MAX_ID_ATTEMPTS = 100
+_STATE_PATH = "memory/.consolidation_state.json"
+_RAW_SUFFIXES = (".md", ".txt", ".csv")
+_THOUGHT_RE = re.compile(r"<(thought|think)>.*?</\1>", re.DOTALL | re.IGNORECASE)
+_FILE_HEADER_RE = re.compile(r"^\s*=== FILE: (.+?) ===\s*$")
+_FILE_END_RE = re.compile(r"^\s*=== END ===\s*$")
 
-__all__ = ["NOTE_TYPES", "ConsolidationReport", "DailyConsolidation"]
+_L1_INSTRUCTIONS = """あなたは会話ログから長期記憶の素材を抽出する日本語アシスタントです。
+以下の規約を必ず守ってください。
+- 日本語で記述してください。
+- 象徴的なユーザー発言・評価は原文引用で残してください。
+- ユーザー呼称は「ユーザー」または「マスター」に統一し、「本人」などの三人称は避けてください。
+- 未購入・見送り・保留・単発共有と、確定・購入済みを厳密に区別し、最新の上書き状態を正としてください。
+- 重要な決定、好み、事実、未解決事項、ツールの使い方だけを簡潔な Markdown ノートにまとめてください。
+- 出力は Markdown 本文のみとし、ファイル区切り記法は使わないでください。"""
+
+_L2_INSTRUCTIONS = """あなたは L1 抽出ノート群を統合して長期記憶を維持する日本語アシスタントです。
+以下の規約を必ず守ってください。
+- 日本語で記述してください。
+- 象徴的なユーザー発言・評価は原文引用で残してください。
+- ユーザー呼称は「ユーザー」または「マスター」に統一し、「本人」などの三人称は避けてください。
+- MEMORY.md は 80〜160 行程度のコンパクトなインデックスにし、各トピックから
+  `memory/l2/<topic>.md` へのパスを明記してください。
+- 未購入・見送り・保留・単発共有と、確定・購入済みを厳密に区別し、最新の上書き状態を正としてください。
+- 出力は次のファイル区切り形式だけを使用し、MEMORY.md と memory/l2/*.md 以外のパスは出力しないでください。
+=== FILE: MEMORY.md ===
+...
+=== END ===
+=== FILE: memory/l2/<topic>.md ===
+...
+=== END ==="""
+
+__all__ = ["ConsolidationReport", "DailyConsolidation"]
+
+
+class _InvalidModelOutput(ValueError, RuntimeError):
+    """The model returned an unusable consolidation file set."""
 
 
 @dataclass(frozen=True, slots=True)
 class ConsolidationReport:
-    processed_inbox: tuple[str, ...] = ()
-    promoted: tuple[str, ...] = ()
-    archived: tuple[str, ...] = ()
-    skipped: tuple[str, ...] = ()
+    processed_raw: tuple[str, ...] = ()
+    updated_l1: tuple[str, ...] = ()
+    updated_l2: tuple[str, ...] = ()
     index_updated: bool = False
+    git_committed: bool = False
 
 
-def _split_front_matter(text: str) -> tuple[dict[str, Any], str]:
-    """Return the YAML front matter (if any) and the remaining body."""
-    lines = text.replace("\r\n", "\n").split("\n")
-    if not lines or lines[0].strip() != "---":
-        return {}, text
-    end = next((index for index in range(1, len(lines)) if lines[index].strip() == "---"), None)
-    if end is None:
-        return {}, text
-    try:
-        loaded = yaml.safe_load("\n".join(lines[1:end]))
-    except yaml.YAMLError:
-        return {}, text
-    if not isinstance(loaded, dict):
-        return {}, text
-    return loaded, "\n".join(lines[end + 1 :]).strip("\n")
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _text(data: dict[str, Any], key: str) -> str:
-    value = data.get(key)
-    return value.strip() if isinstance(value, str) else ""
+def _strip_thoughts(text: str) -> str:
+    return _THOUGHT_RE.sub("", text).strip()
 
 
-def _slug(value: str) -> str:
-    return _UNSAFE.sub("-", value).strip("-") or "note"
+def _check_finish_reason(result: Any) -> None:
+    if getattr(result.response, "finish_reason", None) == "length":
+        raise RuntimeError("consolidation model output was truncated (finish_reason=length)")
 
 
-def _note_type(data: dict[str, Any]) -> str:
-    note_type = _text(data, "type")
-    return note_type if note_type in NOTE_TYPES else "reference"
+def _parse_multi_file(text: str) -> dict[str, str]:
+    """Parse ``=== FILE: path ===`` blocks without letting ``=== END ===`` eat the next file."""
+    files: dict[str, str] = {}
+    current: str | None = None
+    buffer: list[str] = []
+
+    def close() -> None:
+        nonlocal current, buffer
+        if current is not None:
+            files[current] = "\n".join(buffer).strip("\n")
+        current = None
+        buffer = []
+
+    for raw_line in text.replace("\r\n", "\n").split("\n"):
+        header = _FILE_HEADER_RE.match(raw_line)
+        if header:
+            close()
+            current = header.group(1).strip()
+            continue
+        if _FILE_END_RE.match(raw_line):
+            if current is not None:
+                close()
+            continue
+        if current is not None:
+            buffer.append(raw_line)
+    close()
+    return files
 
 
-def _area(data: dict[str, Any]) -> str:
-    return _text(data, "area") or "general"
+def _validated_output_path(raw_path: str) -> str:
+    if raw_path == MEMORY_INDEX_NAME:
+        return raw_path
+    if "\\" in raw_path or raw_path.startswith("/") or raw_path != raw_path.strip():
+        raise _InvalidModelOutput(f"consolidation output path is not allowed: {raw_path!r}")
+    path = PurePosixPath(raw_path)
+    if path.as_posix() != raw_path or ".." in path.parts or "." in path.parts:
+        raise _InvalidModelOutput(f"consolidation output path is not allowed: {raw_path!r}")
+    parts = path.parts
+    if len(parts) == 3 and parts[0] == "memory" and parts[1] == "l2" and parts[2].endswith(".md") and parts[2] != ".md":
+        return raw_path
+    raise _InvalidModelOutput(f"consolidation output path is not allowed: {raw_path!r}")
 
 
-def _created(data: dict[str, Any]) -> str:
-    value = data.get("created")
-    if isinstance(value, date):
-        text = value.isoformat()
-    else:
-        text = _text(data, "created")
-    return text if _DATE_RE.fullmatch(text) else date.today().isoformat()
-
-
-def _base_id(data: dict[str, Any], name: str) -> str:
-    given = _text(data, "id")
-    if _SLUG_RE.fullmatch(given):
-        return given
-    return f"{date.today().isoformat()}-{_slug(Path(name).stem)}"
-
-
-def _unique_id(base: str, used: set[str]) -> str:
-    candidate, index = base, 2
-    while candidate in used:
-        candidate = f"{base}-{index}"
-        index += 1
-    used.add(candidate)
-    return candidate
-
-
-def _text_digest(text: str) -> str:
-    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
-
-
-def _render(note_id: str, note_type: str, area: str, created: str, source: str, digest: str, body: str) -> str:
-    front_matter = {
-        "id": note_id,
-        "type": note_type,
-        "area": area,
-        "status": "active",
-        "created": created,
-        "source": source,
-        "source_digest": digest,
-    }
-    dumped = yaml.safe_dump(front_matter, sort_keys=False, allow_unicode=True, default_flow_style=False)
-    text = f"---\n{dumped.strip()}\n---\n"
-    return f"{text}{body.rstrip()}\n" if body.strip() else text
-
-
-def _title(note_id: str, body: str) -> str:
-    for line in body.splitlines():
-        stripped = line.strip().lstrip("#").strip()
-        if stripped:
-            return stripped
-    return note_id
-
-
-def _index_block(lines: list[str]) -> str:
-    return f"{_INDEX_BEGIN}\n{''.join(f'{line}\n' for line in lines)}{_INDEX_END}\n"
-
-
-def _compose_index(existing: str, lines: list[str]) -> str:
-    """Rewrite the generated index block and keep hand-written text as-is."""
-    begin = existing.find(_INDEX_BEGIN)
-    end = existing.find(_INDEX_END, begin + len(_INDEX_BEGIN)) if begin >= 0 else -1
-    if begin >= 0 and end >= 0:
-        tail = existing[end + len(_INDEX_END) :]
-        tail = tail[2:] if tail.startswith("\r\n") else tail[1:] if tail.startswith("\n") else tail
-        return f"{existing[:begin]}{_index_block(lines)}{tail}"
-    # An index without markers was written by hand: only ever append, and leave
-    # it alone while there is nothing generated to add.
-    hand_written = _INDEX_MARKERS.sub("", existing).rstrip("\n")
-    if not hand_written.strip():
-        return existing if not lines else f"{_MEMORY_HEADER}{_index_block(lines)}"
-    if not lines:
-        return existing
-    return f"{hand_written}\n\n{_index_block(lines)}"
+def _l1_relative_path(raw_rel: str) -> Path:
+    inner = Path(raw_rel).relative_to("raw").with_suffix("")
+    return Path("memory") / "l1" / f"{'__'.join(inner.parts)}.md"
 
 
 class DailyConsolidation:
-    """One serialized batch that files inbox notes into memory."""
+    """One serialized two-stage consolidation batch."""
 
-    def __init__(self, vault: NoteStore) -> None:
-        if vault.role is not VaultRole.CONSOLIDATION:
-            raise PermissionError("daily consolidation requires the consolidation role")
+    def __init__(
+        self,
+        vault: Vault,
+        *,
+        l1_model: Model | None = None,
+        l2_model: Model | None = None,
+    ) -> None:
         self._vault = vault
+        self._l1_model = l1_model
+        self._l2_model = l2_model
         self._lock = asyncio.Lock()
 
     async def run(self) -> ConsolidationReport:
         async with self._lock:
-            return self._run_once()
+            return await self._run_once()
 
-    def _run_once(self) -> ConsolidationReport:
-        notes = self._vault.list_notes(INBOX_DIR)
-        # Only notes directly in the inbox are ready; subfolders stay untouched.
-        notes = [path for path in notes if len(path.parts) == 2]
-        memory = self._memory_notes()
-        # A source may be ingested more than once (edited note, new content), so
-        # duplicate detection needs the content, not only the file name.
-        ingested_text: dict[str, set[str]] = {}
-        for _, data, _ in memory:
-            source = _text(data, "source")
-            if source and (stored := _text(data, "source_digest")):
-                ingested_text.setdefault(source, set()).add(stored)
-        used = {_text(data, "id") or path.stem for path, data, _ in memory}
-        promoted: list[str] = []
-        archived: list[str] = []
-        skipped: list[str] = []
-        for rel_path in notes:
-            name = rel_path.name
-            try:
-                text = self._vault.read_note(rel_path)
-            except (OSError, ValueError):
-                # Leave the file untouched for a later run or a manual fix.
-                skipped.append(name)
-                continue
-            source = f"{INBOX_DIR}/{name}"
-            digest = _text_digest(text)
-            data, body = _split_front_matter(text)
-            if digest in ingested_text.get(source, ()):
-                archived.append(self._archive(rel_path))
-                skipped.append(name)
-                continue
-            note_type = _note_type(data)
-            base = _base_id(data, name)
-            note_id = _unique_id(base, used)
-            for _ in range(_MAX_ID_ATTEMPTS):
-                try:
-                    self._vault.create_memory_note(
-                        f"{MEMORY_DIR}/{_TYPE_SUBDIRS[note_type]}/{note_id}.md",
-                        _render(note_id, note_type, _area(data), _created(data), source, digest, body),
-                    )
-                except FileExistsError:
-                    note_id = _unique_id(base, used)
-                    continue
-                break
-            else:
-                raise FileExistsError(f"cannot allocate a memory note id for {name}")
-            promoted.append(note_id)
-            ingested_text.setdefault(source, set()).add(digest)
-            archived.append(self._archive(rel_path))
-        return ConsolidationReport(
-            processed_inbox=tuple(path.name for path in notes),
-            promoted=tuple(promoted),
-            archived=tuple(archived),
-            skipped=tuple(skipped),
-            index_updated=self._update_index(),
-        )
+    def _read_state(self) -> dict[str, str]:
+        try:
+            raw = self._vault.read_note(_STATE_PATH)
+            loaded = json.loads(raw)
+        except (FileNotFoundError, ValueError):
+            return {}
+        if not isinstance(loaded, dict):
+            return {}
+        return {key: value for key, value in loaded.items() if isinstance(key, str) and isinstance(value, str)}
 
-    def _archive(self, rel_path: Path) -> str:
-        return self._vault.archive_note(rel_path).relative_to(self._vault.root).as_posix()
-
-    def _memory_notes(self) -> list[tuple[Path, dict[str, Any], str]]:
-        notes: list[tuple[Path, dict[str, Any], str]] = []
-        for rel_path in self._vault.list_notes(MEMORY_DIR):
-            try:
-                text = self._vault.read_note(rel_path)
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"cannot read memory note {rel_path.as_posix()}: {exc}") from exc
-            data, body = _split_front_matter(text)
-            notes.append((rel_path, data, body))
-        return notes
-
-    def _update_index(self) -> bool:
-        existing = self._vault.read_memory_index()
-        content = _compose_index(existing, self._index_lines())
-        if content == existing:
+    def _memory_index_exists(self) -> bool:
+        try:
+            self._vault.read_note(MEMORY_INDEX_NAME)
+        except FileNotFoundError:
             return False
-        self._vault.write_memory_index(content)
         return True
 
-    def _index_lines(self) -> list[str]:
-        lines: list[str] = []
-        for path, data, body in self._memory_notes():
-            if _text(data, "status") == "replaced":
-                continue
-            note_id = _text(data, "id") or path.stem
-            note_type = _text(data, "type") or "reference"
-            lines.append(f"- [{note_id}] ({note_type}/{_area(data)}) {_title(note_id, body)} — `{path.as_posix()}`")
-        return lines
+    async def _run_once(self) -> ConsolidationReport:
+        if self._l1_model is None or self._l2_model is None:
+            raise ValueError("consolidation requires a configured LLM model")
+
+        raw_paths = [path.as_posix() for path in self._vault.list_files("raw", suffixes=_RAW_SUFFIXES)]
+        raw_texts: dict[str, str] = {}
+        digests: dict[str, str] = {}
+        for raw_path in raw_paths:
+            text = self._vault.read_note(raw_path)
+            raw_texts[raw_path] = text
+            digests[raw_path] = _digest(text)
+
+        state = self._read_state()
+        changed = [raw_path for raw_path in raw_paths if state.get(raw_path) != digests[raw_path]]
+        if not changed and self._memory_index_exists():
+            return ConsolidationReport()
+
+        committed = self._vault.git_snapshot("chore(memory): snapshot before consolidation")
+
+        semaphore = asyncio.Semaphore(4)
+
+        async def build_l1(raw_path: str) -> str:
+            async with semaphore:
+                agent = Agent(
+                    self._l1_model,
+                    instructions=_L1_INSTRUCTIONS,
+                    model_settings=ModelSettings(max_tokens=16384),
+                )
+                result = await agent.run(f"=== FILE: {raw_path} ===\n{raw_texts[raw_path]}\n=== END ===")
+                _check_finish_reason(result)
+                l1_rel = _l1_relative_path(raw_path)
+                self._vault.write_note(l1_rel, _strip_thoughts(result.output))
+                return l1_rel.as_posix()
+
+        updated_l1: tuple[str, ...] = ()
+        if changed:
+            tasks = [asyncio.create_task(build_l1(raw_path)) for raw_path in changed]
+            try:
+                updated_l1 = tuple(await asyncio.gather(*tasks))
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        l1_paths = self._vault.list_files("memory/l1", suffixes=(".md",))
+        l1_blocks: list[str] = []
+        for rel_path in l1_paths:
+            content = self._vault.read_note(rel_path)
+            l1_blocks.append(f"=== FILE: {rel_path.as_posix()} ===\n{content}\n=== END ===")
+        stage2_prompt = "以下の L1 抽出ノートを統合してください。\n\n" + "\n\n".join(l1_blocks)
+        l2_agent = Agent(
+            self._l2_model,
+            instructions=_L2_INSTRUCTIONS,
+            model_settings=ModelSettings(max_tokens=24576),
+        )
+        l2_result = await l2_agent.run(stage2_prompt)
+        _check_finish_reason(l2_result)
+
+        parsed = _parse_multi_file(l2_result.output)
+        validated: dict[str, str] = {}
+        for raw_path, content in parsed.items():
+            validated[_validated_output_path(raw_path)] = content
+        index_content = validated.get(MEMORY_INDEX_NAME)
+        if index_content is None or not index_content.strip():
+            raise RuntimeError("consolidation output is missing MEMORY.md")
+
+        existing_l2 = {path.as_posix() for path in self._vault.list_files("memory/l2", suffixes=(".md",))}
+        new_l2 = sorted(path for path in validated if path != MEMORY_INDEX_NAME)
+        for rel_path in new_l2:
+            self._vault.write_note(rel_path, validated[rel_path])
+        for stale in sorted(existing_l2 - set(new_l2)):
+            self._vault.delete_note(stale)
+
+        existing_index = self._vault.read_memory_index()
+        index_updated = existing_index != index_content
+        if index_updated:
+            self._vault.write_memory_index(index_content)
+        self._vault.write_note(
+            _STATE_PATH,
+            json.dumps(digests, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        )
+        committed = self._vault.git_snapshot("chore(memory): daily consolidation") or committed
+        return ConsolidationReport(
+            processed_raw=tuple(changed),
+            updated_l1=updated_l1,
+            updated_l2=tuple(new_l2),
+            index_updated=index_updated,
+            git_committed=committed,
+        )

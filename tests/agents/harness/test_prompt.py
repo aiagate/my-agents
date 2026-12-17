@@ -21,27 +21,33 @@ def test_build_system_prompt(tmp_path: Path) -> None:
     base = build_system_prompt(workspace, vault)
     assert str(workspace) in base
     assert str(vault) in base
-    assert f"Writable Vault paths: {vault}/00_inbox/, {vault}/01_handoffs/, and {vault}/USER.md" in base
-    assert f"{vault}/10_memory/ and MEMORY.md are aggregation-only" in base
+    assert f"Obsidian Vault: {vault} (read-write)" in base
+    assert f"{vault}/memory/l2/" in base and f"{vault}/memory/l1/" in base and f"{vault}/raw/" in base
+    assert "MEMORY.md" in base
+    assert f"Agent profile directory: {vault}/agents/default" in base
+    for old in ("00_inbox", "01_handoffs", "10_memory", "aggregation-only", "Writable Vault paths"):
+        assert old not in base
     assert "writable anywhere" not in base
     assert "dispatch_worker" in base
     assert "prune" in base
-    assert "history.json" in base
+    assert "context.json" in base
+    assert "history.json" not in base
     assert "Long-Term Memory Index" not in base
     assert "Extra" not in base
 
     isolated = build_system_prompt(Path("/workspace"), Path("/vault"))
     assert "/workspace" in isolated
-    assert "/vault" in isolated
-    assert "/vault/00_inbox/" in isolated and "/vault/01_handoffs/" in isolated
+    assert "Obsidian Vault: /vault (read-write)" in isolated
+    assert "/vault/memory/l2/" in isolated and "/vault/raw/" in isolated
     assert str(workspace) not in isolated
     assert str(vault) not in isolated
 
     background = build_system_prompt(Path("/workspace"), Path("/vault"), foreground=False)
     assert "dispatch_worker" not in background
     assert "prune" not in background
-    assert "history.json" not in background
-    assert "/vault/00_inbox/" in background
+    assert "context.json" not in background
+    assert "Obsidian Vault: /vault (read-write)" in background
+    assert "/vault/memory/l2/" in background
 
     with_memory = build_system_prompt(
         workspace,
@@ -61,7 +67,7 @@ def test_build_system_prompt(tmp_path: Path) -> None:
     ("foreground", "expected"),
     [
         (True, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY", "PROACTIVE_PREFERENCES"]),
-        (False, ["AGENTS", "TOOLS"]),
+        (False, ["AGENTS", "TOOLS", "USER", "MEMORY"]),
     ],
 )
 def test_prompt_keeps_notes_after_role_and_runtime(tmp_path: Path, foreground: bool, expected: list[str]) -> None:
@@ -92,8 +98,8 @@ def test_foreground_and_background_prompts_share_the_same_paths(tmp_path: Path) 
 
     for prompt in (foreground, background):
         assert "Workspace: /workspace" in prompt
-        assert "Obsidian Vault: /vault" in prompt
-        assert "Writable Vault paths: /vault/00_inbox/, /vault/01_handoffs/, and /vault/USER.md" in prompt
+        assert "Obsidian Vault: /vault (read-write)" in prompt
+        assert "/vault/memory/l2/" in prompt
         assert str(tmp_path) not in prompt
 
 
@@ -106,7 +112,7 @@ def test_build_system_prompt_omits_delegation_without_dispatch_worker(tmp_path: 
     assert "dispatch_worker" in with_dispatch
     assert "dispatch_worker" not in without_dispatch
     # History pruning is a foreground fact, not a delegation one.
-    assert "history.json" in without_dispatch
+    assert "context.json" in without_dispatch
     assert "prune" in without_dispatch
 
 

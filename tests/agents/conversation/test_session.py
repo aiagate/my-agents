@@ -5,6 +5,7 @@ import json
 import sqlite3
 import sys
 from collections.abc import AsyncIterator
+from datetime import datetime
 from pathlib import Path
 
 import httpx2
@@ -76,15 +77,19 @@ def _session(
     gate=None,
     worker_manager=None,
     settings=None,
+    vault=None,
+    on_turn_log=None,
 ):
     settings = settings or _settings(tmp_path)
     return ForegroundSession(
         AgentHarness(settings, sandbox or FakeSandbox(), Vault(tmp_path / "vault")),
         llm,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
         toolsets=(registry,) if registry else (),
         worker_manager=worker_manager,
         approval_gate=gate,
+        vault=vault,
+        on_turn_log=on_turn_log,
     )
 
 
@@ -140,8 +145,12 @@ async def test_mcp_tools_reach_foreground(tmp_path: Path, bus: EventBus) -> None
 
 def _seed_prompt_notes(vault: Vault) -> None:
     vault.ensure_initialized()
-    for name in ("SOUL", "IDENTITY", "USER", "AGENTS", "MEMORY", "TOOLS", "PROACTIVE_PREFERENCES"):
+    profile = vault.root / "agents" / "default"
+    profile.mkdir(parents=True, exist_ok=True)
+    for name in ("USER", "MEMORY"):
         (vault.root / f"{name}.md").write_text(f"sentinel-{name}", encoding="utf-8")
+    for name in ("SOUL", "IDENTITY", "AGENTS", "TOOLS", "PROACTIVE_PREFERENCES"):
+        (profile / f"{name}.md").write_text(f"sentinel-{name}", encoding="utf-8")
 
 
 @pytest.mark.anyio
@@ -161,7 +170,7 @@ async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_pa
     _seed_prompt_notes(vault)
 
     await session.run_turn("agent_event")
-    (vault.root / "SOUL.md").write_text("updated-persona", encoding="utf-8")
+    (vault.root / "agents" / "default" / "SOUL.md").write_text("updated-persona", encoding="utf-8")
     await session.handle_event(event)
     await session.handle_event(UserMessageEvent(text="hello"))
 
@@ -211,7 +220,8 @@ async def test_delegation_keeps_chat_available_and_worker_context_scoped(
 
     system = worker.calls[0][0]["content"]
     assert "sentinel-AGENTS" in system and "sentinel-TOOLS" in system
-    for name in ("SOUL", "IDENTITY", "USER", "MEMORY", "PROACTIVE_PREFERENCES"):
+    assert "sentinel-USER" in system and "sentinel-MEMORY" in system
+    for name in ("SOUL", "IDENTITY", "PROACTIVE_PREFERENCES"):
         assert f"sentinel-{name}" not in system
     assert "private question" not in json.dumps(worker.calls)
     assert worker.calls[0][1] == {"role": "user", "content": "check notes"}
@@ -812,7 +822,7 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
     session = ForegroundSession(
         harness,
         llm,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
         worker_manager=workers,
         approval_gate=gate,
         scheduler=scheduler,
@@ -856,3 +866,61 @@ async def test_worker_failure_notice_precedes_followup_and_stays_in_context(tmp_
     assert notice["content"] in str(model.calls[1])
     assert "private response" not in str(model.calls[1])
     assert [m["content"] for m in (followup, question, answer)] == ["次の手順", "続きは？", "了解"]
+
+
+@pytest.mark.anyio
+async def test_turn_completion_appends_raw_conversation(tmp_path: Path, bus: EventBus) -> None:
+    command = tool_call("t1", "execute_bash", {"command": "echo secret", "timeout_sec": 5})
+    llm = ScriptedModel([reply("", (command,)), reply("done", ())])
+    vault = Vault(tmp_path / "vault")
+    session = _session(tmp_path, bus, llm, vault=vault)
+
+    assert await session.run_turn("hello raw log") == "done"
+
+    log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
+    text = log_path.read_text(encoding="utf-8")
+    assert "hello raw log" in text
+    assert "[tool_call] execute_bash(" in text
+    assert "done" in text
+    assert "bash-ok" not in text
+
+
+@pytest.mark.anyio
+async def test_l0_log_keeps_turn_when_history_pruned_during_turn(tmp_path: Path, bus: EventBus) -> None:
+    tools = FunctionToolset()
+
+    @tools.tool_plain
+    def prune() -> str:
+        session.history.save(session.history.load()[1:])
+        return "pruned"
+
+    model = ScriptedModel([reply("", [tool_call("p", "prune", {})]), reply("finished")])
+    vault = Vault(tmp_path / "vault")
+    session = _session(tmp_path, bus, model, registry=tools, vault=vault)
+
+    assert await session.run_turn("keep me in l0") == "finished"
+    assert "keep me in l0" not in json.dumps(session.history.load())
+
+    text = (vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md").read_text(encoding="utf-8")
+    assert "keep me in l0" in text
+    assert "finished" in text
+
+
+@pytest.mark.anyio
+async def test_silent_heartbeat_does_not_append_l0_log(tmp_path: Path, bus: EventBus) -> None:
+    vault = Vault(tmp_path / "vault")
+    session = _session(tmp_path, bus, ScriptedModel([reply(HEARTBEAT_SILENT)]), vault=vault)
+
+    assert await session.handle_event(HeartbeatEvent()) == ""
+
+    assert not (vault.root / "raw").exists()
+
+
+@pytest.mark.anyio
+async def test_l0_log_failure_does_not_break_turn(tmp_path: Path, bus: EventBus) -> None:
+    def fail(entries):
+        raise OSError("disk full")
+
+    session = _session(tmp_path, bus, ScriptedModel([reply("hello", ())]), on_turn_log=fail)
+
+    assert await session.run_turn("hi") == "hello"

@@ -18,10 +18,13 @@ class Settings(BaseModel):
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    consolidation_l1_model: str = ""
+    consolidation_l2_model: str = ""
     llm_timeout_sec: float = 300.0
     searxng_port: int | None = None
     mcp_config_path: Path | None = None
     obsidian_vault_path: Path = Path.home() / ".my-agents" / "vault"
+    agent_profile_dir: str = "agents/default"
     workspace_path: Path = Path("data/workspace")
     db_path: Path = Path("data/my_agents.db")
     host: str = "127.0.0.1"

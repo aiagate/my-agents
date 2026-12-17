@@ -131,3 +131,21 @@ async def test_chat_model_retries_transient_429_and_uses_configured_timeout(
         assert await app.state.session.run_turn("hello") == "recovered"
     await model.client.close()
     assert attempts == 2
+
+
+@pytest.mark.anyio
+async def test_chat_model_with_name_shares_provider_and_client() -> None:
+    from my_agents.agents.llm import chat_model, chat_model_with_name
+
+    settings = Settings(
+        llm_base_url="http://llm.local/v1",
+        llm_model="base-model",
+        llm_api_key="dummy",
+    )
+    base = chat_model(settings)
+    assert base is not None
+    clone = chat_model_with_name(base, "other-model")
+
+    assert clone.model_name == "other-model"
+    assert clone.client is base.client
+    await base.client.close()

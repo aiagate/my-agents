@@ -18,11 +18,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic_ai.models import Model
+from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.toolsets import AbstractToolset
 
 from my_agents.agents.conversation import ForegroundSession, HistoryStore
 from my_agents.agents.harness import AgentHarness
-from my_agents.agents.llm import chat_model
+from my_agents.agents.llm import chat_model, chat_model_with_name
 from my_agents.agents.worker.jobs import JobRecord
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.agents.worker.sqlite import SQLiteJobStore
@@ -37,7 +38,7 @@ from my_agents.interfaces.ag_ui.live import worker_label
 from my_agents.interfaces.api import register_api
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.interfaces.push import Push
-from my_agents.memory import DailyConsolidation, Vault, VaultRole
+from my_agents.memory import DailyConsolidation, Vault
 from my_agents.scheduling import AgentScheduler
 from my_agents.timing import setup_local_logging
 
@@ -96,6 +97,8 @@ def create_app(
     bus: EventBus | None = None,
     history: HistoryStore | None = None,
     worker_llm: Model | None = None,
+    consolidation_l1_llm: Model | None = None,
+    consolidation_l2_llm: Model | None = None,
     toolsets: tuple[AbstractToolset, ...] = (),
     allowed_hosts: set[str] | None = None,
     enable_scheduler: bool = True,
@@ -111,9 +114,24 @@ def create_app(
     provider_model = chat_model(app_settings) if llm is None else None
     chat_llm = llm or provider_model
     bash = create_bash_sandbox(app_settings) if bash_sandbox is None else bash_sandbox
-    vault = Vault(app_settings.obsidian_vault_path)
-    consolidation = DailyConsolidation(Vault(app_settings.obsidian_vault_path, VaultRole.CONSOLIDATION))
-    store = HistoryStore(app_settings.workspace_path / "history.json") if history is None else history
+    vault = Vault(app_settings.obsidian_vault_path, profile_dir=app_settings.agent_profile_dir)
+
+    def consolidation_model(explicit: Model | None, configured_name: str) -> Model | None:
+        if explicit is not None:
+            return explicit
+        name = configured_name.strip()
+        if name:
+            base = provider_model or (chat_llm if isinstance(chat_llm, OpenAIChatModel) else None)
+            if base is not None:
+                return chat_model_with_name(base, name)
+        return chat_llm
+
+    consolidation = DailyConsolidation(
+        vault,
+        l1_model=consolidation_model(consolidation_l1_llm, app_settings.consolidation_l1_model),
+        l2_model=consolidation_model(consolidation_l2_llm, app_settings.consolidation_l2_model),
+    )
+    store = HistoryStore(app_settings.workspace_path / "context.json") if history is None else history
 
     push = Push(app_settings.db_path, app_settings.push_subject) if app_settings.push_subject else None
 
@@ -139,6 +157,7 @@ def create_app(
         scheduler=scheduler if enable_scheduler else None,
         toolsets=toolsets,
         approval_gate=gate,
+        vault=vault,
     )
     consumer = EventConsumer(event_bus, session.handle_event)
     ag_ui_service = AgUIService(
@@ -166,7 +185,7 @@ def create_app(
         ag_ui_service.live.closing = False
         if push:
             session.on_finish = push.turn_finished
-        vault.ensure_initialized(create_prompt_notes=True)
+        vault.ensure_initialized()
         await event_bus.start()
         if enable_scheduler:
             scheduler.add_cron_job(

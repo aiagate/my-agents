@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -38,6 +38,7 @@ from my_agents.events.models import (
 )
 from my_agents.events.store import EventBus
 from my_agents.execution.approval import ApprovalRequest
+from my_agents.memory.vault import Vault
 from my_agents.scheduling import AgentScheduler
 
 from .history import HistoryError, model_history
@@ -84,9 +85,14 @@ class ForegroundSession:
         approval_gate=None,
         scheduler: AgentScheduler | None = None,
         bus: EventBus | None = None,
+        on_turn_log: Callable[[Sequence[Mapping[str, Any]]], Any] | None = None,
+        vault: Vault | None = None,
     ):
         self.harness, self.history = harness, history
         self.bus = bus
+        self._on_turn_log = (
+            on_turn_log if on_turn_log is not None else (vault.append_raw_conversation if vault is not None else None)
+        )
         self.workers = worker_manager
         self._owner: recovery.Checkpoint | None = None
         self.can_dispatch = worker_manager is not None
@@ -273,6 +279,8 @@ class ForegroundSession:
         proactive = user_message.get("name") in {"agent_event", "worker_failure"}
         system_prompt = self.harness.instructions(foreground=True, can_dispatch=self.can_dispatch)
         turn_notes: list[str] = []
+        turn_entries: list[dict[str, Any]] = []
+        turn_entries.append(user_message)
         if note := event_instructions(
             proactive=proactive,
             scheduled=isinstance(event, ScheduledTaskEvent),
@@ -325,6 +333,15 @@ class ForegroundSession:
         # A quiet heartbeat must leave no chat history behind. Keep its trigger and
         # transcript in memory and commit them only once the model acts or reports.
         committed = not heartbeat or started
+
+        def finish(value: str) -> str:
+            if self._on_turn_log is not None and turn_entries and (not heartbeat or committed):
+                try:
+                    self._on_turn_log(list(turn_entries))
+                except Exception as exc:
+                    _LOG.warning("failed to append raw conversation log: %s", exc)
+            return value
+
         if heartbeat and committed:
             self._reveal_heartbeat()
         pending_user: dict[str, Any] | None = None
@@ -386,6 +403,7 @@ class ForegroundSession:
                 assert committed
                 self.history.append(entry)
                 history.append(entry)
+                turn_entries.append(entry)
                 self._notify_change()
                 if on_message:
                     on_message(entry)
@@ -458,10 +476,10 @@ class ForegroundSession:
                 )
             if heartbeat:
                 if not committed:
-                    return ""
+                    return finish("")
                 if not result.output.strip() or result.output.strip() == HEARTBEAT_SILENT:
-                    return ""
-            return result.output
+                    return finish("")
+            return finish(result.output)
         finally:
             if pending and committed:
                 self.history.interrupt(list(pending))

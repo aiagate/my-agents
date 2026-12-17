@@ -1,270 +1,240 @@
-"""Tests for the plain Markdown vault and its write boundaries."""
+"""Tests for the plain Markdown vault, prompt notes, L0 logging and git snapshots."""
 
+import json
+import shutil
+import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from my_agents.config import Settings
-from my_agents.main import create_app
-from my_agents.memory import MEMORY_INDEX_NAME, Vault, VaultRole
+from my_agents.memory import MEMORY_INDEX_NAME, Vault
 
 
 @pytest.fixture
-def session(tmp_vault: Path) -> Vault:
-    vault = Vault(tmp_vault)
-    vault.ensure_initialized()
-    return vault
+def vault(tmp_vault: Path) -> Vault:
+    instance = Vault(tmp_vault)
+    instance.ensure_initialized()
+    return instance
 
 
-@pytest.fixture
-def consolidation(tmp_vault: Path) -> Vault:
-    vault = Vault(tmp_vault, VaultRole.CONSOLIDATION)
-    vault.ensure_initialized()
-    return vault
-
-
-def test_ensure_initialized_creates_layout(tmp_path: Path) -> None:
+def test_ensure_initialized_creates_only_root(tmp_path: Path) -> None:
     root = tmp_path / "nested" / "vault"
 
     assert Vault(root).ensure_initialized() == root
-    for name in (
-        "00_inbox",
-        "01_handoffs",
-        "10_memory/rules",
-        "10_memory/daily",
-        "10_memory/people",
-        "10_memory/groups",
-        "99_archive",
-    ):
-        assert (root / name).is_dir()
+    assert root.is_dir()
+    assert list(root.iterdir()) == []
 
 
-def test_startup_adds_only_missing_templates(tmp_path: Path, tmp_vault: Path) -> None:
-    settings = Settings(
-        obsidian_vault_path=tmp_vault,
-        db_path=tmp_path / "test.db",
-        workspace_path=tmp_path / "workspace",
-    )
-    vault = Vault(tmp_vault)
-    with TestClient(create_app(settings, enable_scheduler=False)):
-        assert {p.name for p in vault.list_notes()} == {
-            "SOUL.md",
-            "IDENTITY.md",
-            "AGENTS.md",
-            "USER.md",
-            "TOOLS.md",
-            "PROACTIVE_PREFERENCES.md",
-        }
-        assert vault.read_prompt_notes(foreground=True) == {}
-        assert vault.read_prompt_notes(foreground=False) == {}
+def test_prompt_notes_combine_shared_and_profile_files(tmp_vault: Path) -> None:
+    vault = Vault(tmp_vault, profile_dir="agents/custom")
+    profile = tmp_vault / "agents" / "custom"
+    profile.mkdir(parents=True)
+    (tmp_vault / "USER.md").write_text("shared user", encoding="utf-8")
+    (tmp_vault / "MEMORY.md").write_text("shared memory", encoding="utf-8")
+    (profile / "SOUL.md").write_text("profile soul", encoding="utf-8")
+    (profile / "IDENTITY.md").write_text("profile identity", encoding="utf-8")
+    (profile / "AGENTS.md").write_text("profile agents", encoding="utf-8")
+    (profile / "TOOLS.md").write_text("profile tools", encoding="utf-8")
+    (profile / "PROACTIVE_PREFERENCES.md").write_text("profile proactive", encoding="utf-8")
 
-    existing = {path: f"custom {path}\n" for path in [*vault.list_notes(), Path(MEMORY_INDEX_NAME)]}
-    for path, content in existing.items():
-        (tmp_vault / path).write_text(content, encoding="utf-8")
-    vault.ensure_initialized(create_prompt_notes=True)
-    assert {path: vault.read_note(path) for path in existing} == existing
+    assert vault.read_prompt_notes(foreground=True) == {
+        "SOUL.md": "profile soul",
+        "IDENTITY.md": "profile identity",
+        "AGENTS.md": "profile agents",
+        "USER.md": "shared user",
+        "MEMORY.md": "shared memory",
+        "PROACTIVE_PREFERENCES.md": "profile proactive",
+    }
+    assert vault.read_prompt_notes(foreground=False) == {
+        "AGENTS.md": "profile agents",
+        "TOOLS.md": "profile tools",
+        "USER.md": "shared user",
+        "MEMORY.md": "shared memory",
+    }
 
 
-def test_prompt_notes_are_selected_before_reading(session: Vault) -> None:
-    foreground = {"SOUL.md", "IDENTITY.md", "USER.md", "MEMORY.md", "AGENTS.md", "PROACTIVE_PREFERENCES.md"}
-    for name in foreground | {"TOOLS.md"}:
-        (session.root / name).write_text(f"content of {name}", encoding="utf-8")
-        if name == "USER.md":
-            session.write_note(name, "updated")
-            assert session.read_note(name) == "updated"
-        else:
-            with pytest.raises(PermissionError):
-                session.write_note(name, "override")
-        with pytest.raises(PermissionError):
-            session.delete_note(name)
+def test_blank_profile_dir_uses_vault_root_and_skips_missing_or_empty(tmp_vault: Path) -> None:
+    vault = Vault(tmp_vault, profile_dir="  ")
+    (tmp_vault / "SOUL.md").write_text("root soul", encoding="utf-8")
+    (tmp_vault / "USER.md").write_text(" \n", encoding="utf-8")
+    (tmp_vault / "AGENTS.md").write_text("root agents", encoding="utf-8")
 
-    assert set(session.read_prompt_notes(foreground=True)) == foreground
-    assert set(session.read_prompt_notes(foreground=False)) == {"AGENTS.md", "TOOLS.md"}
+    assert vault.read_prompt_notes(foreground=True) == {"SOUL.md": "root soul", "AGENTS.md": "root agents"}
+    assert vault.read_prompt_notes(foreground=False) == {"AGENTS.md": "root agents"}
 
-    (session.root / "AGENTS.md").unlink()
-    (session.root / "TOOLS.md").write_text(" \n", encoding="utf-8")
-    (session.root / "SOUL.md").unlink()
-    (session.root / "SOUL.md").symlink_to(session.root / "USER.md")
-    assert session.read_prompt_notes(foreground=False) == {}
+
+def test_prompt_notes_reject_symlinks(vault: Vault, tmp_path: Path) -> None:
+    target = tmp_path / "target.md"
+    target.write_text("external", encoding="utf-8")
+    (vault.root / "USER.md").symlink_to(target)
+
     with pytest.raises(ValueError, match="symbolic links"):
-        session.read_prompt_notes(foreground=True)
-    with pytest.raises(ValueError, match="symbolic links"):
-        session.ensure_initialized(create_prompt_notes=True)
+        vault.read_prompt_notes(foreground=True)
 
 
-def test_memory_index_roundtrip_is_consolidation_only(consolidation: Vault, session: Vault, tmp_vault: Path) -> None:
-    assert consolidation.read_memory_index() == ""
-    with pytest.raises(PermissionError):
-        session.write_memory_index("# Memory\n")
+def test_generic_note_io_is_atomic_and_unrestricted(vault: Vault, tmp_vault: Path) -> None:
+    path = vault.write_note("memory/l1/深い/メモ.md", "first\n")
 
-    path = consolidation.write_memory_index("# Memory\n\n- item\n")
-
-    assert path == tmp_vault / MEMORY_INDEX_NAME
-    assert consolidation.read_memory_index() == "# Memory\n\n- item\n"
-    assert session.read_memory_index() == "# Memory\n\n- item\n"
-
-
-def test_read_missing_note_raises(session: Vault) -> None:
+    assert path == tmp_vault / "memory" / "l1" / "深い" / "メモ.md"
+    body = "\n".join(f"line {index} 長い行" for index in range(2000))
+    vault.write_note("memory/l1/深い/メモ.md", body)
+    assert vault.read_note("memory/l1/深い/メモ.md") == body
+    assert [p.name for p in tmp_vault.rglob(".tmp-*")] == []
+    with pytest.raises(ValueError):
+        vault.write_note(".", "root")
     with pytest.raises(FileNotFoundError):
-        session.read_note("missing.md")
+        vault.read_note("missing.md")
 
 
-def test_inbox_write_overwrites_and_keeps_long_japanese(session: Vault, tmp_vault: Path) -> None:
-    path = session.write_note("00_inbox/深い/メモ.md", "first\n")
+def test_list_files_filters_suffixes_and_skips_symlinks(vault: Vault, tmp_path: Path) -> None:
+    vault.write_note("raw/b.md", "b")
+    vault.write_note("raw/sub/a.txt", "a")
+    vault.write_note("raw/sub/c.csv", "x,y")
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "hidden.md").write_text("hidden", encoding="utf-8")
+    (vault.root / "raw" / "link").symlink_to(external, target_is_directory=True)
 
-    assert path == tmp_vault / "00_inbox" / "深い" / "メモ.md"
-    long_body = "\n".join(f"line {index} 長い行" for index in range(2000))
-    session.write_note("00_inbox/深い/メモ.md", long_body)
-    assert session.read_note("00_inbox/深い/メモ.md") == long_body
-
-
-def test_handoff_write_has_no_line_cap(session: Vault) -> None:
-    body = "\n".join(f"- item {index}" for index in range(5000))
-
-    session.write_note("01_handoffs/handoff.md", body)
-
-    assert session.read_note("01_handoffs/handoff.md") == body
-
-
-def test_writes_leave_no_staging_files(session: Vault, tmp_vault: Path) -> None:
-    session.write_note("00_inbox/a.md", "a")
-    session.write_note("01_handoffs/b.md", "b")
-
-    assert [path.name for path in tmp_vault.rglob(".tmp-*")] == []
+    assert [path.as_posix() for path in vault.list_files("raw")] == ["raw/b.md"]
+    assert [path.as_posix() for path in vault.list_files("raw", suffixes=(".md", ".txt", ".csv"))] == [
+        "raw/b.md",
+        "raw/sub/a.txt",
+        "raw/sub/c.csv",
+    ]
+    assert vault.list_files("missing") == []
 
 
-def test_session_cannot_write_memory_or_index(session: Vault) -> None:
-    for rel_path in ("10_memory/rules/x.md", "MEMORY.md", "notes/x.md"):
-        with pytest.raises(PermissionError):
-            session.write_note(rel_path, "nope")
-        with pytest.raises(PermissionError):
-            session.delete_note(rel_path)
-
-
-def test_path_traversal_and_absolute_paths_are_rejected(session: Vault, tmp_path: Path) -> None:
+def test_path_traversal_absolute_and_symlinks_are_rejected(vault: Vault, tmp_path: Path) -> None:
     outside = tmp_path / "outside.md"
     outside.write_text("secret\n", encoding="utf-8")
 
-    for rel_path in ("../outside.md", "00_inbox/../../outside.md", str(outside)):
+    for rel_path in ("../outside.md", "memory/../../outside.md", str(outside)):
         with pytest.raises(ValueError):
-            session.write_note(rel_path, "nope")
+            vault.write_note(rel_path, "nope")
         with pytest.raises(ValueError):
-            session.read_note(rel_path)
+            vault.read_note(rel_path)
 
+    link = vault.root / "memory" / "link.md"
+    link.parent.mkdir()
+    link.symlink_to(outside)
+    with pytest.raises(ValueError, match="symbolic links"):
+        vault.write_note("memory/link.md", "through link")
+    with pytest.raises(ValueError, match="symbolic links"):
+        vault.read_note("memory/link.md")
+    assert outside.read_text(encoding="utf-8") == "secret\n"
 
-def test_symlinked_note_is_rejected(session: Vault, tmp_path: Path) -> None:
-    target = tmp_path / "target.md"
-    target.write_text("external\n", encoding="utf-8")
-    (session.root / "00_inbox" / "link.md").symlink_to(target)
-
-    with pytest.raises(ValueError):
-        session.write_note("00_inbox/link.md", "through link")
-    with pytest.raises(ValueError):
-        session.read_note("00_inbox/link.md")
-    assert target.read_text(encoding="utf-8") == "external\n"
-
-
-def test_symlinked_directory_is_rejected_and_not_listed(session: Vault, tmp_path: Path) -> None:
     external = tmp_path / "external"
     external.mkdir()
-    (external / "note.md").write_text("external\n", encoding="utf-8")
-    (session.root / "00_inbox" / "link").symlink_to(external, target_is_directory=True)
-
-    with pytest.raises(ValueError):
-        session.write_note("00_inbox/link/new.md", "through link")
-    with pytest.raises(ValueError):
-        session.read_note("00_inbox/link/note.md")
-    assert session.list_notes() == []
+    (vault.root / "memory" / "dir-link").symlink_to(external, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic links"):
+        vault.write_note("memory/dir-link/new.md", "nope")
     assert not (external / "new.md").exists()
 
 
-def test_list_notes_skips_links_and_non_markdown(session: Vault) -> None:
-    session.write_note("00_inbox/b.md", "b")
-    session.write_note("00_inbox/sub/a.md", "a")
-    session.write_note("00_inbox/sub/ignore.txt", "text")
+def test_memory_index_roundtrip(vault: Vault, tmp_vault: Path) -> None:
+    assert vault.read_memory_index() == ""
 
-    assert [path.as_posix() for path in session.list_notes()] == ["00_inbox/b.md", "00_inbox/sub/a.md"]
-    assert [path.as_posix() for path in session.list_notes("00_inbox")] == [
-        "00_inbox/b.md",
-        "00_inbox/sub/a.md",
+    path = vault.write_memory_index("# Memory\n\n- item\n")
+
+    assert path == tmp_vault / MEMORY_INDEX_NAME
+    assert vault.read_memory_index() == "# Memory\n\n- item\n"
+
+
+def test_delete_note_removes_regular_file(vault: Vault) -> None:
+    vault.write_note("notes/gone.md", "x")
+
+    vault.delete_note("notes/gone.md")
+
+    assert vault.list_files("notes") == []
+
+
+def test_append_raw_conversation_filters_noise_and_is_deterministic(vault: Vault) -> None:
+    long_args = json.dumps({"command": "echo " + ("x" * 300)}, ensure_ascii=False)
+    when = datetime(2025, 1, 2, 3, 4, 5)
+    entries = [
+        {"role": "user", "content": "こんにちは"},
+        {
+            "role": "user",
+            "name": "agent_event",
+            "content": [
+                {"type": "text", "text": "添付付き"},
+                {"type": "image", "source": {"type": "data", "value": "A" * 500}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "execute_bash", "arguments": long_args},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "TOOL_OUTPUT_SHOULD_NOT_APPEAR"},
+        {"role": "assistant", "content": "了解しました"},
     ]
-    assert session.list_notes("missing") == []
+
+    path = vault.append_raw_conversation(entries, when=when)
+
+    assert path == vault.root / "raw" / "conversations" / "2025-01-02.md"
+    text = path.read_text(encoding="utf-8")
+    assert "## [03:04:05] User\n\nこんにちは" in text
+    assert "## [03:04:05] Event (agent_event)\n\n添付付き\n[attachment: image]" in text
+    assert "AAAAAAAA" not in text
+    assert "## [03:04:05] Assistant" in text
+    assert "- [tool_call] execute_bash(" in text
+    assert "TOOL_OUTPUT_SHOULD_NOT_APPEAR" not in text
+    assert "## [03:04:05] Assistant\n\n了解しました" in text
+    tool_line = next(line for line in text.splitlines() if "[tool_call]" in line)
+    assert len(tool_line) <= len("- [tool_call] execute_bash()") + 200
+    assert "x" * 201 not in tool_line
+
+    vault.append_raw_conversation([{"role": "user", "content": "二回目"}], when=when)
+    appended = path.read_text(encoding="utf-8")
+    assert appended.startswith(text)
+    assert appended.count("こんにちは") == 1
+    assert "二回目" in appended
 
 
-def test_existing_notes_with_front_matter_stay_readable(session: Vault, tmp_vault: Path) -> None:
-    legacy = "---\nid: 2025-01-01-legacy\ntype: rule\nstatus: unmerged\ncreated: 2025-01-01\n---\n# Legacy\n\nbody\n"
-    (tmp_vault / "00_inbox" / "legacy.md").write_text(legacy, encoding="utf-8")
+def test_append_raw_conversation_ignores_tool_only_entries(vault: Vault) -> None:
+    path = vault.append_raw_conversation(
+        [{"role": "tool", "tool_call_id": "c", "content": "huge"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+    )
 
-    assert session.read_note("00_inbox/legacy.md") == legacy
-    assert session.read_memory_index() == ""
-
-
-def test_delete_note_is_bounded(session: Vault) -> None:
-    session.write_note("00_inbox/gone.md", "x")
-
-    session.delete_note("00_inbox/gone.md")
-    session.delete_note("00_inbox/gone.md")
-
-    assert session.list_notes() == []
+    assert path is None
+    assert not (vault.root / "raw").exists()
 
 
-def test_consolidation_creates_memory_notes_without_overwriting(consolidation: Vault, session: Vault) -> None:
-    path = consolidation.create_memory_note("10_memory/rules/2025-01-01-x.md", "note\n")
-
-    assert path.is_file()
-    with pytest.raises(FileExistsError):
-        consolidation.create_memory_note("10_memory/rules/2025-01-01-x.md", "other\n")
-    with pytest.raises(ValueError):
-        consolidation.create_memory_note("00_inbox/x.md", "note\n")
-    with pytest.raises(PermissionError):
-        session.create_memory_note("10_memory/rules/2025-01-01-y.md", "note\n")
+def test_git_snapshot_without_repository_returns_false(vault: Vault) -> None:
+    assert vault.git_snapshot("chore(memory): no repo") is False
 
 
-@pytest.mark.parametrize("name", ["00_inbox", "10_memory"])
-def test_symlinked_layout_directory_is_rejected(tmp_path: Path, name: str) -> None:
-    external = tmp_path / "external"
-    external.mkdir()
-    (tmp_path / "vault").mkdir()
-    (tmp_path / "vault" / name).symlink_to(external, target_is_directory=True)
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
+def test_git_snapshot_commits_changes_with_fallback_identity(vault: Vault) -> None:
+    subprocess.run(["git", "init"], cwd=vault.root, check=True, capture_output=True)
+    vault.write_note("raw/note.md", "one\n")
 
-    with pytest.raises(ValueError):
-        Vault(tmp_path / "vault").ensure_initialized()
-    assert not list(external.iterdir())
+    assert vault.git_snapshot("first snapshot") is True
+    assert vault.git_snapshot("no changes") is False
 
-
-def test_symlinked_vault_root_is_allowed(tmp_path: Path) -> None:
-    target = tmp_path / "real-vault"
-    target.mkdir()
-    link = tmp_path / "vault-link"
-    link.symlink_to(target, target_is_directory=True)
-    vault = Vault(link, VaultRole.CONSOLIDATION)
-    vault.ensure_initialized()
-
-    vault.write_memory_index("# Memory\n")
-
-    assert (target / MEMORY_INDEX_NAME).read_text(encoding="utf-8") == "# Memory\n"
-
-
-def test_archive_note_moves_and_never_overwrites(consolidation: Vault, session: Vault) -> None:
-    session.write_note("00_inbox/note.md", "one\n")
-    (consolidation.root / "99_archive" / "note.md").write_text("older\n", encoding="utf-8")
-
-    archived = consolidation.archive_note("00_inbox/note.md")
-
-    assert archived.name == "note-2.md"
-    assert archived.read_text(encoding="utf-8") == "one\n"
-    assert (consolidation.root / "99_archive" / "note.md").read_text(encoding="utf-8") == "older\n"
-    assert not (consolidation.root / "00_inbox" / "note.md").exists()
-
-    with pytest.raises(PermissionError):
-        session.archive_note("00_inbox/note.md")
-
-
-def test_blank_template_spacing_does_not_add_prompt_content(session: Vault) -> None:
-    session.ensure_initialized(create_prompt_notes=True)
-    path = session.root / "SOUL.md"
-    path.write_text("# Personality\n\n\n## Values  \n## Tone\n")
-    assert session.read_prompt_notes(foreground=True) == {}
-    path.write_text(path.read_text() + "Friendly")
-    assert session.read_prompt_notes(foreground=True) == {"SOUL.md": path.read_text()}
+    subject = subprocess.run(
+        ["git", "log", "-1", "--pretty=%s"],
+        cwd=vault.root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert subject == "first snapshot"
+    vault.write_note("raw/note.md", "two\n")
+    assert vault.git_snapshot("second snapshot") is True
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=vault.root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert status == ""

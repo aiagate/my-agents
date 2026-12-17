@@ -115,7 +115,7 @@ async def test_searxng_session_per_turn_and_job(tmp_path, store, web):
     ]
     model = ScriptedModel(responses * 2)
     gate = ApprovalGate()
-    session = ForegroundSession(harness, model, HistoryStore(tmp_path / "history.json"), approval_gate=gate)
+    session = ForegroundSession(harness, model, HistoryStore(tmp_path / "context.json"), approval_gate=gate)
     assert await session.run_turn("research") == "done"
     publish = AsyncMock()
     manager = BackgroundWorkerManager(publish, harness, model, jobs=store, approval_gate=gate)

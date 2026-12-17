@@ -10,8 +10,8 @@ from my_agents.agents.conversation.history import (
 
 
 def test_sibling_workspaces_keep_separate_history_backups(tmp_path: Path) -> None:
-    first = HistoryStore(tmp_path / "first" / "history.json")
-    second = HistoryStore(tmp_path / "second" / "history.json")
+    first = HistoryStore(tmp_path / "first" / "context.json")
+    second = HistoryStore(tmp_path / "second" / "context.json")
     first.save([{"role": "user", "content": "first"}])
     assert second.load() == []
     assert first.backup_path != second.backup_path
@@ -19,7 +19,7 @@ def test_sibling_workspaces_keep_separate_history_backups(tmp_path: Path) -> Non
 
 
 def test_history_store_lifecycle(tmp_path: Path) -> None:
-    store = HistoryStore(tmp_path / "nested" / "history.json")
+    store = HistoryStore(tmp_path / "nested" / "context.json")
 
     assert store.load() == []
 
@@ -46,7 +46,7 @@ def test_history_store_lifecycle(tmp_path: Path) -> None:
     ],
 )
 def test_unusable_history_keeps_last_sendable_backup(tmp_path: Path, invalid: dict) -> None:
-    store = HistoryStore(tmp_path / "ws" / "history.json")
+    store = HistoryStore(tmp_path / "ws" / "context.json")
     store.append({"role": "user", "content": "saved"})
     original = store.backup_path.read_bytes()
     store.append(invalid)

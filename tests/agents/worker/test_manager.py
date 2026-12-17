@@ -95,7 +95,7 @@ async def test_submit_completes_without_inbox(tmp_path: Path, bus: EventBus, sto
 
         assert done.status == "completed"
         assert done.result_summary == "worker done"
-        assert not (tmp_path / "workspace" / "00_inbox").exists()
+        assert not (tmp_path / "workspace" / "raw").exists()
 
         event = await asyncio.wait_for(bus.next_event(), timeout=2)
         assert isinstance(event, WorkerCompletedEvent)
@@ -196,7 +196,7 @@ async def test_worker_prompt_uses_sandbox_paths_over_sandbox_mode(
         assert "Obsidian Vault: /vault" in system
         assert str(tmp_path / "workspace") not in system
         assert "dispatch_worker" not in system
-        assert "history.json" not in system
+        assert "context.json" not in system
     finally:
         await manager.stop()
 

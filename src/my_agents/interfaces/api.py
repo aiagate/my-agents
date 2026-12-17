@@ -118,7 +118,7 @@ def register_api(
     async def run_consolidation() -> Any:
         try:
             report = await consolidation.run()
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             return JSONResponse({"code": "consolidation_failed", "message": str(exc)}, status_code=500)
         return asdict(report)
 

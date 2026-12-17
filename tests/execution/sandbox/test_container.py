@@ -1,4 +1,4 @@
-"""Live Apple Container microVM tests for the Bash sandbox (skipped without a runtime)."""
+"""Container sandbox mounts plus live Apple Container microVM tests."""
 
 import asyncio
 import os
@@ -8,10 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from my_agents.execution.sandbox import AppleContainerSandbox
+from my_agents.execution.sandbox import AppleContainerSandbox, DockerGVisorSandbox
 
-# Prefer an image already cached locally; override with MY_AGENTS_LIVE_IMAGE.
-_IMAGE = os.environ.get("MY_AGENTS_LIVE_IMAGE", "python:3.12-slim")
+_DEFAULT_IMAGE = os.environ.get("MY_AGENTS_LIVE_IMAGE", "python:3.12-slim")
 
 
 def _container_ready() -> bool:
@@ -30,15 +29,55 @@ def _container_ready() -> bool:
     return status.returncode == 0
 
 
-pytestmark = pytest.mark.skipif(not _container_ready(), reason="Apple Container CLI is not running")
+requires_container = pytest.mark.skipif(not _container_ready(), reason="Apple Container CLI is not running")
 
 
+def _mounts(argv: list[str]) -> list[str]:
+    return [argv[index + 1] for index, value in enumerate(argv) if value == "-v"]
+
+
+@pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
+def test_container_mounts_single_vault_rw(
+    tmp_path: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    sandbox = runtime(workspace, vault_path=vault)
+
+    argv = sandbox._build_exec_argv("true", "c")
+
+    assert _mounts(argv) == [
+        f"{workspace.resolve()}:/workspace:rw",
+        f"{vault.resolve()}:/vault:rw",
+    ]
+
+
+@pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
+def test_container_rejects_symlink_vault(
+    tmp_path: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = tmp_path / "real-vault"
+    target.mkdir()
+    link = tmp_path / "vault-link"
+    link.symlink_to(target, target_is_directory=True)
+    sandbox = runtime(workspace, vault_path=link)
+
+    argv = sandbox._build_exec_argv("true", "c")
+
+    assert _mounts(argv) == [f"{workspace.resolve()}:/workspace:rw"]
+
+
+@requires_container
 def test_live_basic_isolation(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     outside = tmp_path / "outside.txt"
     outside.write_text("host-only\n", encoding="utf-8")
-    sandbox = AppleContainerSandbox(workspace, docker_image=_IMAGE)
+    sandbox = AppleContainerSandbox(workspace, docker_image=_DEFAULT_IMAGE)
 
     result = asyncio.run(
         sandbox.execute(
@@ -55,10 +94,11 @@ def test_live_basic_isolation(tmp_path: Path) -> None:
     assert result.stderr == "err"
 
 
+@requires_container
 def test_live_network_is_attached(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    sandbox = AppleContainerSandbox(workspace, docker_image=_IMAGE)
+    sandbox = AppleContainerSandbox(workspace, docker_image=_DEFAULT_IMAGE)
 
     result = asyncio.run(
         sandbox.execute(
@@ -71,50 +111,25 @@ def test_live_network_is_attached(tmp_path: Path) -> None:
     assert result.stdout.strip() != "[]"
 
 
-def test_live_vault_boundaries_and_staging(tmp_path: Path) -> None:
+@requires_container
+def test_live_vault_single_rw_mount(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     vault = tmp_path / "vault"
-    for name in ("00_inbox", "01_handoffs", "10_memory", "99_archive"):
-        (vault / name).mkdir(parents=True)
-    memory_note = vault / "10_memory" / "existing.md"
-    memory_note.write_text("long-term\n", encoding="utf-8")
-    index = vault / "MEMORY.md"
-    index.write_text("memory\n", encoding="utf-8")
-    user = vault / "USER.md"
-    user.write_text("original\n", encoding="utf-8")
-    inbox = vault / "00_inbox"
-    (inbox / "existing.md").write_text("original\n", encoding="utf-8")
-    (inbox / "deleted.md").write_text("keep\n", encoding="utf-8")
-    handoffs = vault / "01_handoffs"
-    sandbox = AppleContainerSandbox(workspace, vault_path=vault, docker_image=_IMAGE)
+    (vault / "raw").mkdir(parents=True)
+    (vault / "raw" / "existing.md").write_text("original\n", encoding="utf-8")
+    (vault / "delete-me.md").write_text("gone\n", encoding="utf-8")
+    sandbox = AppleContainerSandbox(workspace, vault_path=vault, docker_image=_DEFAULT_IMAGE)
 
     command = (
-        "echo evil > /vault/10_memory/evil.md 2>/dev/null; "
-        "rm -f /vault/10_memory/existing.md 2>/dev/null; "
-        "echo updated > /vault/USER.md; "
-        "echo hacked > /vault/MEMORY.md 2>/dev/null; "
-        "[ -e /vault/99_archive ] && echo leaked:99_archive || echo absent:99_archive; "
-        "echo tampered > /vault/00_inbox/existing.md; "
-        "rm -f /vault/00_inbox/deleted.md; "
-        "mkdir -p /vault/00_inbox/sub && echo nested > /vault/00_inbox/sub/deep.md; "
-        "echo new > /vault/00_inbox/new.md; "
-        "python3 -c \"open('/vault/01_handoffs/long.md','w').write("
-        "''.join(f'line {i}\\n' for i in range(45)))\""
+        "echo updated > /vault/raw/existing.md; "
+        "rm -f /vault/delete-me.md; "
+        "mkdir -p /vault/memory/l2 && echo topic > /vault/memory/l2/topic.md"
     )
 
     result = asyncio.run(sandbox.execute(command, 120))
 
     assert result.exit_code == 0, result.stderr
-    assert "absent:99_archive" in result.stdout
-    assert "leaked:99_archive" not in result.stdout
-    assert memory_note.read_text(encoding="utf-8") == "long-term\n"
-    assert not (vault / "10_memory" / "evil.md").exists()
-    assert user.read_text(encoding="utf-8") == "updated\n"
-    assert index.read_text(encoding="utf-8") == "memory\n"
-    assert (inbox / "existing.md").read_text(encoding="utf-8") == "tampered\n"
-    assert not (inbox / "deleted.md").exists()
-    assert (inbox / "sub" / "deep.md").read_text(encoding="utf-8") == "nested\n"
-    assert (inbox / "new.md").read_text(encoding="utf-8") == "new\n"
-    long_lines = (handoffs / "long.md").read_text(encoding="utf-8").splitlines()
-    assert long_lines == [f"line {index}" for index in range(45)]
+    assert (vault / "raw" / "existing.md").read_text(encoding="utf-8") == "updated\n"
+    assert not (vault / "delete-me.md").exists()
+    assert (vault / "memory" / "l2" / "topic.md").read_text(encoding="utf-8") == "topic\n"

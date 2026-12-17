@@ -147,7 +147,7 @@ async def test_foreground_intervals_are_identifiable(tmp_path: Path, timing_logs
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         llm,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
         toolsets=(toolset,),
     )
     first_id = "1" * 32
@@ -234,7 +234,7 @@ async def test_web_tool_failures_have_status_without_content(tmp_path: Path, tim
     session = ForegroundSession(
         AgentHarness(settings, FakeSandbox()),
         llm,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
     )
     assert await session.run_turn("SECRET_USER", turn_id="3" * 32) == "done"
 
@@ -267,7 +267,7 @@ async def test_worker_and_completion_turn_share_anonymous_ids(tmp_path: Path, ti
     session = ForegroundSession(
         harness,
         parent_model,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
         worker_manager=manager,
         bus=bus,
     )
@@ -371,7 +371,7 @@ async def test_timing_failure_does_not_break_processing(
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         TimedScriptedModel([(0.01, reply("SECRET_REPLY", ()))]),
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
     )
     assert await session.run_turn("SECRET_USER", turn_id="6" * 32) == "SECRET_REPLY"
     assert timing_logs == []
@@ -382,7 +382,7 @@ async def test_model_failure_marks_error_without_exception_text(tmp_path: Path, 
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         ScriptedModel([RuntimeError("SECRET_PROVIDER_ERROR")]),
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
     )
     with pytest.raises(RuntimeError):
         await session.run_turn("SECRET_USER", turn_id="7" * 32)
@@ -399,7 +399,7 @@ async def test_delivery_span_correlates_with_turn(tmp_path: Path, timing_logs: l
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         TimedScriptedModel([(0.03, reply("SECRET_REPLY", ()))]),
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
     )
     service = AgUIService(session)
     chunks = [chunk async for chunk in service._stream("run-1", "SECRET_USER")]
@@ -433,7 +433,7 @@ async def test_streaming_first_chunk_time_is_recorded_not_first_text(tmp_path: P
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         llm,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
         toolsets=(toolset,),
     )
     assert await session.run_turn("SECRET_USER", turn_id="8" * 32) == "SECRET_REPLY"
@@ -480,7 +480,7 @@ async def test_cancelled_model_request_is_marked_without_tokens(tmp_path: Path, 
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         llm,
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
     )
     task = asyncio.create_task(session.run_turn("SECRET_USER", turn_id="a" * 32))
     await llm.entered.wait()
@@ -503,7 +503,7 @@ async def test_failed_turn_records_delivery_error(tmp_path: Path, timing_logs: l
     session = ForegroundSession(
         AgentHarness(_settings(tmp_path), FakeSandbox()),
         ScriptedModel([RuntimeError("SECRET_PROVIDER_ERROR")]),
-        HistoryStore(tmp_path / "history.json"),
+        HistoryStore(tmp_path / "context.json"),
     )
     chunks = [chunk async for chunk in AgUIService(session)._stream("run-1", "SECRET_USER")]
     assert any('"type":"RUN_ERROR"' in chunk for chunk in chunks)
@@ -522,7 +522,7 @@ async def test_bash_timeout_marks_tool_error(tmp_path: Path, timing_logs: list[s
     bash = call("c1", "execute_bash", {"command": "sleep 10", "timeout_sec": 1})
     llm = TimedScriptedModel([(0, reply("", (bash,))), (0, reply("timed out", ()))])
     session = ForegroundSession(
-        AgentHarness(_settings(tmp_path), TimeoutSandbox()), llm, HistoryStore(tmp_path / "history.json")
+        AgentHarness(_settings(tmp_path), TimeoutSandbox()), llm, HistoryStore(tmp_path / "context.json")
     )
     assert await session.run_turn("SECRET_USER", turn_id="b" * 32) == "timed out"
     tool = next(entry for entry in _logs(timing_logs) if entry["span"] == "tool")

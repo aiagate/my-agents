@@ -17,3 +17,11 @@ def chat_model(settings: Settings) -> OpenAIChatModel | None:
         max_retries=2,
     )
     return OpenAIChatModel(settings.llm_model, provider=OpenAIProvider(openai_client=client))
+
+
+def chat_model_with_name(base: OpenAIChatModel, model_name: str) -> OpenAIChatModel:
+    """Clone a chat model under another name while sharing its provider and client."""
+    provider = base.provider
+    if provider is None:
+        raise ValueError("base model has no provider")
+    return OpenAIChatModel(model_name, provider=provider)

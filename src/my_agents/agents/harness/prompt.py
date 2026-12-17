@@ -21,6 +21,7 @@ def build_system_prompt(
     foreground: bool = True,
     can_dispatch: bool = True,
     notes: dict[str, str] | None = None,
+    profile_dir: str = "agents/default",
 ) -> str:
     role = "conversation.md" if foreground else "worker.md"
     sections = [(_PROMPTS / role).read_text(encoding="utf-8").strip()]
@@ -30,17 +31,16 @@ def build_system_prompt(
     lines = ["## Runtime"]
     lines.append(f"Workspace: {workspace_path}")
     if vault_path is not None:
-        lines.append(f"Obsidian Vault: {vault_path}")
+        lines.append(f"Obsidian Vault: {vault_path} (read-write)")
         lines.append(
-            f"Writable Vault paths: {vault_path}/00_inbox/, {vault_path}/01_handoffs/, and {vault_path}/USER.md."
+            "The Vault is mounted read-write. MEMORY.md is a compact index; when details are needed, "
+            f"search and read the Vault ({vault_path}/memory/l2/, {vault_path}/memory/l1/, {vault_path}/raw/)."
         )
-        lines.append(
-            f"{vault_path}/10_memory/ and MEMORY.md are aggregation-only (read-only here). "
-            "Consult USER.md and TOOLS.md in the Vault only as needed. TOOLS.md is read-only."
-        )
+        if profile_dir.strip():
+            lines.append(f"Agent profile directory: {vault_path}/{profile_dir.strip()}")
     if foreground:
         lines.append(
-            f"History is an AG-UI message array at {workspace_path}/history.json;"
+            f"History is an AG-UI message array at {workspace_path}/context.json;"
             " prune stale tool output yourself, removing each tool call together with its matching result."
         )
     sections.append("\n".join(lines))
