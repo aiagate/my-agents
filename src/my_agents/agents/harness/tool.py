@@ -14,7 +14,16 @@ def execution_tools(sandbox: BashExecutor) -> FunctionToolset:
 
     @tools.tool_plain
     async def execute_bash(command: NonEmpty, timeout_sec: Timeout):
-        """Run a shell command in the workspace with a positive timeout in seconds, without an upper limit."""
+        """Run a shell command in the workspace.
+
+        Both `command` and `timeout_sec` are required on every call; if a retry reports a missing argument, include
+        both in the corrected call. Choose a positive integer timeout in seconds for each call, with no upper limit.
+        Example call: execute_bash(command="ls -la", timeout_sec=30).
+
+        Args:
+            command: Shell command to run in the workspace (required).
+            timeout_sec: Positive integer timeout in seconds (required), e.g. 30.
+        """
         result = await sandbox.execute(command, timeout_sec)
         if result.timed_out:
             timing.mark_failure()

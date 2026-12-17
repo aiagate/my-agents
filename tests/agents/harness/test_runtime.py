@@ -50,11 +50,72 @@ def _ctx() -> RunContext[None]:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
+class RecordingSandbox(FakeSandbox):
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    async def execute(self, command: str, timeout_sec: int) -> BashResult:
+        self.calls.append((command, timeout_sec))
+        return BashResult("ok", "", 0, False, 1)
+
+
 def test_without_mcp_config_no_toolsets(tmp_path: Path) -> None:
     harness = AgentHarness(_settings(tmp_path), FakeSandbox())
 
     assert harness.mcp_toolsets() == []
     assert set(harness.tools().tools) == {"execute_bash"}
+
+
+@pytest.mark.anyio
+async def test_execute_bash_description_states_required_fields_and_example(tmp_path: Path) -> None:
+    toolset = AgentHarness(_settings(tmp_path), FakeSandbox()).tools()
+
+    tool_def = (await toolset.get_tools(_ctx()))["execute_bash"].tool_def
+
+    assert tool_def.description is not None
+    assert "required" in tool_def.description
+    assert 'execute_bash(command="ls -la", timeout_sec=30)' in tool_def.description
+    schema = tool_def.parameters_json_schema
+    assert schema["required"] == ["command", "timeout_sec"]
+    assert "required" in schema["properties"]["command"]["description"]
+    assert "Positive integer" in schema["properties"]["timeout_sec"]["description"]
+    assert schema["properties"]["timeout_sec"]["type"] == "integer"
+    assert schema["properties"]["timeout_sec"]["exclusiveMinimum"] == 0
+    assert "default" not in schema["properties"]["timeout_sec"]
+
+
+@pytest.mark.anyio
+async def test_execute_bash_missing_timeout_retries_corrected_calls(tmp_path: Path) -> None:
+    sandbox = RecordingSandbox()
+    llm = ScriptedModel(
+        [
+            reply(
+                "",
+                [
+                    call("missing-1", "execute_bash", {"command": "pwd"}),
+                    call("missing-2", "execute_bash", {"command": "ls"}),
+                ],
+            ),
+            reply(
+                "",
+                [
+                    call("fixed-1", "execute_bash", {"command": "pwd", "timeout_sec": 5}),
+                    call("fixed-2", "execute_bash", {"command": "ls", "timeout_sec": 10}),
+                ],
+            ),
+            reply("done"),
+        ]
+    )
+    agent = Agent(llm, toolsets=[AgentHarness(_settings(tmp_path), sandbox).tools()])
+
+    result = await agent.run("run")
+
+    assert result.output == "done"
+    assert sandbox.calls == [("pwd", 5), ("ls", 10)]
+    retried = [json.loads(message["content"]) for message in llm.calls[1] if message["role"] == "tool"]
+    assert len(retried) == 2
+    assert all(detail[0]["type"] == "missing" and detail[0]["loc"] == ["timeout_sec"] for detail in retried)
+    assert all(detail[0]["msg"] == "Field required" for detail in retried)
 
 
 def test_mcp_config_loads_stdio_and_http_servers_with_env_expansion(
