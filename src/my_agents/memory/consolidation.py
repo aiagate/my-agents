@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -20,6 +20,7 @@ from pydantic_ai.settings import ModelSettings
 from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault, _split_frontmatter, render_frontmatter
 
 _STATE_PATH = "memory/.consolidation_state.json"
+_MAX_TOKENS_CEILING = 65536
 _RAW_SUFFIXES = (".md", ".txt", ".csv")
 _THOUGHT_RE = re.compile(r"<(thought|think)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _FILE_HEADER_RE = re.compile(r"^\s*=== FILE: (.+?) ===\s*$")
@@ -87,6 +88,34 @@ class _State:
     raw_digests: dict[str, str]
     managed_l1: dict[str, str]
     managed_l2: tuple[str, ...]
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _extract_model_max_tokens(item: Any) -> int | None:
+    def get(name: str) -> Any:
+        if isinstance(item, Mapping):
+            return item.get(name)
+        extra = getattr(item, "model_extra", None)
+        if isinstance(extra, Mapping) and name in extra:
+            return extra[name]
+        return getattr(item, name, None)
+
+    raw_limit = _positive_int(get("max_output_tokens")) or _positive_int(get("max_completion_tokens"))
+    if raw_limit is None:
+        top_provider = get("top_provider")
+        if isinstance(top_provider, Mapping):
+            raw_limit = _positive_int(top_provider.get("max_completion_tokens"))
+    if raw_limit is None:
+        return None
+    context_length = _positive_int(get("context_length")) or _positive_int(get("context_window"))
+    if context_length is not None and raw_limit >= context_length:
+        raw_limit = max(1, context_length // 2)
+    return min(raw_limit, _MAX_TOKENS_CEILING)
 
 
 def _digest(text: str) -> str:
@@ -349,6 +378,36 @@ class DailyConsolidation:
         if not changed and not deleted_raw and self._memory_index_exists():
             return ConsolidationReport()
 
+        catalogs: dict[int, dict[str, Any] | None] = {}
+
+        async def resolve_settings(model: Model) -> ModelSettings | None:
+            client = getattr(model, "client", None)
+            model_name = getattr(model, "model_name", None)
+            models_api = getattr(client, "models", None)
+            list_fn = getattr(models_api, "list", None)
+            if client is None or not isinstance(model_name, str) or not callable(list_fn):
+                return None
+            if id(client) not in catalogs:
+                try:
+                    page = await list_fn()
+                    items = getattr(page, "data", ())
+                    catalogs[id(client)] = {
+                        item_id: item
+                        for item in items
+                        if isinstance(
+                            item_id := item.get("id") if isinstance(item, Mapping) else getattr(item, "id", None),
+                            str,
+                        )
+                    }
+                except Exception:
+                    _LOG.debug("failed to load model catalog", exc_info=True)
+                    catalogs[id(client)] = None
+            catalog = catalogs[id(client)]
+            if catalog is None:
+                return None
+            max_tokens = _extract_model_max_tokens(catalog.get(model_name))
+            return ModelSettings(max_tokens=max_tokens) if max_tokens is not None else None
+
         await asyncio.to_thread(self._vault.git_snapshot, "chore(memory): snapshot before consolidation")
 
         managed_l1 = {raw_path: path for raw_path, path in state.managed_l1.items() if raw_path in digests}
@@ -360,7 +419,7 @@ class DailyConsolidation:
                 agent = Agent(
                     self._l1_model,
                     instructions=_L1_INSTRUCTIONS,
-                    model_settings=ModelSettings(max_tokens=16384),
+                    model_settings=l1_settings,
                 )
                 result = await agent.run(f"=== FILE: {raw_path} ===\n{raw_texts[raw_path]}\n=== END ===")
                 _check_finish_reason(result)
@@ -380,7 +439,9 @@ class DailyConsolidation:
 
         new_l1: dict[str, str] = {}
         updated_l1: tuple[str, ...] = ()
+        l1_settings: ModelSettings | None = None
         if changed:
+            l1_settings = await resolve_settings(self._l1_model)
             tasks = [asyncio.create_task(build_l1(raw_path)) for raw_path in changed]
             try:
                 built = await asyncio.gather(*tasks)
@@ -433,10 +494,11 @@ class DailyConsolidation:
             content = new_l1[rel_str] if rel_str in new_l1 else self._vault.read_note(rel_path)
             l1_blocks.append(f"=== FILE: {rel_str} ===\n{content}\n=== END ===")
         stage2_prompt = "以下の L1 抽出ノートを統合してください。\n\n" + "\n\n".join(l1_blocks)
+        l2_settings = await resolve_settings(self._l2_model)
         l2_agent = Agent(
             self._l2_model,
             instructions=_L2_INSTRUCTIONS,
-            model_settings=ModelSettings(max_tokens=24576),
+            model_settings=l2_settings,
         )
         l2_result = await l2_agent.run(stage2_prompt)
         _check_finish_reason(l2_result)

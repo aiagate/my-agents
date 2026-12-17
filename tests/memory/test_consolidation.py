@@ -8,14 +8,17 @@ import subprocess
 import threading
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
 from models import ScriptedModel
+from openai.types import Model as OpenAIModel
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.settings import ModelSettings
 
 from my_agents.config import Settings
 from my_agents.execution.sandbox import BashSandbox
@@ -78,6 +81,43 @@ def _length_model() -> FunctionModel:
         return ModelResponse(parts=[TextPart("cut")], finish_reason="length")
 
     return FunctionModel(respond)
+
+
+class _FakeModelsApi:
+    def __init__(self, items: list[Any] | None = None, *, error: Exception | None = None) -> None:
+        self.items = items or []
+        self.error = error
+        self.calls = 0
+
+    async def list(self) -> Any:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(data=self.items)
+
+
+class _CatalogModel(FunctionModel):
+    def __init__(self, function: Any, *, model_name: str, client: Any) -> None:
+        super().__init__(function, model_name=model_name)
+        self._client = client
+
+    @property
+    def client(self) -> Any:
+        return self._client
+
+
+def _catalog_model(
+    text: str,
+    captured: list[Any],
+    *,
+    model_name: str,
+    client: Any,
+) -> _CatalogModel:
+    def respond(messages, info):
+        captured.append(info)
+        return ModelResponse(parts=[TextPart(text)])
+
+    return _CatalogModel(respond, model_name=model_name, client=client)
 
 
 @pytest.fixture
@@ -964,3 +1004,114 @@ def test_index_updated_when_type_changes_with_identical_body_and_sources(vault: 
     meta, body = _okf(vault.read_memory_index())
     assert body == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
     assert meta["type"] == "memory_index"
+
+
+def test_consolidation_resolves_max_tokens_once_for_shared_client(vault: Vault) -> None:
+    _write(vault, "raw/a.md", "a\n")
+    _write(vault, "raw/b.md", "b\n")
+    models_api = _FakeModelsApi(
+        [
+            OpenAIModel.model_validate(
+                {
+                    "id": "muse-ember-1.1",
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "test",
+                    "max_output_tokens": 270000,
+                    "context_length": 1048576,
+                }
+            )
+        ]
+    )
+    client = SimpleNamespace(models=models_api)
+    l1_captured: list[Any] = []
+    l2_captured: list[Any] = []
+    batch = DailyConsolidation(
+        vault,
+        l1_model=_catalog_model("L1", l1_captured, model_name="muse-ember-1.1", client=client),
+        l2_model=_catalog_model(_L2_OUTPUT, l2_captured, model_name="muse-ember-1.1", client=client),
+    )
+
+    report = asyncio.run(batch.run())
+
+    assert report.updated_l1 == ("memory/l1/a.md.md", "memory/l1/b.md.md")
+    assert models_api.calls == 1
+    assert [info.model_settings for info in l1_captured] == [ModelSettings(max_tokens=65536)] * 2
+    assert l2_captured[0].model_settings == ModelSettings(max_tokens=65536)
+
+    second = asyncio.run(batch.run())
+
+    assert second.processed_raw == ()
+    assert models_api.calls == 1
+
+
+def test_consolidation_respects_model_output_limit_below_ceiling(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    models_api = _FakeModelsApi([SimpleNamespace(id="gemma-4-31b-it", max_output_tokens=32768, context_length=262144)])
+    client = SimpleNamespace(models=models_api)
+    l1_captured: list[Any] = []
+    l2_captured: list[Any] = []
+
+    report = asyncio.run(
+        DailyConsolidation(
+            vault,
+            l1_model=_catalog_model("L1", l1_captured, model_name="gemma-4-31b-it", client=client),
+            l2_model=_catalog_model(_L2_OUTPUT, l2_captured, model_name="gemma-4-31b-it", client=client),
+        ).run()
+    )
+
+    assert report.updated_l1 == ("memory/l1/note.md.md",)
+    assert l1_captured[0].model_settings == ModelSettings(max_tokens=32768)
+    assert l2_captured[0].model_settings == ModelSettings(max_tokens=32768)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        SimpleNamespace(id="strict", max_output_tokens=32768, context_length=32768),
+        SimpleNamespace(id="strict", top_provider={"max_completion_tokens": 16384}),
+    ],
+)
+def test_consolidation_clamps_context_bound_and_reads_top_provider(vault: Vault, item: Any) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    client = SimpleNamespace(models=_FakeModelsApi([item]))
+    l1_captured: list[Any] = []
+    l2_captured: list[Any] = []
+
+    report = asyncio.run(
+        DailyConsolidation(
+            vault,
+            l1_model=_catalog_model("L1", l1_captured, model_name="strict", client=client),
+            l2_model=_catalog_model(_L2_OUTPUT, l2_captured, model_name="strict", client=client),
+        ).run()
+    )
+
+    assert report.updated_l1 == ("memory/l1/note.md.md",)
+    assert l1_captured[0].model_settings == ModelSettings(max_tokens=16384)
+    assert l2_captured[0].model_settings == ModelSettings(max_tokens=16384)
+
+
+@pytest.mark.parametrize(
+    "models_api",
+    [
+        _FakeModelsApi(error=RuntimeError("catalog unavailable")),
+        _FakeModelsApi([SimpleNamespace(id="plain")]),
+    ],
+)
+def test_consolidation_omits_max_tokens_when_catalog_unavailable(vault: Vault, models_api: _FakeModelsApi) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    client = SimpleNamespace(models=models_api)
+    l1_captured: list[Any] = []
+    l2_captured: list[Any] = []
+
+    report = asyncio.run(
+        DailyConsolidation(
+            vault,
+            l1_model=_catalog_model("L1", l1_captured, model_name="plain", client=client),
+            l2_model=_catalog_model(_L2_OUTPUT, l2_captured, model_name="plain", client=client),
+        ).run()
+    )
+
+    assert report.updated_l1 == ("memory/l1/note.md.md",)
+    assert l1_captured[0].model_settings is None
+    assert l2_captured[0].model_settings is None
