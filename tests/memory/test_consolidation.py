@@ -916,7 +916,7 @@ def test_model_output_horizontal_rule_is_not_stripped_as_frontmatter(vault: Vaul
 def test_index_updated_when_l2_list_shrinks_with_identical_body(vault: Vault) -> None:
     _write(vault, "raw/note.md", "v1\n")
     first_output = _output(
-        ("MEMORY.md", "# 記憶\n\n- `memory/l2/topic.md`"),
+        ("MEMORY.md", "# 記憶\n\n- トピック: `memory/l2/topic.md`"),
         ("memory/l2/topic.md", "topic"),
         ("memory/l2/extra.md", "extra"),
     )
