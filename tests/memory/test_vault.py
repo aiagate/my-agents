@@ -149,6 +149,20 @@ def test_delete_note_removes_regular_file(vault: Vault) -> None:
     assert vault.list_files("notes") == []
 
 
+def test_delete_note_missing_is_noop_and_rejects_symlink(vault: Vault, tmp_path: Path) -> None:
+    vault.delete_note("notes/missing.md")
+    target = tmp_path / "outside.md"
+    target.write_text("outside\n", encoding="utf-8")
+    link = vault.root / "notes" / "link.md"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+
+    with pytest.raises(ValueError, match="symbolic links"):
+        vault.delete_note("notes/link.md")
+
+    assert target.read_text(encoding="utf-8") == "outside\n"
+
+
 def test_append_raw_conversation_filters_noise_and_is_deterministic(vault: Vault) -> None:
     long_args = json.dumps({"command": "echo " + ("x" * 300)}, ensure_ascii=False)
     when = datetime(2025, 1, 2, 3, 4, 5)
@@ -208,21 +222,54 @@ def test_append_raw_conversation_ignores_tool_only_entries(vault: Vault) -> None
     assert not (vault.root / "raw").exists()
 
 
-def test_git_snapshot_without_repository_returns_false(vault: Vault) -> None:
+def test_append_raw_conversation_turn_id_is_idempotent_across_days(vault: Vault) -> None:
+    entries = [{"role": "user", "content": "こんにちは"}, {"role": "assistant", "content": "了解"}]
+    day1 = datetime(2025, 1, 2, 3, 4, 5)
+
+    path = vault.append_raw_conversation(entries, when=day1, turn_id="turn-1")
+
+    assert path == vault.root / "raw" / "conversations" / "2025-01-02.md"
+    text = path.read_text(encoding="utf-8")
+    assert "<!-- turn:turn-1 -->" in text
+    assert text.index("<!-- turn:turn-1 -->") < text.index("こんにちは")
+    assert vault.append_raw_conversation(entries, when=day1, turn_id="turn-1") is None
+    assert path.read_text(encoding="utf-8") == text
+
+    day2 = datetime(2025, 1, 3, 4, 0, 0)
+    assert vault.append_raw_conversation(entries, when=day2, turn_id="turn-1") is None
+    assert not (vault.root / "raw" / "conversations" / "2025-01-03.md").exists()
+
+    next_path = vault.append_raw_conversation([{"role": "user", "content": "二回目"}], when=day2, turn_id="turn-2")
+    assert next_path == vault.root / "raw" / "conversations" / "2025-01-03.md"
+    assert "<!-- turn:turn-2 -->" in next_path.read_text(encoding="utf-8")
+
+
+def test_git_snapshot_without_snapshot_dir_returns_false(vault: Vault) -> None:
     assert vault.git_snapshot("chore(memory): no repo") is False
+    assert not (vault.root / ".git").exists()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
-def test_git_snapshot_commits_changes_with_fallback_identity(vault: Vault) -> None:
-    subprocess.run(["git", "init"], cwd=vault.root, check=True, capture_output=True)
+def test_git_snapshot_uses_isolated_git_dir_and_rejects_encoding_errors(tmp_vault: Path, tmp_path: Path) -> None:
+    snapshot_dir = tmp_path / "state" / "vault_snapshots.git"
+    vault = Vault(tmp_vault, snapshot_git_dir=snapshot_dir)
+    vault.ensure_initialized()
+    malicious = tmp_vault / ".git"
+    (malicious / "hooks").mkdir(parents=True)
+    marker = tmp_path / "hook-ran"
+    hook = malicious / "hooks" / "pre-commit"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+    hook.chmod(0o755)
     vault.write_note("raw/note.md", "one\n")
+    (tmp_vault / "raw" / "binary.dat").write_bytes(b"\xff\xfe\x00\x80")
 
     assert vault.git_snapshot("first snapshot") is True
     assert vault.git_snapshot("no changes") is False
+    assert not marker.exists()
+    assert not (tmp_vault / ".git" / "config").exists()
 
     subject = subprocess.run(
-        ["git", "log", "-1", "--pretty=%s"],
-        cwd=vault.root,
+        ["git", f"--git-dir={snapshot_dir}", "log", "-1", "--pretty=%s"],
         check=True,
         capture_output=True,
         text=True,
@@ -231,10 +278,58 @@ def test_git_snapshot_commits_changes_with_fallback_identity(vault: Vault) -> No
     vault.write_note("raw/note.md", "two\n")
     assert vault.git_snapshot("second snapshot") is True
     status = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=vault.root,
+        ["git", f"--git-dir={snapshot_dir}", f"--work-tree={tmp_vault}", "status", "--porcelain"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
     assert status == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
+def test_git_snapshot_hardens_config_and_avoids_text_decode(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshot_dir = tmp_path / "snapshots.git"
+    vault = Vault(tmp_vault, snapshot_git_dir=snapshot_dir)
+    vault.ensure_initialized()
+    vault.write_note("raw/note.md", "one\n")
+    calls: list[tuple[list[str], dict]] = []
+    real_run = subprocess.run
+
+    def spy(args, **kwargs):
+        calls.append((list(args), kwargs))
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr("my_agents.memory.vault.subprocess.run", spy)
+
+    assert vault.git_snapshot("snapshot") is True
+    assert len(calls) >= 4
+    for argv, kwargs in calls:
+        assert argv[:2] == ["git", "-c"]
+        assert "core.hooksPath=/dev/null" in argv
+        assert "core.fsmonitor=false" in argv
+        assert "user.name=my-agents" in argv
+        assert "user.email=my-agents@local" in argv
+        assert kwargs["stdout"] is subprocess.DEVNULL
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        assert "text" not in kwargs
+        assert kwargs["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert kwargs["env"]["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert any(f"--git-dir={snapshot_dir}" in argv for argv, _ in calls)
+    assert any(f"--work-tree={tmp_vault}" in argv for argv, _ in calls)
+
+
+def test_git_snapshot_handles_os_error_and_subprocess_error(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = Vault(tmp_vault, snapshot_git_dir=tmp_path / "snapshots.git")
+    vault.ensure_initialized()
+    vault.write_note("raw/note.md", "one\n")
+
+    def fail(*args, **kwargs):
+        raise OSError("git missing")
+
+    monkeypatch.setattr("my_agents.memory.vault.subprocess.run", fail)
+
+    assert vault.git_snapshot("snapshot") is False

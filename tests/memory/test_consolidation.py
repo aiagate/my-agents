@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,8 @@ from pydantic_ai.models.function import FunctionModel
 from my_agents.config import Settings
 from my_agents.execution.sandbox import BashSandbox
 from my_agents.main import create_app
-from my_agents.memory import DailyConsolidation, Vault
+from my_agents.memory import ConsolidationReport, DailyConsolidation, Vault
+from my_agents.memory.consolidation import _InvalidModelOutput
 
 _L2_OUTPUT = """=== FILE: MEMORY.md ===
 # 記憶
@@ -28,6 +30,12 @@ _L2_OUTPUT = """=== FILE: MEMORY.md ===
 本文トピック
 === END ===
 """
+
+_STATE_PATH = "memory/.consolidation_state.json"
+
+
+def _output(*blocks: tuple[str, str]) -> str:
+    return "".join(f"=== FILE: {path} ===\n{body}\n=== END ===\n" for path, body in blocks)
 
 
 def _write(vault: Vault, rel_path: str, text: str) -> None:
@@ -70,19 +78,25 @@ def test_staged_l0_l1_l2_and_end_delimited_parser(vault: Vault) -> None:
     report = asyncio.run(batch.run())
 
     assert report.processed_raw == ("raw/conversations/2025-01-01.md",)
-    assert report.updated_l1 == ("memory/l1/conversations__2025-01-01.md",)
+    assert report.updated_l1 == ("memory/l1/conversations/2025-01-01.md.md",)
     assert report.updated_l2 == ("memory/l2/topic.md",)
     assert report.index_updated is True
     assert report.git_committed is False
-    assert vault.read_note("memory/l1/conversations__2025-01-01.md") == "日本語のL1抽出"
+    assert vault.read_note("memory/l1/conversations/2025-01-01.md.md") == "日本語のL1抽出"
     assert vault.read_note("memory/l2/topic.md") == "本文トピック"
     assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
     assert l1_instructions[0].instructions is not None
     assert "日本語" in l1_instructions[0].instructions
     assert "memory/l2/" in l2_instructions[0].instructions
-    saved_state = json.loads(vault.read_note("memory/.consolidation_state.json"))
+    saved_state = json.loads(vault.read_note(_STATE_PATH))
     assert saved_state == {
-        "raw/conversations/2025-01-01.md": hashlib.sha256("ユーザーは紅茶が好き\n".encode()).hexdigest()
+        "raw_digests": {
+            "raw/conversations/2025-01-01.md": hashlib.sha256("ユーザーは紅茶が好き\n".encode()).hexdigest()
+        },
+        "managed_l1": {
+            "raw/conversations/2025-01-01.md": "memory/l1/conversations/2025-01-01.md.md",
+        },
+        "managed_l2": ["memory/l2/topic.md"],
     }
 
 
@@ -130,21 +144,47 @@ def test_changed_raw_is_reprocessed_and_state_updates(vault: Vault) -> None:
     report = asyncio.run(batch.run())
 
     assert report.processed_raw == ("raw/note.md",)
-    assert vault.read_note("memory/l1/note.md") == "L1-2"
-    state = json.loads(vault.read_note("memory/.consolidation_state.json"))
-    assert state["raw/note.md"] == hashlib.sha256(b"v2\n").hexdigest()
+    assert vault.read_note("memory/l1/note.md.md") == "L1-2"
+    state = json.loads(vault.read_note(_STATE_PATH))
+    assert state["raw_digests"]["raw/note.md"] == hashlib.sha256(b"v2\n").hexdigest()
+    assert state["managed_l1"]["raw/note.md"] == "memory/l1/note.md.md"
 
 
-def test_stage2_removes_stale_l2_files(vault: Vault) -> None:
+def test_stage2_removes_previously_managed_stale_l2_files(vault: Vault) -> None:
     _write(vault, "raw/note.md", "v1\n")
-    _write(vault, "memory/l2/old.md", "old\n")
-    batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT))
+    first = DailyConsolidation(
+        vault,
+        l1_model=_model("L1"),
+        l2_model=_model(
+            _output(
+                ("MEMORY.md", "- `memory/l2/old.md`"),
+                ("memory/l2/old.md", "old"),
+            )
+        ),
+    )
+    asyncio.run(first.run())
+    _write(vault, "raw/note.md", "v2\n")
 
-    report = asyncio.run(batch.run())
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
 
     assert report.updated_l2 == ("memory/l2/topic.md",)
     assert not (vault.root / "memory" / "l2" / "old.md").exists()
     assert (vault.root / "memory" / "l2" / "topic.md").is_file()
+
+
+def test_stage2_leaves_manual_l2_files_and_subdirectories(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "memory/l2/manual.md", "manual\n")
+    _write(vault, "memory/l2/sub/nested.md", "nested\n")
+    batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT))
+
+    asyncio.run(batch.run())
+    _write(vault, "raw/note.md", "v2\n")
+    asyncio.run(batch.run())
+
+    assert vault.read_note("memory/l2/manual.md") == "manual\n"
+    assert vault.read_note("memory/l2/sub/nested.md") == "nested\n"
+    assert vault.read_note("memory/l2/topic.md") == "本文トピック"
 
 
 def test_stage2_rejects_other_paths_and_traversal_without_overwriting(vault: Vault) -> None:
@@ -165,6 +205,67 @@ evil
         assert not (vault.root / "notes" / "evil.md").exists()
 
 
+@pytest.mark.parametrize(
+    "bad_output",
+    [
+        "no file markers here",
+        "=== FILE: MEMORY.md ===\n# new\n=== FILE: memory/l2/topic.md ===\nbody\n",
+        "=== FILE: MEMORY.md ===\n# new\n=== END ===\n=== FILE: memory/l2/topic.md ===\nbody\n",
+        _output(("MEMORY.md", "# new")),
+        _output(("MEMORY.md", ""), ("memory/l2/topic.md", "body")),
+        _output(("MEMORY.md", "- `memory/l2/topic.md`"), ("memory/l2/topic.md", " \n")),
+        _output(("MEMORY.md", "- `memory/l2/missing.md`"), ("memory/l2/topic.md", "body")),
+        _output(
+            ("MEMORY.md", "- `memory/l2/topic.md`"),
+            ("memory/l2/Topic.md", "one"),
+            ("memory/l2/topic.md", "two"),
+        ),
+        _output(("MEMORY.md", "first")) + _output(("MEMORY.md", "second")),
+    ],
+)
+def test_stage2_rejects_incomplete_or_invalid_output_without_touching_existing_l2(
+    vault: Vault, bad_output: str
+) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+    _write(vault, "raw/note.md", "v2\n")
+    before_index = vault.read_memory_index()
+    before_l2 = vault.read_note("memory/l2/topic.md")
+    before_state = vault.read_note(_STATE_PATH)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(bad_output)).run())
+
+    assert vault.read_memory_index() == before_index
+    assert vault.read_note("memory/l2/topic.md") == before_l2
+    assert vault.read_note(_STATE_PATH) == before_state
+
+
+def test_stage2_strips_thoughts_before_parsing(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    output = f"<thought>秘密の思考</thought>\n{_L2_OUTPUT}\n<thought>末尾</thought>"
+
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output)).run())
+
+    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert "秘密の思考" not in vault.read_note("memory/l2/topic.md")
+    assert "末尾" not in vault.read_note("MEMORY.md")
+
+
+def test_stage1_rejects_empty_output_after_thought_stripping(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    l2_calls: list[Any] = []
+    batch = DailyConsolidation(
+        vault, l1_model=_model("<thought>only thought</thought>"), l2_model=_model("unused", l2_calls)
+    )
+
+    with pytest.raises(RuntimeError, match="empty L1"):
+        asyncio.run(batch.run())
+
+    assert not l2_calls
+    assert not (vault.root / "memory" / "l1").exists()
+
+
 @pytest.mark.parametrize("stage", ["l1", "l2"])
 def test_finish_reason_length_aborts_without_corrupting_memory(vault: Vault, stage: str) -> None:
     _write(vault, "raw/note.md", "v1\n")
@@ -179,7 +280,7 @@ def test_finish_reason_length_aborts_without_corrupting_memory(vault: Vault, sta
         asyncio.run(batch.run())
 
     assert vault.read_memory_index() == "existing\n"
-    assert not (vault.root / "memory" / ".consolidation_state.json").exists()
+    assert not (vault.root / _STATE_PATH).exists()
 
 
 def test_stage2_missing_memory_index_keeps_existing(vault: Vault) -> None:
@@ -210,9 +311,168 @@ def test_missing_memory_index_runs_stage2_even_without_new_raw(vault: Vault) -> 
     assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
 
 
+def test_stage2_case_only_l2_change_does_not_delete_new_file(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    first_output = _output(("MEMORY.md", "- `memory/l2/Topic.md`"), ("memory/l2/Topic.md", "old"))
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(first_output)).run())
+    _write(vault, "raw/note.md", "v2\n")
+    second_output = _output(("MEMORY.md", "- `memory/l2/topic.md`"), ("memory/l2/topic.md", "new"))
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(second_output)).run())
+
+    assert report.updated_l2 == ("memory/l2/topic.md",)
+    assert vault.read_note("memory/l2/topic.md") == "new"
+
+
+def test_stage2_symlink_index_blocks_all_memory_writes(vault: Vault, tmp_path: Path) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    first_output = _output(("MEMORY.md", "- `memory/l2/old.md`"), ("memory/l2/old.md", "old"))
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(first_output)).run())
+    before_state = vault.read_note(_STATE_PATH)
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside\n", encoding="utf-8")
+    (vault.root / "MEMORY.md").unlink()
+    (vault.root / "MEMORY.md").symlink_to(outside)
+    _write(vault, "raw/note.md", "v2\n")
+
+    with pytest.raises(ValueError, match="symbolic links"):
+        asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert vault.read_note("memory/l2/old.md") == "old"
+    assert not (vault.root / "memory" / "l2" / "topic.md").exists()
+    assert vault.read_note(_STATE_PATH) == before_state
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+
+
+def test_stage2_rolls_back_memory_on_mid_write_failure(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    first_output = _output(("MEMORY.md", "- `memory/l2/old.md`"), ("memory/l2/old.md", "old"))
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(first_output)).run())
+    before_index = vault.read_memory_index()
+    before_state = vault.read_note(_STATE_PATH)
+    _write(vault, "raw/note.md", "v2\n")
+    original_write = vault.write_note
+    failed = False
+
+    def flaky_write(rel_path: str | Path, content: str) -> Path:
+        nonlocal failed
+        if str(rel_path) == _STATE_PATH and not failed:
+            failed = True
+            raise OSError("disk full")
+        return original_write(rel_path, content)
+
+    monkeypatch.setattr(vault, "write_note", flaky_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert vault.read_memory_index() == before_index
+    assert vault.read_note("memory/l2/old.md") == "old"
+    assert not (vault.root / "memory" / "l2" / "topic.md").exists()
+    assert vault.read_note(_STATE_PATH) == before_state
+
+
+def test_empty_vault_is_noop_without_calling_llm(vault: Vault) -> None:
+    calls = 0
+
+    def respond(messages, info):
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart("unexpected")])
+
+    model = FunctionModel(respond)
+    report = asyncio.run(DailyConsolidation(vault, l1_model=model, l2_model=model).run())
+
+    assert report == ConsolidationReport()
+    assert calls == 0
+    assert not (vault.root / _STATE_PATH).exists()
+
+
+def test_deleted_raw_removes_managed_l1_and_skips_stage2_when_no_l1_left(vault: Vault) -> None:
+    _write(vault, "raw/old.md", "old\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+    assert (vault.root / "memory" / "l1" / "old.md.md").is_file()
+    (vault.root / "raw" / "old.md").unlink()
+    calls = 0
+
+    def respond(messages, info):
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[TextPart("unexpected")])
+
+    model = FunctionModel(respond)
+    report = asyncio.run(DailyConsolidation(vault, l1_model=model, l2_model=model).run())
+
+    assert report.processed_raw == ("raw/old.md",)
+    assert report.updated_l1 == ()
+    assert report.updated_l2 == ()
+    assert report.index_updated is False
+    assert calls == 0
+    assert not (vault.root / "memory" / "l1" / "old.md.md").exists()
+    state = json.loads(vault.read_note(_STATE_PATH))
+    assert state["raw_digests"] == {}
+    assert state["managed_l1"] == {}
+    assert state["managed_l2"] == ["memory/l2/topic.md"]
+    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+
+    again = asyncio.run(DailyConsolidation(vault, l1_model=model, l2_model=model).run())
+    assert again == ConsolidationReport()
+    assert calls == 0
+
+
+def test_deleted_raw_with_remaining_l1_runs_stage2(vault: Vault) -> None:
+    _write(vault, "raw/a.md", "a\n")
+    _write(vault, "raw/b.md", "b\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+    (vault.root / "raw" / "a.md").unlink()
+    l1_calls = 0
+    l2_calls: list[Any] = []
+
+    def l1_respond(messages, info):
+        nonlocal l1_calls
+        l1_calls += 1
+        return ModelResponse(parts=[TextPart("unexpected")])
+
+    report = asyncio.run(
+        DailyConsolidation(
+            vault,
+            l1_model=FunctionModel(l1_respond),
+            l2_model=_model(_L2_OUTPUT, l2_calls),
+        ).run()
+    )
+
+    assert report.processed_raw == ("raw/a.md",)
+    assert l1_calls == 0
+    assert len(l2_calls) == 1
+    assert not (vault.root / "memory" / "l1" / "a.md.md").exists()
+    assert (vault.root / "memory" / "l1" / "b.md.md").is_file()
+    state = json.loads(vault.read_note(_STATE_PATH))
+    assert set(state["raw_digests"]) == {"raw/b.md"}
+    assert state["managed_l1"] == {"raw/b.md": "memory/l1/b.md.md"}
+
+
+def test_l1_mapping_is_injective_for_colliding_raw_paths(vault: Vault) -> None:
+    _write(vault, "raw/a/b.md", "one\n")
+    _write(vault, "raw/a/b.csv", "two\n")
+    _write(vault, "raw/a__b.txt", "three\n")
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.updated_l1 == (
+        "memory/l1/a/b.csv.md",
+        "memory/l1/a/b.md.md",
+        "memory/l1/a__b.txt.md",
+    )
+    assert len(set(report.updated_l1)) == 3
+    for rel_path in report.updated_l1:
+        assert vault.read_note(rel_path) == "L1"
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
-def test_consolidation_creates_git_snapshots(vault: Vault) -> None:
-    subprocess.run(["git", "init"], cwd=vault.root, check=True, capture_output=True)
+def test_consolidation_creates_git_snapshots(tmp_vault: Path, tmp_path: Path) -> None:
+    snapshot_dir = tmp_path / "state" / "vault_snapshots.git"
+    vault = Vault(tmp_vault, snapshot_git_dir=snapshot_dir)
+    vault.ensure_initialized()
     _write(vault, "raw/note.md", "v1\n")
     _write(vault, "MEMORY.md", "before\n")
     batch = DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT))
@@ -221,21 +481,59 @@ def test_consolidation_creates_git_snapshots(vault: Vault) -> None:
 
     assert report.git_committed is True
     log = subprocess.run(
-        ["git", "log", "--pretty=%s"],
-        cwd=vault.root,
+        ["git", f"--git-dir={snapshot_dir}", "log", "--pretty=%s"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
+    assert "chore(memory): snapshot before consolidation" in log
     assert "chore(memory): daily consolidation" in log
     status = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=vault.root,
+        ["git", f"--git-dir={snapshot_dir}", f"--work-tree={tmp_vault}", "status", "--porcelain"],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
     assert status == ""
+    assert not (tmp_vault / ".git").exists()
+
+
+def test_post_snapshot_failure_keeps_git_committed_false(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    messages: list[str] = []
+
+    def snapshot(message: str) -> bool:
+        messages.append(message)
+        return "before" in message
+
+    monkeypatch.setattr(vault, "git_snapshot", snapshot)
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.git_committed is False
+    assert [message for message in messages if "before" in message]
+    assert [message for message in messages if "daily consolidation" in message]
+
+
+def test_git_snapshot_runs_in_worker_thread(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    main_thread = threading.get_ident()
+    threads: list[int] = []
+
+    def snapshot(message: str) -> bool:
+        threads.append(threading.get_ident())
+        return False
+
+    monkeypatch.setattr(vault, "git_snapshot", snapshot)
+
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert len(threads) == 2
+    assert all(thread_id != main_thread for thread_id in threads)
+
+
+def test_invalid_model_output_is_single_runtime_error() -> None:
+    assert _InvalidModelOutput.__bases__ == (RuntimeError,)
 
 
 @pytest.mark.anyio
@@ -290,10 +588,11 @@ def test_manual_endpoint_and_daily_job(tmp_path: Path) -> None:
         assert response.status_code == 200
         report: dict[str, Any] = response.json()
         assert report["processed_raw"] == ["raw/note.md"]
-        assert report["updated_l1"] == ["memory/l1/note.md"]
+        assert report["updated_l1"] == ["memory/l1/note.md.md"]
         assert report["updated_l2"] == ["memory/l2/topic.md"]
         assert report["index_updated"] is True
         assert "memory/l2/topic.md" in (settings.obsidian_vault_path / "MEMORY.md").read_text(encoding="utf-8")
+        assert (settings.db_path.parent / "vault_snapshots.git").is_dir()
 
 
 def test_unconfigured_manual_endpoint_returns_500_but_builtin_job_exists(tmp_path: Path) -> None:

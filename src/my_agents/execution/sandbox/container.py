@@ -110,21 +110,26 @@ class _ContainerSandbox:
 
     @property
     def agent_vault_path(self) -> Path | None:
-        return Path("/vault") if self.vault_path is not None else None
+        return Path("/vault") if self._resolve_vault_dir() is not None else None
+
+    def _resolve_vault_dir(self) -> Path | None:
+        if self.vault_path is None:
+            return None
+        try:
+            expanded = self.vault_path.expanduser()
+            if expanded.is_symlink() or not expanded.is_dir():
+                return None
+            return expanded.resolve()
+        except OSError:
+            return None
 
     def _mount_specs(self) -> list[str]:
         """One runtime-agnostic source:target:mode list for `-v`."""
         specs = [f"{self.workspace_path.expanduser().resolve()}:/workspace:rw"]
-        vault = self.vault_path
+        vault = self._resolve_vault_dir()
         if vault is None:
             return specs
-        try:
-            if vault.is_symlink() or not vault.is_dir():
-                return specs
-            resolved = vault.expanduser().resolve()
-        except OSError:
-            return specs
-        specs.append(f"{resolved}:/vault:rw")
+        specs.append(f"{vault}:/vault:rw")
         return specs
 
     def _build_exec_argv(self, command: str, container_name: str) -> list[str]:

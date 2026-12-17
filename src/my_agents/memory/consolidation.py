@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -19,6 +20,7 @@ _RAW_SUFFIXES = (".md", ".txt", ".csv")
 _THOUGHT_RE = re.compile(r"<(thought|think)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _FILE_HEADER_RE = re.compile(r"^\s*=== FILE: (.+?) ===\s*$")
 _FILE_END_RE = re.compile(r"^\s*=== END ===\s*$")
+_L2_REF_RE = re.compile(r"""memory/l2/[^\s`"'()\[\]<>]+?\.md(?![A-Za-z0-9_.-])""")
 
 _L1_INSTRUCTIONS = """あなたは会話ログから長期記憶の素材を抽出する日本語アシスタントです。
 以下の規約を必ず守ってください。
@@ -47,8 +49,10 @@ _L2_INSTRUCTIONS = """あなたは L1 抽出ノート群を統合して長期記
 
 __all__ = ["ConsolidationReport", "DailyConsolidation"]
 
+_LOG = logging.getLogger(__name__)
 
-class _InvalidModelOutput(ValueError, RuntimeError):
+
+class _InvalidModelOutput(RuntimeError):
     """The model returned an unusable consolidation file set."""
 
 
@@ -59,6 +63,13 @@ class ConsolidationReport:
     updated_l2: tuple[str, ...] = ()
     index_updated: bool = False
     git_committed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _State:
+    raw_digests: dict[str, str]
+    managed_l1: dict[str, str]
+    managed_l2: tuple[str, ...]
 
 
 def _digest(text: str) -> str:
@@ -75,31 +86,39 @@ def _check_finish_reason(result: Any) -> None:
 
 
 def _parse_multi_file(text: str) -> dict[str, str]:
-    """Parse ``=== FILE: path ===`` blocks without letting ``=== END ===`` eat the next file."""
+    """Parse ``=== FILE: path ===`` blocks delimited by ``=== END ===``."""
     files: dict[str, str] = {}
     current: str | None = None
     buffer: list[str] = []
+    end_count = 0
 
     def close() -> None:
         nonlocal current, buffer
-        if current is not None:
-            files[current] = "\n".join(buffer).strip("\n")
+        assert current is not None
+        if current in files:
+            raise _InvalidModelOutput(f"duplicate consolidation output path: {current!r}")
+        files[current] = "\n".join(buffer).strip("\n")
         current = None
         buffer = []
 
     for raw_line in text.replace("\r\n", "\n").split("\n"):
         header = _FILE_HEADER_RE.match(raw_line)
         if header:
-            close()
+            if current is not None:
+                raise _InvalidModelOutput(f"unterminated consolidation output block: {current!r}")
             current = header.group(1).strip()
             continue
         if _FILE_END_RE.match(raw_line):
+            end_count += 1
             if current is not None:
                 close()
             continue
         if current is not None:
             buffer.append(raw_line)
-    close()
+    if current is not None:
+        raise _InvalidModelOutput(f"unterminated consolidation output block: {current!r}")
+    if end_count == 0:
+        raise _InvalidModelOutput("consolidation output is missing === END ===")
     return files
 
 
@@ -118,8 +137,32 @@ def _validated_output_path(raw_path: str) -> str:
 
 
 def _l1_relative_path(raw_rel: str) -> Path:
-    inner = Path(raw_rel).relative_to("raw").with_suffix("")
-    return Path("memory") / "l1" / f"{'__'.join(inner.parts)}.md"
+    inner = PurePosixPath(raw_rel).relative_to("raw")
+    return Path("memory") / "l1" / f"{inner.as_posix()}.md"
+
+
+def _revalidate_output(parsed: dict[str, str]) -> tuple[str, dict[str, str]]:
+    validated: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for raw_path, content in parsed.items():
+        path = _validated_output_path(raw_path)
+        if not content.strip():
+            raise _InvalidModelOutput(f"consolidation output file is empty: {raw_path!r}")
+        lowered = path.lower()
+        if lowered in seen_lower:
+            raise _InvalidModelOutput(f"duplicate consolidation output path: {raw_path!r}")
+        seen_lower.add(lowered)
+        validated[path] = content
+    index_content = validated.get(MEMORY_INDEX_NAME)
+    if index_content is None or not index_content.strip():
+        raise _InvalidModelOutput("consolidation output is missing MEMORY.md")
+    l2_paths = {path for path in validated if path != MEMORY_INDEX_NAME}
+    if not l2_paths:
+        raise _InvalidModelOutput("consolidation output is missing memory/l2/*.md files")
+    for reference in _L2_REF_RE.findall(index_content):
+        if reference not in l2_paths:
+            raise _InvalidModelOutput(f"MEMORY.md references a missing topic file: {reference!r}")
+    return index_content, {path: content for path, content in validated.items() if path != MEMORY_INDEX_NAME}
 
 
 class DailyConsolidation:
@@ -141,15 +184,42 @@ class DailyConsolidation:
         async with self._lock:
             return await self._run_once()
 
-    def _read_state(self) -> dict[str, str]:
+    def _read_state(self) -> _State:
         try:
-            raw = self._vault.read_note(_STATE_PATH)
-            loaded = json.loads(raw)
+            loaded = json.loads(self._vault.read_note(_STATE_PATH))
         except (FileNotFoundError, ValueError):
-            return {}
+            return _State({}, {}, ())
         if not isinstance(loaded, dict):
-            return {}
-        return {key: value for key, value in loaded.items() if isinstance(key, str) and isinstance(value, str)}
+            return _State({}, {}, ())
+        raw_digests = loaded.get("raw_digests")
+        managed_l1 = loaded.get("managed_l1")
+        managed_l2 = loaded.get("managed_l2")
+        if (
+            not isinstance(raw_digests, dict)
+            or not all(isinstance(key, str) and isinstance(value, str) for key, value in raw_digests.items())
+            or not isinstance(managed_l1, dict)
+            or not all(isinstance(key, str) and isinstance(value, str) for key, value in managed_l1.items())
+            or not isinstance(managed_l2, list)
+            or not all(isinstance(value, str) for value in managed_l2)
+        ):
+            return _State({}, {}, ())
+        return _State(dict(raw_digests), dict(managed_l1), tuple(managed_l2))
+
+    def _write_state(self, digests: dict[str, str], managed_l1: dict[str, str], managed_l2: list[str]) -> None:
+        self._vault.write_note(
+            _STATE_PATH,
+            json.dumps(
+                {
+                    "raw_digests": digests,
+                    "managed_l1": managed_l1,
+                    "managed_l2": managed_l2,
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+        )
 
     def _memory_index_exists(self) -> bool:
         try:
@@ -157,6 +227,16 @@ class DailyConsolidation:
         except FileNotFoundError:
             return False
         return True
+
+    def _restore(self, backups: dict[str, str | None]) -> None:
+        for rel_path, content in backups.items():
+            try:
+                if content is None:
+                    self._vault.delete_note(rel_path)
+                else:
+                    self._vault.write_note(rel_path, content)
+            except Exception:
+                _LOG.warning("failed to roll back %s", rel_path, exc_info=True)
 
     async def _run_once(self) -> ConsolidationReport:
         if self._l1_model is None or self._l2_model is None:
@@ -171,15 +251,20 @@ class DailyConsolidation:
             digests[raw_path] = _digest(text)
 
         state = self._read_state()
-        changed = [raw_path for raw_path in raw_paths if state.get(raw_path) != digests[raw_path]]
-        if not changed and self._memory_index_exists():
+        changed = [raw_path for raw_path in raw_paths if state.raw_digests.get(raw_path) != digests[raw_path]]
+        deleted_raw = sorted(set(state.raw_digests) - set(digests))
+        if not digests and not deleted_raw:
+            return ConsolidationReport()
+        if not changed and not deleted_raw and self._memory_index_exists():
             return ConsolidationReport()
 
-        committed = self._vault.git_snapshot("chore(memory): snapshot before consolidation")
+        await asyncio.to_thread(self._vault.git_snapshot, "chore(memory): snapshot before consolidation")
+
+        managed_l1 = {raw_path: path for raw_path, path in state.managed_l1.items() if raw_path in digests}
 
         semaphore = asyncio.Semaphore(4)
 
-        async def build_l1(raw_path: str) -> str:
+        async def build_l1(raw_path: str) -> tuple[str, str]:
             async with semaphore:
                 agent = Agent(
                     self._l1_model,
@@ -188,23 +273,44 @@ class DailyConsolidation:
                 )
                 result = await agent.run(f"=== FILE: {raw_path} ===\n{raw_texts[raw_path]}\n=== END ===")
                 _check_finish_reason(result)
+                content = _strip_thoughts(result.output)
+                if not content:
+                    raise _InvalidModelOutput(f"consolidation model returned an empty L1 note for {raw_path!r}")
                 l1_rel = _l1_relative_path(raw_path)
-                self._vault.write_note(l1_rel, _strip_thoughts(result.output))
-                return l1_rel.as_posix()
+                self._vault.write_note(l1_rel, content)
+                return raw_path, l1_rel.as_posix()
 
         updated_l1: tuple[str, ...] = ()
         if changed:
             tasks = [asyncio.create_task(build_l1(raw_path)) for raw_path in changed]
             try:
-                updated_l1 = tuple(await asyncio.gather(*tasks))
+                built = await asyncio.gather(*tasks)
             except BaseException:
                 for task in tasks:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+            updated_l1 = tuple(l1_path for _, l1_path in built)
+            for raw_path, l1_path in built:
+                managed_l1[raw_path] = l1_path
 
+        for raw_path in deleted_raw:
+            if l1_path := state.managed_l1.get(raw_path):
+                self._vault.delete_note(l1_path)
+            managed_l1.pop(raw_path, None)
+
+        processed_raw = tuple(sorted(set(changed) | set(deleted_raw)))
         l1_paths = self._vault.list_files("memory/l1", suffixes=(".md",))
+        if not l1_paths:
+            self._write_state(digests, managed_l1, list(state.managed_l2))
+            git_committed = await asyncio.to_thread(self._vault.git_snapshot, "chore(memory): daily consolidation")
+            return ConsolidationReport(
+                processed_raw=processed_raw,
+                updated_l1=updated_l1,
+                git_committed=git_committed,
+            )
+
         l1_blocks: list[str] = []
         for rel_path in l1_paths:
             content = self._vault.read_note(rel_path)
@@ -218,34 +324,41 @@ class DailyConsolidation:
         l2_result = await l2_agent.run(stage2_prompt)
         _check_finish_reason(l2_result)
 
-        parsed = _parse_multi_file(l2_result.output)
-        validated: dict[str, str] = {}
-        for raw_path, content in parsed.items():
-            validated[_validated_output_path(raw_path)] = content
-        index_content = validated.get(MEMORY_INDEX_NAME)
-        if index_content is None or not index_content.strip():
-            raise RuntimeError("consolidation output is missing MEMORY.md")
+        parsed = _parse_multi_file(_strip_thoughts(l2_result.output))
+        index_content, validated = _revalidate_output(parsed)
+        new_l2 = sorted(validated)
+        new_l2_lower = {path.lower() for path in new_l2}
+        stale_l2 = sorted({path for path in state.managed_l2 if path.lower() not in new_l2_lower})
 
-        existing_l2 = {path.as_posix() for path in self._vault.list_files("memory/l2", suffixes=(".md",))}
-        new_l2 = sorted(path for path in validated if path != MEMORY_INDEX_NAME)
-        for rel_path in new_l2:
-            self._vault.write_note(rel_path, validated[rel_path])
-        for stale in sorted(existing_l2 - set(new_l2)):
-            self._vault.delete_note(stale)
+        targets = list(dict.fromkeys([MEMORY_INDEX_NAME, *new_l2, *stale_l2, _STATE_PATH]))
+        for rel_path in targets:
+            resolved = self._vault._resolve(rel_path)
+            if resolved.is_symlink():
+                raise ValueError("symbolic links are not allowed in the vault")
+        backups: dict[str, str | None] = {}
+        for rel_path in targets:
+            resolved = self._vault._resolve(rel_path)
+            backups[rel_path] = self._vault.read_note(rel_path) if resolved.exists() else None
 
-        existing_index = self._vault.read_memory_index()
+        existing_index = backups[MEMORY_INDEX_NAME] or ""
         index_updated = existing_index != index_content
-        if index_updated:
-            self._vault.write_memory_index(index_content)
-        self._vault.write_note(
-            _STATE_PATH,
-            json.dumps(digests, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        )
-        committed = self._vault.git_snapshot("chore(memory): daily consolidation") or committed
+        try:
+            for rel_path in new_l2:
+                self._vault.write_note(rel_path, validated[rel_path])
+            for rel_path in stale_l2:
+                self._vault.delete_note(rel_path)
+            if index_updated:
+                self._vault.write_memory_index(index_content)
+            self._write_state(digests, managed_l1, new_l2)
+        except BaseException:
+            self._restore(backups)
+            raise
+
+        git_committed = await asyncio.to_thread(self._vault.git_snapshot, "chore(memory): daily consolidation")
         return ConsolidationReport(
-            processed_raw=tuple(changed),
+            processed_raw=processed_raw,
             updated_l1=updated_l1,
             updated_l2=tuple(new_l2),
             index_updated=index_updated,
-            git_committed=committed,
+            git_committed=git_committed,
         )

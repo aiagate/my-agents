@@ -114,7 +114,11 @@ def create_app(
     provider_model = chat_model(app_settings) if llm is None else None
     chat_llm = llm or provider_model
     bash = create_bash_sandbox(app_settings) if bash_sandbox is None else bash_sandbox
-    vault = Vault(app_settings.obsidian_vault_path, profile_dir=app_settings.agent_profile_dir)
+    vault = Vault(
+        app_settings.obsidian_vault_path,
+        profile_dir=app_settings.agent_profile_dir,
+        snapshot_git_dir=app_settings.db_path.parent / "vault_snapshots.git",
+    )
 
     def consolidation_model(explicit: Model | None, configured_name: str) -> Model | None:
         if explicit is not None:

@@ -69,6 +69,40 @@ def test_container_rejects_symlink_vault(
     argv = sandbox._build_exec_argv("true", "c")
 
     assert _mounts(argv) == [f"{workspace.resolve()}:/workspace:rw"]
+    assert sandbox.agent_vault_path is None
+
+
+@pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
+def test_container_expands_tilde_vault_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
+) -> None:
+    home = tmp_path / "home"
+    vault = home / "vault"
+    vault.mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    sandbox = runtime(workspace, vault_path=Path("~/vault"))
+
+    argv = sandbox._build_exec_argv("true", "c")
+
+    assert sandbox.agent_vault_path == Path("/vault")
+    assert _mounts(argv) == [
+        f"{workspace.resolve()}:/workspace:rw",
+        f"{vault.resolve()}:/vault:rw",
+    ]
+
+
+@pytest.mark.parametrize("runtime", [DockerGVisorSandbox, AppleContainerSandbox])
+def test_container_agent_vault_path_is_none_when_vault_not_mounted(
+    tmp_path: Path, runtime: type[DockerGVisorSandbox | AppleContainerSandbox]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sandbox = runtime(workspace, vault_path=tmp_path / "missing-vault")
+
+    assert sandbox.agent_vault_path is None
+    assert _mounts(sandbox._build_exec_argv("true", "c")) == [f"{workspace.resolve()}:/workspace:rw"]
 
 
 @requires_container

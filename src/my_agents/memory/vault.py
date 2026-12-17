@@ -1,12 +1,13 @@
 """Plain Markdown vault with safe relative I/O and deterministic conversation logging."""
 
 import json
+import logging
 import os
 import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,18 @@ _PROMPT_TITLES = {
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _GIT_TIMEOUT_SEC = 30.0
+_GIT_CONFIG_ARGS = (
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "user.name=my-agents",
+    "-c",
+    "user.email=my-agents@local",
+)
+
+_LOG = logging.getLogger(__name__)
 
 __all__ = [
     "MEMORY_INDEX_NAME",
@@ -99,11 +112,18 @@ def _tool_call_lines(tool_calls: Any) -> list[str]:
 class Vault:
     """A directory of Markdown notes, addressed by vault-relative paths."""
 
-    def __init__(self, root: Path | str, *, profile_dir: str = "agents/default") -> None:
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        profile_dir: str = "agents/default",
+        snapshot_git_dir: Path | None = None,
+    ) -> None:
         # Keep the configured path as-is so ``root`` stays comparable; all
         # containment checks work on resolved paths.
         self._root = Path(root).expanduser()
         self._profile_dir = profile_dir.strip()
+        self._snapshot_git_dir = Path(snapshot_git_dir).expanduser() if snapshot_git_dir is not None else None
 
     @property
     def root(self) -> Path:
@@ -160,7 +180,14 @@ class Vault:
         path = self._resolve(rel_path)
         if path == self._root:
             raise ValueError("note path must not be the vault root")
-        self._require_regular_file(path)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("symbolic links are not allowed in the vault")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path.name} is not a regular file")
         path.unlink(missing_ok=True)
 
     def list_files(self, subdir: str = "", *, suffixes: tuple[str, ...] = (".md",)) -> list[Path]:
@@ -184,6 +211,7 @@ class Vault:
         entries: Sequence[Mapping[str, Any]],
         *,
         when: datetime | None = None,
+        turn_id: str | None = None,
     ) -> Path | None:
         """Deterministically append the turn's human-readable events to today's L0 log."""
         timestamp = when or datetime.now()
@@ -202,64 +230,100 @@ class Vault:
                 call_lines = _tool_call_lines(entry.get("tool_calls"))
                 if not text.strip() and not call_lines:
                     continue
-                body: list[str] = []
+                lines_body: list[str] = []
                 if text.strip():
-                    body.append(text.rstrip())
+                    lines_body.append(text.rstrip())
                 if call_lines:
-                    body.extend(call_lines)
-                sections.append(f"## [{timestamp:%H:%M:%S}] Assistant\n\n" + "\n".join(body) + "\n")
+                    lines_body.extend(call_lines)
+                sections.append(f"## [{timestamp:%H:%M:%S}] Assistant\n\n" + "\n".join(lines_body) + "\n")
             # Tool results (including huge execute_bash stdout) are deliberately omitted from L0.
         if not sections:
             return None
         rel_path = Path("raw") / "conversations" / f"{timestamp:%Y-%m-%d}.md"
+        marker = f"<!-- turn:{turn_id} -->" if turn_id else None
+        if marker is not None:
+            yesterday = timestamp - timedelta(days=1)
+            for candidate in (
+                rel_path,
+                Path("raw") / "conversations" / f"{yesterday:%Y-%m-%d}.md",
+            ):
+                candidate_path = self._resolve(candidate)
+                if candidate_path.exists() and marker in self._read_file(candidate_path):
+                    return None
         path = self._resolve(rel_path)
-        existing = ""
-        if path.exists() or path.is_symlink():
+        block_body = "\n\n".join(sections)
+        block = f"{marker}\n\n{block_body}" if marker is not None else block_body
+        if path.exists():
             existing = self._read_file(path)
-        if not existing:
-            separator = ""
-        elif existing.endswith("\n\n"):
-            separator = ""
-        elif existing.endswith("\n"):
-            separator = "\n"
+            if not existing:
+                separator = ""
+            elif existing.endswith("\n\n"):
+                separator = ""
+            elif existing.endswith("\n"):
+                separator = "\n"
+            else:
+                separator = "\n\n"
         else:
-            separator = "\n\n"
-        return self._atomic_write(path, existing + separator + "\n\n".join(sections))
+            separator = ""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (separator + block).encode("utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW, 0o644)
+        try:
+            offset = 0
+            while offset < len(data):
+                written = os.write(fd, data[offset:])
+                if written <= 0:
+                    raise OSError(f"short write while appending {path.name}")
+                offset += written
+        finally:
+            os.close(fd)
+        return path
 
     def git_snapshot(self, message: str) -> bool:
-        """Commit all Vault changes when the Vault is a Git repository."""
-        if not (self._root / ".git").exists():
+        """Commit all Vault changes into the isolated host snapshot repository."""
+        git_dir = self._snapshot_git_dir
+        if git_dir is None:
             return False
         try:
-            added = self._git(["add", "-A"])
-            if added is None or added.returncode != 0:
+            if not (git_dir / "HEAD").exists():
+                git_dir.parent.mkdir(parents=True, exist_ok=True)
+                initialized = self._git(git_dir, ["init", "--bare", str(git_dir)], work_tree=False, cwd=git_dir.parent)
+                if initialized.returncode != 0:
+                    return False
+            added = self._git(git_dir, ["add", "-A"])
+            if added.returncode != 0:
                 return False
-            staged = self._git(["diff", "--cached", "--quiet"])
-            if staged is None:
-                return False
-            if staged.returncode == 0:
-                return False
+            staged = self._git(git_dir, ["diff", "--cached", "--quiet"])
             if staged.returncode != 1:
                 return False
-            committed = self._git(
-                ["-c", "user.name=my-agents", "-c", "user.email=my-agents@local", "commit", "-m", message]
-            )
-        except (OSError, subprocess.SubprocessError):
+            committed = self._git(git_dir, ["commit", "-m", message])
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOG.warning("vault git snapshot failed: %s", exc)
             return False
-        return committed is not None and committed.returncode == 0
+        return committed.returncode == 0
 
-    def _git(self, args: list[str]) -> subprocess.CompletedProcess[str] | None:
-        try:
-            return subprocess.run(
-                ["git", *args],
-                cwd=self._root,
-                capture_output=True,
-                text=True,
-                timeout=_GIT_TIMEOUT_SEC,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
+    def _git(
+        self,
+        git_dir: Path,
+        args: list[str],
+        *,
+        work_tree: bool = True,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        argv = ["git", *_GIT_CONFIG_ARGS]
+        if work_tree:
+            argv.extend([f"--git-dir={git_dir}", f"--work-tree={self._root}"])
+        argv.extend(args)
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        return subprocess.run(
+            argv,
+            cwd=cwd or self._root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_GIT_TIMEOUT_SEC,
+            check=False,
+            env=env,
+        )
 
     def _resolved_root(self) -> Path:
         return self._root.resolve()

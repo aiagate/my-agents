@@ -875,14 +875,72 @@ async def test_turn_completion_appends_raw_conversation(tmp_path: Path, bus: Eve
     vault = Vault(tmp_path / "vault")
     session = _session(tmp_path, bus, llm, vault=vault)
 
-    assert await session.run_turn("hello raw log") == "done"
+    assert await session.run_turn("hello raw log", turn_id="turn-raw") == "done"
 
     log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
     text = log_path.read_text(encoding="utf-8")
+    assert "<!-- turn:turn-raw -->" in text
     assert "hello raw log" in text
     assert "[tool_call] execute_bash(" in text
     assert "done" in text
     assert "bash-ok" not in text
+
+
+@pytest.mark.anyio
+async def test_crash_recovery_final_reply_appends_l0_once(tmp_path: Path, bus: EventBus) -> None:
+    vault = Vault(tmp_path / "vault")
+    model = ScriptedModel([])
+    history = HistoryStore(tmp_path / "context.json")
+    history.save(
+        [
+            {"role": "user", "content": "send report"},
+            {"role": "assistant", "content": "delivered"},
+        ]
+    )
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox(), Vault(tmp_path / "vault")),
+        model,
+        history,
+        bus=bus,
+        vault=vault,
+    )
+    event = UserMessageEvent(text="send report")
+    bus.checkpoint(event.event_id).save(offset=0, started=True)
+
+    assert await session.run_turn("send report", event=event) == "delivered"
+    assert not model.calls
+    log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
+    text = log_path.read_text(encoding="utf-8")
+    assert f"<!-- turn:{event.event_id} -->" in text
+    assert "send report" in text and "delivered" in text
+
+    bus.checkpoint(event.event_id).save(offset=0, started=True)
+    assert await session.run_turn("send report", event=event) == "delivered"
+    assert log_path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.anyio
+async def test_cancelled_turn_appends_committed_entries_to_l0(tmp_path: Path, bus: EventBus) -> None:
+    gate = ApprovalGate()
+    vault = Vault(tmp_path / "vault")
+    session = _session(tmp_path, bus, ScriptedModel([_approval_batch()]), gate=gate, vault=vault)
+    recorded = asyncio.Event()
+    task = asyncio.create_task(
+        session.run_turn("cancel me", turn_id="cancel-turn", on_message=lambda _: recorded.set())
+    )
+    async with asyncio.timeout(3):
+        await recorded.wait()
+        while not gate.pending_requests():
+            await asyncio.sleep(0)
+        assert await session.stop_turn("cancel-turn")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
+    text = log_path.read_text(encoding="utf-8")
+    assert "<!-- turn:cancel-turn -->" in text
+    assert "cancel me" in text
+    assert "[tool_call] request_approval(" in text
 
 
 @pytest.mark.anyio

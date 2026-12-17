@@ -73,6 +73,13 @@ class ConversationSnapshot:
     approvals: tuple[ApprovalRequest, ...]
 
 
+@dataclass(slots=True)
+class _TurnLog:
+    entries: list[dict[str, Any]]
+    persisted: bool = False
+    committed: bool = False
+
+
 class ForegroundSession:
     def __init__(
         self,
@@ -90,9 +97,8 @@ class ForegroundSession:
     ):
         self.harness, self.history = harness, history
         self.bus = bus
-        self._on_turn_log = (
-            on_turn_log if on_turn_log is not None else (vault.append_raw_conversation if vault is not None else None)
-        )
+        self._vault = vault
+        self._on_turn_log = on_turn_log
         self.workers = worker_manager
         self._owner: recovery.Checkpoint | None = None
         self.can_dispatch = worker_manager is not None
@@ -224,10 +230,11 @@ class ForegroundSession:
         self._heartbeat_hidden = heartbeat
         result: str | None = None
         turn_status = "ok"
+        turn_log = _TurnLog([user_message], committed=not heartbeat)
         try:
             self._owner = self.bus.checkpoint(turn_id) if self.bus else None
             with self._owner.activate() if self._owner else nullcontext():
-                result = await self._execute_turn(user_message, on_message, on_delta, event)
+                result = await self._execute_turn(user_message, on_message, on_delta, event, turn_log)
             if self.bus and not event:
                 await self.bus.mark_processed(turn_id)
             return result
@@ -245,6 +252,8 @@ class ForegroundSession:
                 await self.bus.mark_failed(turn_id)
             raise
         finally:
+            if turn_log.persisted and (not heartbeat or turn_log.committed) and turn_log.entries:
+                self._append_turn_log(turn_log.entries, turn_id)
             heartbeat_revealed = not self._heartbeat_hidden
             self._heartbeat_hidden = False
             self._owner = None
@@ -268,19 +277,37 @@ class ForegroundSession:
                 event_type=event_type,
             )
 
+    def _append_turn_log(self, entries: Sequence[Mapping[str, Any]], turn_id: str) -> None:
+        try:
+            if self._on_turn_log is not None:
+                self._on_turn_log(list(entries))
+            elif self._vault is not None:
+                self._vault.append_raw_conversation(list(entries), turn_id=turn_id)
+        except Exception as exc:
+            _LOG.warning("failed to append raw conversation log: %s", exc)
+
+    @staticmethod
+    def _recovered_turn_entries(history: list[dict[str, Any]], offset: Any) -> list[dict[str, Any]]:
+        if isinstance(offset, int) and 0 <= offset < len(history):
+            return list(history[offset:])
+        for index in range(len(history) - 1, -1, -1):
+            if history[index].get("role") == "user":
+                return list(history[index:])
+        return []
+
     async def _execute_turn(
         self,
         user_message: dict[str, Any],
         on_message: MessageListener | None,
         on_delta: Callable[[str], None] | None,
         event: Event | None,
+        turn_log: _TurnLog,
     ) -> str:
         heartbeat = isinstance(event, HeartbeatEvent)
         proactive = user_message.get("name") in {"agent_event", "worker_failure"}
         system_prompt = self.harness.instructions(foreground=True, can_dispatch=self.can_dispatch)
         turn_notes: list[str] = []
-        turn_entries: list[dict[str, Any]] = []
-        turn_entries.append(user_message)
+        turn_entries = turn_log.entries
         if note := event_instructions(
             proactive=proactive,
             scheduled=isinstance(event, ScheduledTaskEvent),
@@ -304,6 +331,11 @@ class ForegroundSession:
             if started:
                 self.history.interrupt(None)
                 history = self.history.load()
+                turn_log.persisted = True
+                turn_log.committed = True
+                recovered = self._recovered_turn_entries(history, state.get("offset"))
+                if recovered:
+                    turn_entries[:] = recovered
             if state.get("stopped") or state.get("denied"):
                 return ""
             if history and history[-1]["role"] == "assistant" and not history[-1].get("tool_calls") and started:
@@ -333,14 +365,7 @@ class ForegroundSession:
         # A quiet heartbeat must leave no chat history behind. Keep its trigger and
         # transcript in memory and commit them only once the model acts or reports.
         committed = not heartbeat or started
-
-        def finish(value: str) -> str:
-            if self._on_turn_log is not None and turn_entries and (not heartbeat or committed):
-                try:
-                    self._on_turn_log(list(turn_entries))
-                except Exception as exc:
-                    _LOG.warning("failed to append raw conversation log: %s", exc)
-            return value
+        turn_log.committed = committed
 
         if heartbeat and committed:
             self._reveal_heartbeat()
@@ -355,6 +380,7 @@ class ForegroundSession:
                 if owner:
                     owner.save(offset=len(history))
                 history = self.history.append(user_message)
+                turn_log.persisted = True
                 if owner:
                     owner.save(started=True)
         if turn_context := "\n".join(turn_notes):
@@ -390,9 +416,11 @@ class ForegroundSession:
             if pending_user is not None:
                 self.history.append(pending_user)
                 history.append(pending_user)
+                turn_log.persisted = True
             if owner:
                 owner.save(started=True)
             committed = True
+            turn_log.committed = True
             self._reveal_heartbeat()
 
         def record(message):
@@ -476,10 +504,10 @@ class ForegroundSession:
                 )
             if heartbeat:
                 if not committed:
-                    return finish("")
+                    return ""
                 if not result.output.strip() or result.output.strip() == HEARTBEAT_SILENT:
-                    return finish("")
-            return finish(result.output)
+                    return ""
+            return result.output
         finally:
             if pending and committed:
                 self.history.interrupt(list(pending))
