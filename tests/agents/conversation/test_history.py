@@ -88,3 +88,23 @@ def test_model_history_prefixes_list_content_and_ignores_invalid_timestamp() -> 
     assert without_timestamp[0].parts[0].content == "plain"
     invalid = model_history([{"role": "user", "content": "plain", "timestamp": 123}])
     assert invalid[0].parts[0].content == "plain"
+
+
+@pytest.mark.parametrize(
+    "leading_text",
+    ["[{timestamp}]", "[{timestamp}]\nhello"],
+)
+def test_model_history_does_not_double_prefix_list_content(leading_text: str) -> None:
+    timestamp = "2025-01-02T03:04:05+09:00"
+    first_text = leading_text.format(timestamp=timestamp)
+    content = [
+        {"type": "text", "text": first_text},
+        {"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}},
+    ]
+    messages = [{"role": "user", "content": content, "timestamp": timestamp}]
+
+    loaded = model_history(messages)
+
+    parts = loaded[0].parts[0].content
+    assert parts[0] == first_text
+    assert len(parts) == 2

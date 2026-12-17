@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import tempfile
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,45 @@ def test_list_files_filters_suffixes_and_skips_symlinks(vault: Vault, tmp_path: 
         "raw/sub/c.csv",
     ]
     assert vault.list_files("missing") == []
+
+
+def test_list_files_skips_dot_files_and_turn_id_ignores_stale_staging_files(vault: Vault) -> None:
+    conversations = vault.root / "raw" / "conversations"
+    conversations.mkdir(parents=True)
+    (conversations / ".tmp-stale.md").write_text(
+        "<!-- turn:turn-1 at:2025-01-02T03:04:05+00:00 -->\nstale",
+        encoding="utf-8",
+    )
+    (conversations / ".hidden.md").write_text("hidden", encoding="utf-8")
+    vault.write_note("raw/.hidden.txt", "hidden")
+    vault.write_note("raw/visible.md", "visible")
+
+    assert [path.as_posix() for path in vault.list_files("raw", suffixes=(".md", ".txt"))] == ["raw/visible.md"]
+    assert [path.as_posix() for path in vault.list_files("raw/conversations")] == []
+
+    path = vault.append_raw_conversation(
+        [{"role": "user", "content": "こんにちは"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+        turn_id="turn-1",
+    )
+
+    assert path == conversations / "2025-01-02.md"
+    assert "こんにちは" in path.read_text(encoding="utf-8")
+
+
+def test_stage_uses_tmp_suffix(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    suffixes: list[str | None] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        suffixes.append(kwargs.get("suffix"))
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr("my_agents.memory.vault.tempfile.mkstemp", spy)
+
+    vault.write_note("raw/note.md", "content")
+
+    assert suffixes == [".tmp"]
 
 
 def test_path_traversal_absolute_and_symlinks_are_rejected(vault: Vault, tmp_path: Path) -> None:
@@ -426,3 +466,86 @@ def test_git_snapshot_rejects_snapshot_dir_overlapping_vault(tmp_vault: Path, tm
     assert not (tmp_vault / ".git").exists()
     if nested:
         assert not snapshot_dir.exists()
+
+
+def test_append_raw_conversation_preserves_yaml_types_and_values(vault: Vault) -> None:
+    path = vault.root / "raw" / "conversations" / "2025-01-02.md"
+    path.parent.mkdir(parents=True)
+    initial = "---\n" + yaml.safe_dump(
+        {
+            "type": "conversation_log",
+            "date": "2025-01-02",
+            "tags": [],
+            "code": "001",
+            "note": "a: b\r\nline",
+        },
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    path.write_text(initial + "---\n# existing\n", encoding="utf-8")
+
+    vault.append_raw_conversation(
+        [{"role": "user", "content": "hi"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+    )
+
+    metadata, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
+    assert metadata["tags"] == []
+    assert metadata["code"] == "001"
+    assert metadata["note"] == "a: b\r\nline"
+    assert metadata["generated"]["by"] == "my-agents:l0"
+    assert body.startswith("# existing\n")
+    assert "## User\n\nhi" in body
+
+
+def test_append_raw_conversation_treats_invalid_date_frontmatter_as_body(vault: Vault) -> None:
+    path = vault.root / "raw" / "conversations" / "2025-01-02.md"
+    path.parent.mkdir(parents=True)
+    original = "---\ntype: conversation_log\ndate: 2026-02-30\n---\n# existing\n"
+    path.write_text(original, encoding="utf-8")
+
+    vault.append_raw_conversation(
+        [{"role": "user", "content": "hi"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+    )
+
+    text = path.read_text(encoding="utf-8")
+    metadata, body = _parse_frontmatter(text)
+    assert metadata["type"] == "conversation_log"
+    assert _yaml_text(metadata["date"]) == "2025-01-02"
+    assert original in body
+    assert "## User\n\nhi" in body
+
+
+def test_append_raw_conversation_treats_non_mapping_frontmatter_as_body(vault: Vault) -> None:
+    path = vault.root / "raw" / "conversations" / "2025-01-02.md"
+    path.parent.mkdir(parents=True)
+    original = "---\n# 決定\n申請済み\n---\n# existing\n"
+    path.write_text(original, encoding="utf-8")
+
+    vault.append_raw_conversation(
+        [{"role": "user", "content": "hi"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+    )
+
+    metadata, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
+    assert metadata["type"] == "conversation_log"
+    assert original in body
+    assert "## User\n\nhi" in body
+
+
+def test_append_raw_conversation_ignores_incomplete_turn_comment(vault: Vault) -> None:
+    path = vault.root / "raw" / "conversations" / "2025-01-02.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("<!-- turn:turn-1 example\nold\n", encoding="utf-8")
+
+    result = vault.append_raw_conversation(
+        [{"role": "user", "content": "hi"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+        turn_id="turn-1",
+    )
+
+    assert result == path
+    text = path.read_text(encoding="utf-8")
+    assert "## User\n\nhi" in text
+    assert text.count("<!-- turn:turn-1 at:") == 1

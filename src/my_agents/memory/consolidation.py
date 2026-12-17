@@ -6,16 +6,18 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
-from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault, render_frontmatter
+from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault, _split_frontmatter, render_frontmatter
 
 _STATE_PATH = "memory/.consolidation_state.json"
 _RAW_SUFFIXES = (".md", ".txt", ".csv")
@@ -100,13 +102,15 @@ def _strip_frontmatter(text: str) -> str:
     stripped = text.lstrip()
     if stripped.startswith("\ufeff"):
         stripped = stripped[1:]
-    lines = stripped.splitlines(keepends=True)
-    if not lines or lines[0].strip() != "---":
+    parsed = _split_frontmatter(stripped)
+    if parsed is None:
         return text
-    for index in range(1, len(lines)):
-        if lines[index].strip() == "---":
-            return "".join(lines[index + 1 :]).lstrip("\r\n")
-    return text
+    _, body = parsed
+    return body.lstrip("\r\n")
+
+
+def _sources(rel_paths: Sequence[str]) -> list[dict[str, str]]:
+    return [{"resource": f"/{quote(rel_path, safe='/')}"} for rel_path in rel_paths]
 
 
 def _note(fields: dict[str, Any], body: str) -> str:
@@ -368,7 +372,7 @@ class DailyConsolidation:
                     {
                         "type": "memory_l1",
                         "generated": {"by": "my-agents:consolidation", "at": generated_at},
-                        "sources": [raw_path],
+                        "sources": _sources([raw_path]),
                     },
                     content,
                 )
@@ -444,12 +448,13 @@ class DailyConsolidation:
         new_l2_set = set(new_l2)
         stale_l2 = sorted({path for path in state.managed_l2 if path not in new_l2_set})
         l1_sources = [path.as_posix() for path in l1_paths]
+        new_l2_sources = _sources(new_l2)
         l2_notes = {
             rel_path: _note(
                 {
                     "type": "memory_l2",
                     "generated": {"by": "my-agents:consolidation", "at": generated_at},
-                    "sources": l1_sources,
+                    "sources": _sources(l1_sources),
                 },
                 validated[rel_path],
             )
@@ -459,7 +464,7 @@ class DailyConsolidation:
             {
                 "type": "memory_index",
                 "generated": {"by": "my-agents:consolidation", "at": generated_at},
-                "sources": new_l2,
+                "sources": new_l2_sources,
             },
             index_content,
         )
@@ -476,7 +481,16 @@ class DailyConsolidation:
             backups[rel_path] = self._vault.read_note(rel_path) if resolved.exists() else None
 
         existing_index = backups[MEMORY_INDEX_NAME] or ""
-        index_updated = _strip_frontmatter(existing_index) != index_content
+        parsed_existing_index = _split_frontmatter(existing_index)
+        if parsed_existing_index is None:
+            index_updated = True
+        else:
+            existing_index_meta, _ = parsed_existing_index
+            index_updated = (
+                _strip_frontmatter(existing_index) != index_content
+                or existing_index_meta.get("type") != "memory_index"
+                or existing_index_meta.get("sources") != new_l2_sources
+            )
         try:
             for rel_path in new_l1_keys:
                 self._vault.write_note(rel_path, new_l1[rel_path])

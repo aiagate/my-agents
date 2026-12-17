@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -66,51 +67,21 @@ def prompt_note_names(*, foreground: bool) -> tuple[str, ...]:
     return _FOREGROUND_NOTES if foreground else _WORKER_NOTES
 
 
-def _yaml_value(value: Any) -> str:
-    text = str(value)
-    if (
-        text
-        and text == text.strip()
-        and not text.startswith(
-            ("-", "?", ":", ",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`")
-        )
-        and ": " not in text
-        and " #" not in text
-        and "\n" not in text
-        and "\t" not in text
-    ):
-        return text
-    return json.dumps(text, ensure_ascii=False)
-
-
 def render_frontmatter(fields: Mapping[str, Any]) -> str:
-    lines = ["---"]
-    for key, value in fields.items():
-        if isinstance(value, Mapping):
-            lines.append(f"{key}:")
-            for child_key, child_value in value.items():
-                lines.append(f"  {child_key}: {_yaml_value(child_value)}")
-        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            lines.append(f"{key}:")
-            for item in value:
-                lines.append(f"  - {_yaml_value(item)}")
-        else:
-            lines.append(f"{key}: {_yaml_value(value)}")
-    lines.append("---")
-    return "\n".join(lines) + "\n"
+    return "---\n" + yaml.safe_dump(dict(fields), sort_keys=False, allow_unicode=True) + "---\n"
 
 
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str] | None:
     lines = text.splitlines(keepends=True)
-    if not lines or lines[0].rstrip("\r\n") != "---":
+    if not lines or lines[0].strip() != "---":
         return None
     for index in range(1, len(lines)):
-        if lines[index].rstrip("\r\n") == "---":
+        if lines[index].strip() == "---":
             try:
                 loaded = yaml.safe_load("".join(lines[1:index]))
-            except yaml.YAMLError:
+            except (yaml.YAMLError, ValueError):
                 return None
-            if not isinstance(loaded, dict):
+            if not isinstance(loaded, dict) or not all(isinstance(key, str) for key in loaded):
                 return None
             return loaded, "".join(lines[index + 1 :])
     return None
@@ -254,7 +225,7 @@ class Vault:
             files.extend(
                 current / name
                 for name in filenames
-                if name.endswith(suffixes) and not current.joinpath(name).is_symlink()
+                if name.endswith(suffixes) and not name.startswith(".") and not current.joinpath(name).is_symlink()
             )
         return sorted((path.relative_to(self._root) for path in files), key=lambda path: path.as_posix())
 
@@ -295,11 +266,10 @@ class Vault:
         if not sections:
             return None
         rel_path = Path("raw") / "conversations" / f"{timestamp:%Y-%m-%d}.md"
-        marker_tokens = (f"<!-- turn:{turn_id} ", f"<!-- turn:{turn_id} -->") if turn_id else ()
-        if marker_tokens:
+        if turn_id:
+            marker_pattern = re.compile(rf"<!-- turn:{re.escape(turn_id)}(?:\s+at:[^>\n]+)? -->")
             for candidate in self.list_files("raw/conversations", suffixes=(".md",)):
-                content = self._read_file(self._resolve(candidate))
-                if any(token in content for token in marker_tokens):
+                if marker_pattern.search(self._read_file(self._resolve(candidate))):
                     return None
         turn_at = next(
             (value for entry in entries if isinstance((value := entry.get("timestamp")), str) and value),
@@ -470,7 +440,7 @@ class Vault:
 
     def _stage(self, path: Path, content: str) -> str:
         try:
-            fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".md")
+            fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".tmp")
         except OSError as exc:
             raise OSError(f"cannot stage {path.name}: {exc}") from exc
         try:

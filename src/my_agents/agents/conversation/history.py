@@ -38,7 +38,11 @@ def _prefix_timestamp(entry: core.UserMessage, timestamp: str) -> core.UserMessa
             return entry.model_copy(update={"content": entry.content})
         return entry.model_copy(update={"content": prefix + entry.content})
     if isinstance(entry.content, list):
-        return entry.model_copy(update={"content": [core.TextPart(text=f"[{timestamp}]"), *entry.content]})
+        prefix = f"[{timestamp}]"
+        first = entry.content[0] if entry.content else None
+        if isinstance(first, core.TextPart) and (first.text == prefix or first.text.startswith(f"{prefix}\n")):
+            return entry.model_copy(update={"content": entry.content})
+        return entry.model_copy(update={"content": [core.TextPart(text=prefix), *entry.content]})
     return entry
 
 

@@ -107,17 +107,17 @@ def test_staged_l0_l1_l2_and_end_delimited_parser(vault: Vault) -> None:
     assert l1_meta["type"] == "memory_l1"
     assert l1_meta["generated"]["by"] == "my-agents:consolidation"
     assert datetime.fromisoformat(_yaml_text(l1_meta["generated"]["at"])).tzinfo is not None
-    assert l1_meta["sources"] == ["raw/conversations/2025-01-01.md"]
+    assert l1_meta["sources"] == [{"resource": "/raw/conversations/2025-01-01.md"}]
     l2_meta, l2_body = _okf(vault.read_note("memory/l2/topic.md"))
     assert l2_body == "本文トピック"
     assert l2_meta["type"] == "memory_l2"
     assert l2_meta["generated"]["by"] == "my-agents:consolidation"
-    assert l2_meta["sources"] == ["memory/l1/conversations/2025-01-01.md.md"]
+    assert l2_meta["sources"] == [{"resource": "/memory/l1/conversations/2025-01-01.md.md"}]
     index_meta, index_body = _okf(vault.read_memory_index())
     assert index_body == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
     assert index_meta["type"] == "memory_index"
     assert index_meta["generated"]["by"] == "my-agents:consolidation"
-    assert index_meta["sources"] == ["memory/l2/topic.md"]
+    assert index_meta["sources"] == [{"resource": "/memory/l2/topic.md"}]
     assert l1_instructions[0].instructions is not None
     assert l2_instructions[0].instructions is not None
     assert "日本語" in l1_instructions[0].instructions
@@ -841,9 +841,9 @@ def test_llm_supplied_frontmatter_is_replaced_with_single_canonical_okf_block(va
 
     assert report.updated_l1 == ("memory/l1/note.md.md",)
     expected = {
-        "memory/l1/note.md.md": ("memory_l1", "# L1\n本文", ["raw/note.md"]),
-        "memory/l2/topic.md": ("memory_l2", "本文トピック", ["memory/l1/note.md.md"]),
-        "MEMORY.md": ("memory_index", "# 記憶\n\n- `memory/l2/topic.md`", ["memory/l2/topic.md"]),
+        "memory/l1/note.md.md": ("memory_l1", "# L1\n本文", [{"resource": "/raw/note.md"}]),
+        "memory/l2/topic.md": ("memory_l2", "本文トピック", [{"resource": "/memory/l1/note.md.md"}]),
+        "MEMORY.md": ("memory_index", "# 記憶\n\n- `memory/l2/topic.md`", [{"resource": "/memory/l2/topic.md"}]),
     }
     for path, (note_type, body, sources) in expected.items():
         text = vault.read_note(path)
@@ -877,3 +877,90 @@ def test_stage2_index_updated_ignores_generated_at_only_difference(
     assert report.updated_l1 == ("memory/l1/note.md.md",)
     assert report.index_updated is False
     assert vault.read_memory_index() == before_index
+
+
+def test_okf_sources_encode_reserved_characters_in_resource_paths(vault: Vault) -> None:
+    _write(vault, "raw/note file #1.md", "v1\n")
+    output = _output(
+        ("MEMORY.md", "- `memory/l2/topic file%1.md`"),
+        ("memory/l2/topic file%1.md", "body"),
+    )
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output)).run())
+
+    assert report.updated_l1 == ("memory/l1/note file #1.md.md",)
+    l1_meta, _ = _okf(vault.read_note("memory/l1/note file #1.md.md"))
+    assert l1_meta["sources"] == [{"resource": "/raw/note%20file%20%231.md"}]
+    l2_meta, _ = _okf(vault.read_note("memory/l2/topic file%1.md"))
+    assert l2_meta["sources"] == [{"resource": "/memory/l1/note%20file%20%231.md.md"}]
+    index_meta, _ = _okf(vault.read_memory_index())
+    assert index_meta["sources"] == [{"resource": "/memory/l2/topic%20file%251.md"}]
+
+
+def test_model_output_horizontal_rule_is_not_stripped_as_frontmatter(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    l1_body = "---\n# 決定\n申請済み\n---\n後半"
+    l2_body = "---\n# 見出し\n申請済み\n---\n後半"
+    output = _output(
+        ("MEMORY.md", l2_body + "\n\n- `memory/l2/topic.md`"),
+        ("memory/l2/topic.md", l2_body),
+    )
+
+    asyncio.run(DailyConsolidation(vault, l1_model=_model(l1_body), l2_model=_model(output)).run())
+
+    assert _body(vault.read_note("memory/l1/note.md.md")) == l1_body
+    assert _body(vault.read_note("memory/l2/topic.md")) == l2_body
+    assert _body(vault.read_memory_index()) == l2_body + "\n\n- `memory/l2/topic.md`"
+
+
+def test_index_updated_when_l2_list_shrinks_with_identical_body(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    first_output = _output(
+        ("MEMORY.md", "# 記憶\n\n- `memory/l2/topic.md`"),
+        ("memory/l2/topic.md", "topic"),
+        ("memory/l2/extra.md", "extra"),
+    )
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(first_output)).run())
+    first_meta, _ = _okf(vault.read_memory_index())
+    assert first_meta["sources"] == [
+        {"resource": "/memory/l2/extra.md"},
+        {"resource": "/memory/l2/topic.md"},
+    ]
+    _write(vault, "raw/note.md", "v2\n")
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.index_updated is True
+    meta, body = _okf(vault.read_memory_index())
+    assert body == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert meta["sources"] == [{"resource": "/memory/l2/topic.md"}]
+    assert not (vault.root / "memory" / "l2" / "extra.md").exists()
+
+
+def test_index_updated_when_frontmatter_is_missing_but_body_matches(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    index_body = "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    _write(vault, "MEMORY.md", index_body)
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.index_updated is True
+    meta, body = _okf(vault.read_memory_index())
+    assert body == index_body
+    assert meta["type"] == "memory_index"
+    assert meta["sources"] == [{"resource": "/memory/l2/topic.md"}]
+
+
+def test_index_updated_when_type_changes_with_identical_body_and_sources(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+    existing = vault.read_memory_index()
+    _write(vault, "MEMORY.md", existing.replace("type: memory_index\n", "type: memory_l2\n", 1))
+    _write(vault, "raw/note.md", "v2\n")
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.index_updated is True
+    meta, body = _okf(vault.read_memory_index())
+    assert body == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert meta["type"] == "memory_index"
