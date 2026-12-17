@@ -737,19 +737,25 @@ def test_stage2_index_write_failure_keeps_stale_l2_before_rollback(
     assert not (vault.root / "memory" / "l2" / "topic.md").exists()
 
 
-def test_stage2_excludes_l1_files_missing_from_current_state(vault: Vault) -> None:
+def test_stage2_failure_leaves_l1_untouched_and_restorable(vault: Vault) -> None:
     _write(vault, "raw/a.md", "v1\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-A-v1"), l2_model=_model(_L2_OUTPUT)).run())
+    assert vault.read_note("memory/l1/a.md.md") == "L1-A-v1"
+
+    # Mutate raw/a.md, fail in Stage 2, then revert raw/a.md to v1: L1 must stay L1-A-v1.
+    _write(vault, "raw/a.md", "v2-bad\n")
     with pytest.raises(RuntimeError):
         asyncio.run(
             DailyConsolidation(
                 vault,
-                l1_model=_model("L1-A"),
+                l1_model=_model("L1-A-v2-bad"),
                 l2_model=_model("not a valid multi-file output"),
             ).run()
         )
-    assert vault.read_note("memory/l1/a.md.md") == "L1-A"
-    (vault.root / "raw" / "a.md").unlink()
-    _write(vault, "raw/b.md", "v2\n")
+    assert vault.read_note("memory/l1/a.md.md") == "L1-A-v1"
+
+    _write(vault, "raw/a.md", "v1\n")
+    _write(vault, "raw/b.md", "b1\n")
     stage2_prompts: list[str] = []
 
     def respond(messages, info):
@@ -763,8 +769,18 @@ def test_stage2_excludes_l1_files_missing_from_current_state(vault: Vault) -> No
             l2_model=FunctionModel(respond),
         ).run()
     )
-
     assert report.updated_l1 == ("memory/l1/b.md.md",)
-    assert len(stage2_prompts) == 1
-    assert "L1-B" in stage2_prompts[0]
-    assert "L1-A" not in stage2_prompts[0]
+    assert "L1-A-v1" in stage2_prompts[0]
+    assert "L1-A-v2-bad" not in stage2_prompts[0]
+
+    # Delete raw/a.md, fail in Stage 2, then restore raw/a.md: L1-A-v1 must still exist.
+    (vault.root / "raw" / "a.md").unlink()
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            DailyConsolidation(
+                vault,
+                l1_model=_model("unused"),
+                l2_model=_model("not a valid multi-file output"),
+            ).run()
+        )
+    assert vault.read_note("memory/l1/a.md.md") == "L1-A-v1"

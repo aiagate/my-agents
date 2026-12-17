@@ -323,7 +323,7 @@ class DailyConsolidation:
 
         semaphore = asyncio.Semaphore(4)
 
-        async def build_l1(raw_path: str) -> tuple[str, str]:
+        async def build_l1(raw_path: str) -> tuple[str, str, str]:
             async with semaphore:
                 agent = Agent(
                     self._l1_model,
@@ -336,9 +336,9 @@ class DailyConsolidation:
                 if not content:
                     raise _InvalidModelOutput(f"consolidation model returned an empty L1 note for {raw_path!r}")
                 l1_rel = _l1_relative_path(raw_path)
-                self._vault.write_note(l1_rel, content)
-                return raw_path, l1_rel.as_posix()
+                return raw_path, l1_rel.as_posix(), content
 
+        new_l1: dict[str, str] = {}
         updated_l1: tuple[str, ...] = ()
         if changed:
             tasks = [asyncio.create_task(build_l1(raw_path)) for raw_path in changed]
@@ -350,19 +350,36 @@ class DailyConsolidation:
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
-            updated_l1 = tuple(l1_path for _, l1_path in built)
-            for raw_path, l1_path in built:
+            updated_l1 = tuple(l1_path for _, l1_path, _ in built)
+            for raw_path, l1_path, content in built:
                 managed_l1[raw_path] = l1_path
+                new_l1[l1_path] = content
 
+        deleted_l1: list[str] = []
         for raw_path in deleted_raw:
             if l1_path := state.managed_l1.get(raw_path):
-                self._vault.delete_note(l1_path)
+                deleted_l1.append(l1_path)
             managed_l1.pop(raw_path, None)
 
         processed_raw = tuple(sorted(set(changed) | set(deleted_raw)))
         l1_paths = sorted(Path(managed_l1[raw_path]) for raw_path in digests if raw_path in managed_l1)
         if not l1_paths:
-            self._write_state(digests, managed_l1, list(state.managed_l2))
+            targets = list(dict.fromkeys([*deleted_l1, _STATE_PATH]))
+            for rel_path in targets:
+                resolved = self._vault._resolve(rel_path)
+                if resolved.is_symlink():
+                    raise ValueError("symbolic links are not allowed in the vault")
+            backups = {
+                rel_path: self._vault.read_note(rel_path) if self._vault._resolve(rel_path).exists() else None
+                for rel_path in targets
+            }
+            try:
+                self._write_state(digests, managed_l1, list(state.managed_l2))
+                for rel_path in deleted_l1:
+                    self._vault.delete_note(rel_path)
+            except BaseException:
+                self._restore(backups)
+                raise
             git_committed = await asyncio.to_thread(self._vault.git_snapshot, "chore(memory): daily consolidation")
             return ConsolidationReport(
                 processed_raw=processed_raw,
@@ -372,8 +389,9 @@ class DailyConsolidation:
 
         l1_blocks: list[str] = []
         for rel_path in l1_paths:
-            content = self._vault.read_note(rel_path)
-            l1_blocks.append(f"=== FILE: {rel_path.as_posix()} ===\n{content}\n=== END ===")
+            rel_str = rel_path.as_posix()
+            content = new_l1[rel_str] if rel_str in new_l1 else self._vault.read_note(rel_path)
+            l1_blocks.append(f"=== FILE: {rel_str} ===\n{content}\n=== END ===")
         stage2_prompt = "以下の L1 抽出ノートを統合してください。\n\n" + "\n\n".join(l1_blocks)
         l2_agent = Agent(
             self._l2_model,
@@ -388,8 +406,9 @@ class DailyConsolidation:
         new_l2 = sorted(validated)
         new_l2_set = set(new_l2)
         stale_l2 = sorted({path for path in state.managed_l2 if path not in new_l2_set})
+        new_l1_keys = sorted(new_l1)
 
-        targets = list(dict.fromkeys([MEMORY_INDEX_NAME, *new_l2, *stale_l2, _STATE_PATH]))
+        targets = list(dict.fromkeys([MEMORY_INDEX_NAME, *new_l1_keys, *deleted_l1, *new_l2, *stale_l2, _STATE_PATH]))
         for rel_path in targets:
             resolved = self._vault._resolve(rel_path)
             if resolved.is_symlink():
@@ -402,6 +421,8 @@ class DailyConsolidation:
         existing_index = backups[MEMORY_INDEX_NAME] or ""
         index_updated = existing_index != index_content
         try:
+            for rel_path in new_l1_keys:
+                self._vault.write_note(rel_path, new_l1[rel_path])
             for rel_path in new_l2:
                 self._vault.write_note(rel_path, validated[rel_path])
             if index_updated:
@@ -411,6 +432,12 @@ class DailyConsolidation:
             for rel_path in stale_l2:
                 old_path = self._vault._resolve(rel_path)
                 if any(_same_file(old_path, new_path) for new_path in new_l2_paths):
+                    continue
+                self._vault.delete_note(rel_path)
+            new_l1_paths = [self._vault._resolve(rel_path) for rel_path in new_l1_keys]
+            for rel_path in deleted_l1:
+                old_path = self._vault._resolve(rel_path)
+                if any(_same_file(old_path, new_path) for new_path in new_l1_paths):
                     continue
                 self._vault.delete_note(rel_path)
         except BaseException:
