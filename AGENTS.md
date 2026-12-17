@@ -26,7 +26,7 @@
    - 固定閾値での自動要約（Auto-compaction）は実装しない。代わりに、モデル自身による履歴ファイル編集（剪定）を提供する。
    - 長い調査や作業はバックエンドワーカーに委譲する。
 3. **記憶DBをリポジトリ内に作らない:**
-   - 記憶の正本は外部の Obsidian Vault（Markdown + Git）とする。固定サブフォルダは設けず、L0 会話ログは `raw/conversations/` へ決定的に追記し、2 段 Staged Consolidation（日次または手動実行）が `memory/l1/`、`memory/l2/`、`MEMORY.md` を LLM で更新する。
+   - 記憶の正本は外部の Obsidian Vault（Markdown + Git）とする。固定サブフォルダは設けず、L0 会話ログは `raw/conversations/` へ決定的に追記し、2 段 Staged Consolidation（日次または手動実行）が `memory/l1/`、`memory/l2/`、`MEMORY.md` を LLM で更新する。L0 会話ログ・L1・L2・`MEMORY.md` には Google OKF v0.2/v0.3 準拠の YAML Frontmatter を付与する。
    - エージェント固有のプロンプトノートは `agent_profile_dir`（既定 `agents/default`）に配置し、共有ノート `USER.md`・`MEMORY.md` は Vault ルートに置く。
    - Vault から再構築可能な索引はリポジトリ内に置いてよい。Vault 本体はリポジトリ内に置かず、テスト用のダミー Vault のみ許可する。
    - 現状はベクトル索引を含む検索索引は不要と判断（現状は `MEMORY.md` の常時注入 + `ripgrep` 検索で足りる）。

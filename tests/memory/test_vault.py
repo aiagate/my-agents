@@ -3,10 +3,12 @@
 import json
 import shutil
 import subprocess
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 from my_agents.memory import MEMORY_INDEX_NAME, Vault
 
@@ -16,6 +18,20 @@ def vault(tmp_vault: Path) -> Vault:
     instance = Vault(tmp_vault)
     instance.ensure_initialized()
     return instance
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    assert text.startswith("---\n")
+    header, body = text.split("\n---\n", 1)
+    metadata = yaml.safe_load(header[4:])
+    assert isinstance(metadata, dict)
+    return metadata, body.lstrip("\n")
+
+
+def _yaml_text(value: object) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
 
 
 def test_ensure_initialized_creates_only_root(tmp_path: Path) -> None:
@@ -194,22 +210,34 @@ def test_append_raw_conversation_filters_noise_and_is_deterministic(vault: Vault
 
     assert path == vault.root / "raw" / "conversations" / "2025-01-02.md"
     text = path.read_text(encoding="utf-8")
-    assert "## [03:04:05] User\n\nこんにちは" in text
-    assert "## [03:04:05] Event (agent_event)\n\n添付付き\n[attachment: image]" in text
+    metadata, body = _parse_frontmatter(text)
+    assert metadata["type"] == "conversation_log"
+    assert _yaml_text(metadata["date"]) == "2025-01-02"
+    assert metadata["generated"]["by"] == "my-agents:l0"
+    assert _yaml_text(metadata["generated"]["at"]).startswith("2025-01-02T03:04:05")
+    assert datetime.fromisoformat(_yaml_text(metadata["generated"]["at"])).tzinfo is not None
+    assert "<!-- at:2025-01-02T03:04:05" in body
+    assert "## User\n\nこんにちは" in body
+    assert "## Event (agent_event)\n\n添付付き\n[attachment: image]" in body
     assert "AAAAAAAA" not in text
-    assert "## [03:04:05] Assistant" in text
-    assert "- [tool_call] execute_bash(" in text
+    assert "## Assistant" in body
+    assert "- [tool_call] execute_bash(" in body
     assert "TOOL_OUTPUT_SHOULD_NOT_APPEAR" not in text
-    assert "## [03:04:05] Assistant\n\n了解しました" in text
-    tool_line = next(line for line in text.splitlines() if "[tool_call]" in line)
+    assert "## Assistant\n\n了解しました" in body
+    assert "[03:04:05]" not in text
+    tool_line = next(line for line in body.splitlines() if "[tool_call]" in line)
     assert len(tool_line) <= len("- [tool_call] execute_bash()") + 200
     assert "x" * 201 not in tool_line
 
-    vault.append_raw_conversation([{"role": "user", "content": "二回目"}], when=when)
+    later = datetime(2025, 1, 2, 4, 5, 6)
+    vault.append_raw_conversation([{"role": "user", "content": "二回目"}], when=later)
     appended = path.read_text(encoding="utf-8")
-    assert appended.startswith(text)
+    updated, appended_body = _parse_frontmatter(appended)
+    assert _yaml_text(updated["generated"]["at"]).startswith("2025-01-02T04:05:06")
+    assert appended_body.startswith(body)
     assert appended.count("こんにちは") == 1
-    assert "二回目" in appended
+    assert "二回目" in appended_body
+    assert "<!-- at:2025-01-02T04:05:06" in appended_body
 
 
 def test_append_raw_conversation_ignores_tool_only_entries(vault: Vault) -> None:
@@ -230,8 +258,8 @@ def test_append_raw_conversation_turn_id_is_idempotent_across_days(vault: Vault)
 
     assert path == vault.root / "raw" / "conversations" / "2025-01-02.md"
     text = path.read_text(encoding="utf-8")
-    assert "<!-- turn:turn-1 -->" in text
-    assert text.index("<!-- turn:turn-1 -->") < text.index("こんにちは")
+    assert "<!-- turn:turn-1 at:2025-01-02T03:04:05" in text
+    assert text.index("<!-- turn:turn-1 at:") < text.index("こんにちは")
     assert vault.append_raw_conversation(entries, when=day1, turn_id="turn-1") is None
     assert path.read_text(encoding="utf-8") == text
 
@@ -245,7 +273,29 @@ def test_append_raw_conversation_turn_id_is_idempotent_across_days(vault: Vault)
 
     next_path = vault.append_raw_conversation([{"role": "user", "content": "二回目"}], when=day2, turn_id="turn-2")
     assert next_path == vault.root / "raw" / "conversations" / "2025-01-03.md"
-    assert "<!-- turn:turn-2 -->" in next_path.read_text(encoding="utf-8")
+    assert "<!-- turn:turn-2 at:2025-01-03T04:00:00" in next_path.read_text(encoding="utf-8")
+
+
+def test_append_raw_conversation_adds_frontmatter_to_handwritten_file_and_uses_entry_timestamp(
+    vault: Vault,
+) -> None:
+    path = vault.root / "raw" / "conversations" / "2025-01-02.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("# handwritten\n", encoding="utf-8")
+
+    vault.append_raw_conversation(
+        [{"role": "user", "content": "hi", "timestamp": "2025-01-02T01:02:03+00:00"}],
+        when=datetime(2025, 1, 2, 3, 4, 5),
+        turn_id="turn-1",
+    )
+
+    metadata, body = _parse_frontmatter(path.read_text(encoding="utf-8"))
+    assert metadata["type"] == "conversation_log"
+    assert _yaml_text(metadata["date"]) == "2025-01-02"
+    assert metadata["generated"]["by"] == "my-agents:l0"
+    assert body.startswith("# handwritten\n")
+    assert "<!-- turn:turn-1 at:2025-01-02T01:02:03+00:00 -->" in body
+    assert "## User\n\nhi" in body
 
 
 def test_git_snapshot_without_snapshot_dir_returns_false(vault: Vault) -> None:

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,9 @@ def _settings(tmp_path: Path) -> Settings:
         db_path=tmp_path / "my_agents.db",
         sandbox_mode="local_dev",
     )
+
+
+_TIMESTAMP_PREFIX = re.compile(r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})\]\n")
 
 
 def _events(body: str) -> list[dict[str, Any]]:
@@ -102,7 +106,10 @@ def test_ag_ui_preserves_foreground_history_across_turns_and_restart(tmp_path: P
 
     contents = ["hello", "first", "follow-up", "second", "last", "third"]
     for index, call in enumerate(llm.respond.await_args_list):
-        assert [m["content"] for m in call.args[0][1:]] == contents[: 2 * index + 1]
+        assert [
+            _TIMESTAMP_PREFIX.sub("", m["content"], count=1) if m["role"] == "user" else m["content"]
+            for m in call.args[0][1:]
+        ] == contents[: 2 * index + 1]
     with TestClient(create_app(settings, llm=llm, enable_scheduler=False)) as restarted:
         assert restarted.delete("/ag-ui/threads/main").status_code in {404, 405}
         messages = restarted.get("/ag-ui/threads/main/messages").json()["messages"]

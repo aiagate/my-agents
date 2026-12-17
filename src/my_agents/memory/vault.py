@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+import yaml
+
 MEMORY_INDEX_NAME = "MEMORY.md"
 
 _FOREGROUND_NOTES = (
@@ -62,6 +64,56 @@ def prompt_note_title(name: str) -> str:
 
 def prompt_note_names(*, foreground: bool) -> tuple[str, ...]:
     return _FOREGROUND_NOTES if foreground else _WORKER_NOTES
+
+
+def _yaml_value(value: Any) -> str:
+    text = str(value)
+    if (
+        text
+        and text == text.strip()
+        and not text.startswith(
+            ("-", "?", ":", ",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`")
+        )
+        and ": " not in text
+        and " #" not in text
+        and "\n" not in text
+        and "\t" not in text
+    ):
+        return text
+    return json.dumps(text, ensure_ascii=False)
+
+
+def render_frontmatter(fields: Mapping[str, Any]) -> str:
+    lines = ["---"]
+    for key, value in fields.items():
+        if isinstance(value, Mapping):
+            lines.append(f"{key}:")
+            for child_key, child_value in value.items():
+                lines.append(f"  {child_key}: {_yaml_value(child_value)}")
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            lines.append(f"{key}:")
+            for item in value:
+                lines.append(f"  - {_yaml_value(item)}")
+        else:
+            lines.append(f"{key}: {_yaml_value(value)}")
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def _split_frontmatter(text: str) -> tuple[dict[str, Any], str] | None:
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n") != "---":
+        return None
+    for index in range(1, len(lines)):
+        if lines[index].rstrip("\r\n") == "---":
+            try:
+                loaded = yaml.safe_load("".join(lines[1:index]))
+            except yaml.YAMLError:
+                return None
+            if not isinstance(loaded, dict):
+                return None
+            return loaded, "".join(lines[index + 1 :])
+    return None
 
 
 def _one_line(text: str, limit: int | None = None) -> str:
@@ -214,7 +266,10 @@ class Vault:
         turn_id: str | None = None,
     ) -> Path | None:
         """Deterministically append the turn's human-readable events to today's L0 log."""
-        timestamp = when or datetime.now()
+        timestamp = when or datetime.now().astimezone()
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.astimezone()
+        generated_at = timestamp.isoformat(timespec="seconds")
         sections: list[str] = []
         for entry in entries:
             role = entry.get("role")
@@ -224,7 +279,7 @@ class Vault:
                     continue
                 name = entry.get("name")
                 heading = f"Event ({name})" if isinstance(name, str) and name else "User"
-                sections.append(f"## [{timestamp:%H:%M:%S}] {heading}\n\n{text.rstrip()}\n")
+                sections.append(f"## {heading}\n\n{text.rstrip()}\n")
             elif role == "assistant":
                 text = _user_content(entry.get("content"))
                 call_lines = _tool_call_lines(entry.get("tool_calls"))
@@ -235,43 +290,60 @@ class Vault:
                     lines_body.append(text.rstrip())
                 if call_lines:
                     lines_body.extend(call_lines)
-                sections.append(f"## [{timestamp:%H:%M:%S}] Assistant\n\n" + "\n".join(lines_body) + "\n")
+                sections.append("## Assistant\n\n" + "\n".join(lines_body) + "\n")
             # Tool results (including huge execute_bash stdout) are deliberately omitted from L0.
         if not sections:
             return None
         rel_path = Path("raw") / "conversations" / f"{timestamp:%Y-%m-%d}.md"
-        marker = f"<!-- turn:{turn_id} -->" if turn_id else None
-        if marker is not None:
+        marker_tokens = (f"<!-- turn:{turn_id} ", f"<!-- turn:{turn_id} -->") if turn_id else ()
+        if marker_tokens:
             for candidate in self.list_files("raw/conversations", suffixes=(".md",)):
-                if marker in self._read_file(self._resolve(candidate)):
+                content = self._read_file(self._resolve(candidate))
+                if any(token in content for token in marker_tokens):
                     return None
-        path = self._resolve(rel_path)
+        turn_at = next(
+            (value for entry in entries if isinstance((value := entry.get("timestamp")), str) and value),
+            generated_at,
+        )
+        marker = f"<!-- turn:{turn_id} at:{turn_at} -->" if turn_id else f"<!-- at:{turn_at} -->"
         block_body = "\n\n".join(sections)
-        block = f"{marker}\n\n{block_body}" if marker is not None else block_body
+        block = f"{marker}\n\n{block_body}"
+        path = self._resolve(rel_path)
         if path.exists():
             existing = self._read_file(path)
-            if not existing:
-                separator = ""
-            elif existing.endswith("\n\n"):
-                separator = ""
-            elif existing.endswith("\n"):
-                separator = "\n"
+            parsed = _split_frontmatter(existing)
+            if parsed is None:
+                metadata: dict[str, Any] = {
+                    "type": "conversation_log",
+                    "date": f"{timestamp:%Y-%m-%d}",
+                    "generated": {"by": "my-agents:l0", "at": generated_at},
+                }
+                body = "\n" + existing
             else:
-                separator = "\n\n"
+                metadata, body = parsed
+                metadata.setdefault("type", "conversation_log")
+                metadata.setdefault("date", f"{timestamp:%Y-%m-%d}")
+                generated = metadata.get("generated")
+                if not isinstance(generated, dict):
+                    generated = {}
+                metadata["generated"] = {"by": "my-agents:l0", **generated, "at": generated_at}
         else:
+            metadata = {
+                "type": "conversation_log",
+                "date": f"{timestamp:%Y-%m-%d}",
+                "generated": {"by": "my-agents:l0", "at": generated_at},
+            }
+            body = "\n"
+        if not body or body == "\n":
             separator = ""
+        elif body.endswith("\n\n"):
+            separator = ""
+        elif body.endswith("\n"):
+            separator = "\n"
+        else:
+            separator = "\n\n"
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = (separator + block).encode("utf-8")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW, 0o644)
-        try:
-            offset = 0
-            while offset < len(data):
-                written = os.write(fd, data[offset:])
-                if written <= 0:
-                    raise OSError(f"short write while appending {path.name}")
-                offset += written
-        finally:
-            os.close(fd)
+        self._atomic_write(path, render_frontmatter(metadata) + body + separator + block)
         return path
 
     def _snapshot_git_dir_outside_vault(self) -> Path | None:

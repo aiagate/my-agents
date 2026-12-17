@@ -6,10 +6,12 @@ import json
 import shutil
 import subprocess
 import threading
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 from models import ScriptedModel
 from pydantic_ai.messages import ModelResponse, TextPart
@@ -36,6 +38,24 @@ _STATE_PATH = "memory/.consolidation_state.json"
 
 def _output(*blocks: tuple[str, str]) -> str:
     return "".join(f"=== FILE: {path} ===\n{body}\n=== END ===\n" for path, body in blocks)
+
+
+def _okf(text: str) -> tuple[dict[str, Any], str]:
+    assert text.startswith("---\n")
+    header, body = text.split("\n---\n", 1)
+    metadata = yaml.safe_load(header[4:])
+    assert isinstance(metadata, dict)
+    return metadata, body.lstrip("\n")
+
+
+def _body(text: str) -> str:
+    return _okf(text)[1]
+
+
+def _yaml_text(value: object) -> str:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
 
 
 def _write(vault: Vault, rel_path: str, text: str) -> None:
@@ -82,12 +102,30 @@ def test_staged_l0_l1_l2_and_end_delimited_parser(vault: Vault) -> None:
     assert report.updated_l2 == ("memory/l2/topic.md",)
     assert report.index_updated is True
     assert report.git_committed is False
-    assert vault.read_note("memory/l1/conversations/2025-01-01.md.md") == "日本語のL1抽出"
-    assert vault.read_note("memory/l2/topic.md") == "本文トピック"
-    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    l1_meta, l1_body = _okf(vault.read_note("memory/l1/conversations/2025-01-01.md.md"))
+    assert l1_body == "日本語のL1抽出"
+    assert l1_meta["type"] == "memory_l1"
+    assert l1_meta["generated"]["by"] == "my-agents:consolidation"
+    assert datetime.fromisoformat(_yaml_text(l1_meta["generated"]["at"])).tzinfo is not None
+    assert l1_meta["sources"] == ["raw/conversations/2025-01-01.md"]
+    l2_meta, l2_body = _okf(vault.read_note("memory/l2/topic.md"))
+    assert l2_body == "本文トピック"
+    assert l2_meta["type"] == "memory_l2"
+    assert l2_meta["generated"]["by"] == "my-agents:consolidation"
+    assert l2_meta["sources"] == ["memory/l1/conversations/2025-01-01.md.md"]
+    index_meta, index_body = _okf(vault.read_memory_index())
+    assert index_body == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert index_meta["type"] == "memory_index"
+    assert index_meta["generated"]["by"] == "my-agents:consolidation"
+    assert index_meta["sources"] == ["memory/l2/topic.md"]
     assert l1_instructions[0].instructions is not None
+    assert l2_instructions[0].instructions is not None
     assert "日本語" in l1_instructions[0].instructions
     assert "memory/l2/" in l2_instructions[0].instructions
+    for instructions in (l1_instructions[0].instructions, l2_instructions[0].instructions):
+        assert "絶対日付" in instructions
+        assert "YYYY-MM-DD" in instructions
+        assert "Frontmatter" in instructions
     saved_state = json.loads(vault.read_note(_STATE_PATH))
     assert saved_state == {
         "raw_digests": {
@@ -144,7 +182,7 @@ def test_changed_raw_is_reprocessed_and_state_updates(vault: Vault) -> None:
     report = asyncio.run(batch.run())
 
     assert report.processed_raw == ("raw/note.md",)
-    assert vault.read_note("memory/l1/note.md.md") == "L1-2"
+    assert _body(vault.read_note("memory/l1/note.md.md")) == "L1-2"
     state = json.loads(vault.read_note(_STATE_PATH))
     assert state["raw_digests"]["raw/note.md"] == hashlib.sha256(b"v2\n").hexdigest()
     assert state["managed_l1"]["raw/note.md"] == "memory/l1/note.md.md"
@@ -184,7 +222,7 @@ def test_stage2_leaves_manual_l2_files_and_subdirectories(vault: Vault) -> None:
 
     assert vault.read_note("memory/l2/manual.md") == "manual\n"
     assert vault.read_note("memory/l2/sub/nested.md") == "nested\n"
-    assert vault.read_note("memory/l2/topic.md") == "本文トピック"
+    assert _body(vault.read_note("memory/l2/topic.md")) == "本文トピック"
 
 
 def test_stage2_rejects_other_paths_and_traversal_without_overwriting(vault: Vault) -> None:
@@ -251,7 +289,7 @@ def test_stage2_strips_thoughts_before_parsing(vault: Vault) -> None:
 
     asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output)).run())
 
-    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert _body(vault.read_memory_index()) == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
     assert "秘密の思考" not in vault.read_note("memory/l2/topic.md")
     assert "末尾" not in vault.read_note("MEMORY.md")
 
@@ -312,7 +350,7 @@ def test_missing_memory_index_runs_stage2_even_without_new_raw(vault: Vault) -> 
 
     assert report.processed_raw == ()
     assert report.index_updated is True
-    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert _body(vault.read_memory_index()) == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
 
 
 def test_stage2_case_only_l2_change_does_not_delete_new_file(vault: Vault) -> None:
@@ -325,7 +363,7 @@ def test_stage2_case_only_l2_change_does_not_delete_new_file(vault: Vault) -> No
     report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(second_output)).run())
 
     assert report.updated_l2 == ("memory/l2/topic.md",)
-    assert vault.read_note("memory/l2/topic.md") == "new"
+    assert _body(vault.read_note("memory/l2/topic.md")) == "new"
 
 
 def test_stage2_symlink_index_blocks_all_memory_writes(vault: Vault, tmp_path: Path) -> None:
@@ -342,7 +380,7 @@ def test_stage2_symlink_index_blocks_all_memory_writes(vault: Vault, tmp_path: P
     with pytest.raises(ValueError, match="symbolic links"):
         asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
 
-    assert vault.read_note("memory/l2/old.md") == "old"
+    assert _body(vault.read_note("memory/l2/old.md")) == "old"
     assert not (vault.root / "memory" / "l2" / "topic.md").exists()
     assert vault.read_note(_STATE_PATH) == before_state
     assert outside.read_text(encoding="utf-8") == "outside\n"
@@ -371,7 +409,7 @@ def test_stage2_rolls_back_memory_on_mid_write_failure(vault: Vault, monkeypatch
         asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
 
     assert vault.read_memory_index() == before_index
-    assert vault.read_note("memory/l2/old.md") == "old"
+    assert _body(vault.read_note("memory/l2/old.md")) == "old"
     assert not (vault.root / "memory" / "l2" / "topic.md").exists()
     assert vault.read_note(_STATE_PATH) == before_state
 
@@ -417,7 +455,7 @@ def test_deleted_raw_removes_managed_l1_and_skips_stage2_when_no_l1_left(vault: 
     assert state["raw_digests"] == {}
     assert state["managed_l1"] == {}
     assert state["managed_l2"] == ["memory/l2/topic.md"]
-    assert vault.read_memory_index() == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
+    assert _body(vault.read_memory_index()) == "# 記憶\n\n- トピック: `memory/l2/topic.md`"
 
     again = asyncio.run(DailyConsolidation(vault, l1_model=model, l2_model=model).run())
     assert again == ConsolidationReport()
@@ -469,7 +507,7 @@ def test_l1_mapping_is_injective_for_colliding_raw_paths(vault: Vault) -> None:
     )
     assert len(set(report.updated_l1)) == 3
     for rel_path in report.updated_l1:
-        assert vault.read_note(rel_path) == "L1"
+        assert _body(vault.read_note(rel_path)) == "L1"
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
@@ -625,7 +663,7 @@ def test_stage2_accepts_matching_l2_refs_with_spaces_and_wikilinks(vault: Vault)
     report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output)).run())
 
     assert report.updated_l2 == ("memory/l2/topic file.md",)
-    assert vault.read_note("memory/l2/topic file.md") == "body"
+    assert _body(vault.read_note("memory/l2/topic file.md")) == "body"
 
 
 def test_state_validation_ignores_out_of_scope_paths_and_never_deletes_user(vault: Vault) -> None:
@@ -733,14 +771,14 @@ def test_stage2_index_write_failure_keeps_stale_l2_before_rollback(
         asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
 
     assert "memory/l2/old.md" not in deleted
-    assert vault.read_note("memory/l2/old.md") == "old"
+    assert _body(vault.read_note("memory/l2/old.md")) == "old"
     assert not (vault.root / "memory" / "l2" / "topic.md").exists()
 
 
 def test_stage2_failure_leaves_l1_untouched_and_restorable(vault: Vault) -> None:
     _write(vault, "raw/a.md", "v1\n")
     asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-A-v1"), l2_model=_model(_L2_OUTPUT)).run())
-    assert vault.read_note("memory/l1/a.md.md") == "L1-A-v1"
+    assert _body(vault.read_note("memory/l1/a.md.md")) == "L1-A-v1"
 
     # Mutate raw/a.md, fail in Stage 2, then revert raw/a.md to v1: L1 must stay L1-A-v1.
     _write(vault, "raw/a.md", "v2-bad\n")
@@ -752,7 +790,7 @@ def test_stage2_failure_leaves_l1_untouched_and_restorable(vault: Vault) -> None
                 l2_model=_model("not a valid multi-file output"),
             ).run()
         )
-    assert vault.read_note("memory/l1/a.md.md") == "L1-A-v1"
+    assert _body(vault.read_note("memory/l1/a.md.md")) == "L1-A-v1"
 
     _write(vault, "raw/a.md", "v1\n")
     _write(vault, "raw/b.md", "b1\n")
@@ -783,4 +821,59 @@ def test_stage2_failure_leaves_l1_untouched_and_restorable(vault: Vault) -> None
                 l2_model=_model("not a valid multi-file output"),
             ).run()
         )
-    assert vault.read_note("memory/l1/a.md.md") == "L1-A-v1"
+    assert _body(vault.read_note("memory/l1/a.md.md")) == "L1-A-v1"
+
+
+def test_llm_supplied_frontmatter_is_replaced_with_single_canonical_okf_block(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    l1_output = (
+        "---\ntype: memory_l1\ngenerated:\n  by: model\n  at: 1999-01-01T00:00:00Z\nextra: model\n---\n\n# L1\n本文"
+    )
+    l2_output = _output(
+        (
+            "MEMORY.md",
+            "---\ntype: memory_index\ngenerated:\n  by: model\n---\n\n# 記憶\n\n- `memory/l2/topic.md`",
+        ),
+        ("memory/l2/topic.md", "---\ntype: memory_l2\nextra: model\n---\n\n本文トピック"),
+    )
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model(l1_output), l2_model=_model(l2_output)).run())
+
+    assert report.updated_l1 == ("memory/l1/note.md.md",)
+    expected = {
+        "memory/l1/note.md.md": ("memory_l1", "# L1\n本文", ["raw/note.md"]),
+        "memory/l2/topic.md": ("memory_l2", "本文トピック", ["memory/l1/note.md.md"]),
+        "MEMORY.md": ("memory_index", "# 記憶\n\n- `memory/l2/topic.md`", ["memory/l2/topic.md"]),
+    }
+    for path, (note_type, body, sources) in expected.items():
+        text = vault.read_note(path)
+        meta, actual_body = _okf(text)
+        assert text.startswith(f"---\ntype: {note_type}\n")
+        assert text.count("\n---\n") == 1
+        assert meta["type"] == note_type
+        assert meta["generated"]["by"] == "my-agents:consolidation"
+        assert "extra" not in meta
+        assert actual_body == body
+        assert meta["sources"] == sources
+
+
+def test_stage2_index_updated_ignores_generated_at_only_difference(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v1"), l2_model=_model(_L2_OUTPUT)).run())
+    before_index = vault.read_memory_index()
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return datetime(2099, 1, 1, tzinfo=UTC)
+
+    monkeypatch.setattr("my_agents.memory.consolidation.datetime", FixedDatetime)
+    _write(vault, "raw/note.md", "v2\n")
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.updated_l1 == ("memory/l1/note.md.md",)
+    assert report.index_updated is False
+    assert vault.read_memory_index() == before_index

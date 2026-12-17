@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -14,7 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
-from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault
+from my_agents.memory.vault import MEMORY_INDEX_NAME, Vault, render_frontmatter
 
 _STATE_PATH = "memory/.consolidation_state.json"
 _RAW_SUFFIXES = (".md", ".txt", ".csv")
@@ -35,6 +36,10 @@ _L1_INSTRUCTIONS = """あなたは会話ログから長期記憶の素材を抽�
 - ユーザー呼称は「ユーザー」または「マスター」に統一し、「本人」などの三人称は避けてください。
 - 未購入・見送り・保留・単発共有と、確定・購入済みを厳密に区別し、最新の上書き状態を正としてください。
 - 重要な決定、好み、事実、未解決事項、ツールの使い方だけを簡潔な Markdown ノートにまとめてください。
+- 出来事・決定・事実には必ず絶対日付（`YYYY-MM-DD`）を明記し、
+  「今日」「昨日」「来週」などの相対表現は原典の YAML Frontmatter（`date` / `generated.at`）や
+  ターン記録から絶対日付へ解決して記述してください。
+- YAML Frontmatter はシステム側で自動付与するため、出力本文の先頭に Frontmatter を書かないでください。
 - 出力は Markdown 本文のみとし、ファイル区切り記法は使わないでください。"""
 
 _L2_INSTRUCTIONS = """あなたは L1 抽出ノート群を統合して長期記憶を維持する日本語アシスタントです。
@@ -45,6 +50,10 @@ _L2_INSTRUCTIONS = """あなたは L1 抽出ノート群を統合して長期記
 - MEMORY.md は 80〜160 行程度のコンパクトなインデックスにし、各トピックから
   `memory/l2/<topic>.md` へのパスを明記してください。
 - 未購入・見送り・保留・単発共有と、確定・購入済みを厳密に区別し、最新の上書き状態を正としてください。
+- 出来事・決定・事実には必ず絶対日付（`YYYY-MM-DD`）を明記し、
+  「今日」「昨日」「来週」などの相対表現は原典の YAML Frontmatter（`date` / `generated.at`）や
+  ターン記録から絶対日付へ解決して記述してください。
+- YAML Frontmatter はシステム側で自動付与するため、出力本文の先頭に Frontmatter を書かないでください。
 - 出力は次のファイル区切り形式だけを使用し、MEMORY.md と memory/l2/*.md 以外のパスは出力しないでください。
 === FILE: MEMORY.md ===
 ...
@@ -84,6 +93,24 @@ def _digest(text: str) -> str:
 
 def _strip_thoughts(text: str) -> str:
     return _THOUGHT_RE.sub("", text).strip()
+
+
+def _strip_frontmatter(text: str) -> str:
+    """Remove any model-written leading YAML frontmatter before canonical OKF metadata is added."""
+    stripped = text.lstrip()
+    if stripped.startswith("\ufeff"):
+        stripped = stripped[1:]
+    lines = stripped.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return text
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            return "".join(lines[index + 1 :]).lstrip("\r\n")
+    return text
+
+
+def _note(fields: dict[str, Any], body: str) -> str:
+    return render_frontmatter(fields) + "\n" + body
 
 
 def _check_finish_reason(result: Any) -> None:
@@ -300,6 +327,7 @@ class DailyConsolidation:
     async def _run_once(self) -> ConsolidationReport:
         if self._l1_model is None or self._l2_model is None:
             raise ValueError("consolidation requires a configured LLM model")
+        generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
         raw_paths = [path.as_posix() for path in self._vault.list_files("raw", suffixes=_RAW_SUFFIXES)]
         raw_texts: dict[str, str] = {}
@@ -332,11 +360,19 @@ class DailyConsolidation:
                 )
                 result = await agent.run(f"=== FILE: {raw_path} ===\n{raw_texts[raw_path]}\n=== END ===")
                 _check_finish_reason(result)
-                content = _strip_thoughts(result.output)
-                if not content:
+                content = _strip_frontmatter(_strip_thoughts(result.output))
+                if not content.strip():
                     raise _InvalidModelOutput(f"consolidation model returned an empty L1 note for {raw_path!r}")
                 l1_rel = _l1_relative_path(raw_path)
-                return raw_path, l1_rel.as_posix(), content
+                formatted = _note(
+                    {
+                        "type": "memory_l1",
+                        "generated": {"by": "my-agents:consolidation", "at": generated_at},
+                        "sources": [raw_path],
+                    },
+                    content,
+                )
+                return raw_path, l1_rel.as_posix(), formatted
 
         new_l1: dict[str, str] = {}
         updated_l1: tuple[str, ...] = ()
@@ -402,10 +438,31 @@ class DailyConsolidation:
         _check_finish_reason(l2_result)
 
         parsed = _parse_multi_file(_strip_thoughts(l2_result.output))
+        parsed = {path: _strip_frontmatter(content) for path, content in parsed.items()}
         index_content, validated = _revalidate_output(parsed)
         new_l2 = sorted(validated)
         new_l2_set = set(new_l2)
         stale_l2 = sorted({path for path in state.managed_l2 if path not in new_l2_set})
+        l1_sources = [path.as_posix() for path in l1_paths]
+        l2_notes = {
+            rel_path: _note(
+                {
+                    "type": "memory_l2",
+                    "generated": {"by": "my-agents:consolidation", "at": generated_at},
+                    "sources": l1_sources,
+                },
+                validated[rel_path],
+            )
+            for rel_path in new_l2
+        }
+        index_note = _note(
+            {
+                "type": "memory_index",
+                "generated": {"by": "my-agents:consolidation", "at": generated_at},
+                "sources": new_l2,
+            },
+            index_content,
+        )
         new_l1_keys = sorted(new_l1)
 
         targets = list(dict.fromkeys([MEMORY_INDEX_NAME, *new_l1_keys, *deleted_l1, *new_l2, *stale_l2, _STATE_PATH]))
@@ -419,14 +476,14 @@ class DailyConsolidation:
             backups[rel_path] = self._vault.read_note(rel_path) if resolved.exists() else None
 
         existing_index = backups[MEMORY_INDEX_NAME] or ""
-        index_updated = existing_index != index_content
+        index_updated = _strip_frontmatter(existing_index) != index_content
         try:
             for rel_path in new_l1_keys:
                 self._vault.write_note(rel_path, new_l1[rel_path])
             for rel_path in new_l2:
-                self._vault.write_note(rel_path, validated[rel_path])
+                self._vault.write_note(rel_path, l2_notes[rel_path])
             if index_updated:
-                self._vault.write_memory_index(index_content)
+                self._vault.write_memory_index(index_note)
             self._write_state(digests, managed_l1, new_l2)
             new_l2_paths = [self._vault._resolve(rel_path) for rel_path in new_l2]
             for rel_path in stale_l2:

@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -122,6 +123,14 @@ class ForegroundSession:
         self._active_task: asyncio.Task | None = None
         self._heartbeat_hidden = False
 
+    def _now(self) -> datetime:
+        if self.scheduler is not None:
+            return self.scheduler.now()
+        return datetime.now().astimezone()
+
+    def _timestamp(self) -> str:
+        return self._now().isoformat(timespec="seconds")
+
     def snapshot(self) -> ConversationSnapshot:
         pending = self._approval_gate.pending_requests() if self._approval_gate is not None else ()
         hidden = self._heartbeat_hidden
@@ -198,7 +207,7 @@ class ForegroundSession:
             return ""
         if (event is None or isinstance(event, UserMessageEvent)) and self._heartbeat_hidden and self._active_task:
             self._active_task.cancel()
-        user_message: dict[str, Any] = {"role": "user", "content": user_text}
+        user_message: dict[str, Any] = {"role": "user", "content": user_text, "timestamp": self._timestamp()}
         if isinstance(event, WorkerCompletedEvent) and event.status == "failed":
             user_message["name"] = "worker_failure"
             user_message["content"] = _worker_failure(event)
@@ -285,7 +294,7 @@ class ForegroundSession:
             if self._on_turn_log is not None:
                 self._on_turn_log(list(entries))
             elif self._vault is not None:
-                self._vault.append_raw_conversation(list(entries), turn_id=turn_id)
+                self._vault.append_raw_conversation(list(entries), when=self._now(), turn_id=turn_id)
         except Exception as exc:
             _LOG.warning("failed to append raw conversation log: %s", exc)
 
@@ -376,7 +385,8 @@ class ForegroundSession:
         if not started:
             current = user_message["content"]
             if isinstance(current, list):
-                current = model_history([user_message])[0].parts[0].content
+                plain = {key: value for key, value in user_message.items() if key != "timestamp"}
+                current = model_history([plain])[0].parts[0].content
             if heartbeat:
                 pending_user = user_message
             else:
@@ -431,6 +441,7 @@ class ForegroundSession:
                 if item.role == "reasoning":
                     continue
                 entry = item.model_dump(mode="json", exclude_none=True, exclude={"id", "encrypted_value"})
+                entry["timestamp"] = self._timestamp()
                 assert committed
                 self.history.append(entry)
                 history.append(entry)

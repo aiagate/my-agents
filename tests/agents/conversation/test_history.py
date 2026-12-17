@@ -53,3 +53,38 @@ def test_unusable_history_keeps_last_sendable_backup(tmp_path: Path, invalid: di
     with pytest.raises(HistoryError):
         model_history(store.load())
     assert store.backup_path.read_bytes() == original
+
+
+def test_model_history_prefixes_timestamp_for_user_messages_without_mutating_input() -> None:
+    timestamp = "2025-01-02T03:04:05+09:00"
+    messages = [
+        {"role": "user", "content": "hello", "timestamp": timestamp},
+        {"role": "assistant", "content": "hi"},
+    ]
+
+    loaded = model_history(messages)
+
+    assert loaded[0].parts[0].content == f"[{timestamp}]\nhello"
+    assert messages[0] == {"role": "user", "content": "hello", "timestamp": timestamp}
+
+    already_prefixed = [{"role": "user", "content": f"[{timestamp}]\nhello", "timestamp": timestamp}]
+    assert model_history(already_prefixed)[0].parts[0].content == f"[{timestamp}]\nhello"
+
+
+def test_model_history_prefixes_list_content_and_ignores_invalid_timestamp() -> None:
+    timestamp = "2025-01-02T03:04:05+09:00"
+    content = [
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}},
+    ]
+    messages = [{"role": "user", "content": content, "timestamp": timestamp}]
+
+    loaded = model_history(messages)
+
+    assert loaded[0].parts[0].content[0] == f"[{timestamp}]"
+    assert messages[0]["content"] == content
+
+    without_timestamp = model_history([{"role": "user", "content": "plain"}])
+    assert without_timestamp[0].parts[0].content == "plain"
+    invalid = model_history([{"role": "user", "content": "plain", "timestamp": 123}])
+    assert invalid[0].parts[0].content == "plain"

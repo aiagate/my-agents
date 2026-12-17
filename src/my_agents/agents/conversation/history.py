@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +31,32 @@ def _is_valid_history(messages: Any) -> bool:
     )
 
 
+def _prefix_timestamp(entry: core.UserMessage, timestamp: str) -> core.UserMessage:
+    if isinstance(entry.content, str):
+        prefix = f"[{timestamp}]\n"
+        if entry.content.startswith(prefix):
+            return entry.model_copy(update={"content": entry.content})
+        return entry.model_copy(update={"content": prefix + entry.content})
+    if isinstance(entry.content, list):
+        return entry.model_copy(update={"content": [core.TextPart(text=f"[{timestamp}]"), *entry.content]})
+    return entry
+
+
 def model_history(messages: list[dict[str, Any]]):
     """Validate editable AG-UI history, including call pairs that span multiple entries."""
     try:
-        entries = _messages.validate_python([dict(m, id=str(i)) for i, m in enumerate(messages)])
+        timestamps: list[str | None] = []
+        normalized = []
+        for i, message in enumerate(messages):
+            item = dict(message, id=str(i))
+            timestamp = item.get("timestamp")
+            if isinstance(timestamp, str) and timestamp:
+                timestamps.append(timestamp)
+            else:
+                timestamps.append(None)
+                item.pop("timestamp", None)
+            normalized.append(item)
+        entries = _messages.validate_python(normalized)
         pending: set[str] = set()
         for entry in entries:
             if isinstance(entry, core.ToolMessage):
@@ -55,6 +78,12 @@ def model_history(messages: list[dict[str, Any]]):
                         raise ValueError("only inline attachments are permitted")
         if pending:
             raise ValueError("missing tool result")
+        entries = [
+            _prefix_timestamp(entry, timestamp)
+            if timestamp is not None and isinstance(entry, core.UserMessage)
+            else entry
+            for entry, timestamp in zip(entries, timestamps, strict=True)
+        ]
         return AGUIAdapter.load_messages(entries)
     except ValueError as exc:
         raise HistoryError("history_invalid_schema", "Invalid conversation history") from exc
@@ -158,7 +187,13 @@ class HistoryStore:
         answered = {item["tool_call_id"] for item in messages[i + 1 :]}
         missing = [c["id"] for c in messages[i].get("tool_calls", []) if c["id"] not in answered]
         if missing and (pending is None or missing == pending):
-            self.append(*({"role": "tool", "tool_call_id": id_, "content": "interrupted"} for id_ in missing))
+            timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+            self.append(
+                *(
+                    {"role": "tool", "tool_call_id": id_, "content": "interrupted", "timestamp": timestamp}
+                    for id_ in missing
+                )
+            )
 
     def _atomic_write(self, text: str, target: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)

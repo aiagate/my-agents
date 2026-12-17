@@ -55,6 +55,14 @@ def _settings(tmp_path: Path) -> Settings:
     )
 
 
+def _without_timestamp(entry: dict) -> dict:
+    return {key: value for key, value in entry.items() if key != "timestamp"}
+
+
+def _without_timestamps(entries: list[dict]) -> list[dict]:
+    return [_without_timestamp(entry) for entry in entries]
+
+
 class FakeSandbox:
     agent_workspace_path = Path("/workspace")
     agent_vault_path = Path("/vault")
@@ -116,7 +124,7 @@ async def test_turn_succeeds_without_memory_index(tmp_path: Path, bus: EventBus)
     assert await session.run_turn("hi") == "hello"
 
     saved = session.history.load()
-    assert saved[-1] == {"role": "assistant", "content": "hello"}
+    assert _without_timestamp(saved[-1]) == {"role": "assistant", "content": "hello"}
     assert any(m.get("content") == "hi" for m in saved)
 
 
@@ -308,7 +316,7 @@ async def test_consumer_marks_processed_on_success(tmp_path: Path, bus: EventBus
     finally:
         await consumer.stop()
 
-    assert session.history.load()[-1] == {"role": "assistant", "content": "consumed"}
+    assert _without_timestamp(session.history.load()[-1]) == {"role": "assistant", "content": "consumed"}
 
 
 @pytest.mark.anyio
@@ -365,8 +373,14 @@ async def test_approval_and_turn_listeners_are_scoped(tmp_path: Path, bus: Event
     history = session.history.load()
     assert first == history[1:5]
     assert json.loads(first[1]["content"]) == {"approved": approved}
-    assert second == [{"role": "assistant", "content": "second"}]
-    assert llm.calls[-1][1:] == history[:-1]
+    assert _without_timestamps(second) == [{"role": "assistant", "content": "second"}]
+    model_entries = []
+    for message in llm.calls[-1][1:]:
+        entry = dict(message)
+        if entry["role"] == "user":
+            entry["content"] = entry["content"].split("\n", 1)[-1]
+        model_entries.append(entry)
+    assert model_entries == _without_timestamps(history[:-1])
 
 
 @pytest.mark.anyio
@@ -434,7 +448,8 @@ async def test_multimodal_input_and_transient_deltas(tmp_path: Path, bus: EventB
     session = _session(tmp_path, bus, FunctionModel(stream_function=stream))
     session.on_change = lambda: snapshots.append((session.snapshot().busy, len(session.history.load())))
     await session.run_turn(content, on_delta=received.append, on_message=received.append)
-    assert received == ["this ", "image", {"role": "assistant", "content": "this image"}]
+    assert received[:2] == ["this ", "image"]
+    assert _without_timestamp(received[2]) == {"role": "assistant", "content": "this image"}
     assert snapshots == [(True, 1), (True, 2), (False, 2)]
     assert session.history.load()[0]["content"] == content
 
@@ -456,7 +471,7 @@ async def test_cancel_stream_keeps_partial_text_out_of_history(tmp_path: Path, b
     with pytest.raises(asyncio.CancelledError):
         await task
     assert deltas == ["partial"]
-    assert session.history.load() == [{"role": "user", "content": "question"}]
+    assert _without_timestamps(session.history.load()) == [{"role": "user", "content": "question"}]
     assert not session.snapshot().busy
 
 
@@ -537,7 +552,7 @@ async def test_user_message_cancels_hidden_heartbeat(tmp_path: Path, bus: EventB
     async with asyncio.timeout(2):
         assert await session.run_turn("hello") == "user reply"
     assert await heartbeat == ""
-    assert session.history.load() == [
+    assert _without_timestamps(session.history.load()) == [
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": "user reply"},
     ]
@@ -585,7 +600,7 @@ async def test_heartbeat_action_reveals_busy_state_and_clears_it(tmp_path: Path,
     release.set()
     assert await task == "done"
     assert session.snapshot().busy is False
-    assert session.history.load()[-1] == {"role": "assistant", "content": "done"}
+    assert _without_timestamp(session.history.load()[-1]) == {"role": "assistant", "content": "done"}
 
 
 @pytest.mark.anyio
@@ -636,7 +651,7 @@ async def test_heartbeat_acts_with_tools_and_reports_only_when_useful(tmp_path: 
     assert json.loads(history[0]["content"]) == {"event_type": "heartbeat"}
     assert history[1]["role"] == "assistant" and history[1]["tool_calls"][0]["id"] == "check"
     assert history[2]["role"] == "tool" and history[2]["tool_call_id"] == "check"
-    assert history[-1] == {"role": "assistant", "content": "The time zone changed."}
+    assert _without_timestamp(history[-1]) == {"role": "assistant", "content": "The time zone changed."}
     assert finished == [(event, event.event_id, "The time zone changed.")]
 
 
@@ -721,7 +736,7 @@ async def test_reasoning_round_trips_without_becoming_a_chat_reply(tmp_path: Pat
     session = _session(tmp_path, bus, FunctionModel(stream_function=stream))
     received = []
     await session.run_turn("first", on_message=received.append)
-    assert received == [{"role": "assistant", "content": "answer"}]
+    assert _without_timestamps(received) == [{"role": "assistant", "content": "answer"}]
     history = session.history.load()
     assert [m["role"] for m in history] == ["user", "assistant"]
     assert json.loads(session.history.backup_path.read_text()) == history
@@ -880,7 +895,8 @@ async def test_turn_completion_appends_raw_conversation(tmp_path: Path, bus: Eve
 
     log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
     text = log_path.read_text(encoding="utf-8")
-    assert "<!-- turn:turn-raw -->" in text
+    assert "<!-- turn:turn-raw at:" in text
+    assert "## User" in text and "## Assistant" in text
     assert "hello raw log" in text
     assert "[tool_call] execute_bash(" in text
     assert "done" in text
@@ -912,7 +928,7 @@ async def test_crash_recovery_final_reply_appends_l0_once(tmp_path: Path, bus: E
     assert not model.calls
     log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
     text = log_path.read_text(encoding="utf-8")
-    assert f"<!-- turn:{event.event_id} -->" in text
+    assert f"<!-- turn:{event.event_id} at:" in text
     assert "send report" in text and "delivered" in text
 
     bus.checkpoint(event.event_id).save(offset=0, started=True)
@@ -939,7 +955,7 @@ async def test_cancelled_turn_appends_committed_entries_to_l0(tmp_path: Path, bu
 
     log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
     text = log_path.read_text(encoding="utf-8")
-    assert "<!-- turn:cancel-turn -->" in text
+    assert "<!-- turn:cancel-turn at:" in text
     assert "cancel me" in text
     assert "[tool_call] request_approval(" in text
 
@@ -996,7 +1012,7 @@ async def test_turn_log_is_appended_before_mark_processed(
 
     async def mark_processed(event_id: str) -> None:
         log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
-        observed.append(log_path.exists() and f"<!-- turn:{event_id} -->" in log_path.read_text(encoding="utf-8"))
+        observed.append(log_path.exists() and f"<!-- turn:{event_id} at:" in log_path.read_text(encoding="utf-8"))
         await original(event_id)
 
     monkeypatch.setattr(bus, "mark_processed", mark_processed)
@@ -1065,6 +1081,30 @@ async def test_shutdown_cancel_skips_l0_and_restart_resume_records_full_turn(tmp
 
     log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
     text = log_path.read_text(encoding="utf-8")
-    assert text.count("<!-- turn:resume-turn -->") == 1
+    assert text.count("<!-- turn:resume-turn at:") == 1
     assert "write report" in text
     assert "final answer" in text
+
+
+@pytest.mark.anyio
+async def test_context_json_stores_timestamps_without_leaking_into_visible_content(
+    tmp_path: Path, bus: EventBus
+) -> None:
+    from my_agents.interfaces.ag_ui.live import messages as ag_ui_messages
+
+    command = tool_call("t1", "execute_bash", {"command": "echo hi", "timeout_sec": 5})
+    llm = ScriptedModel([reply("", (command,)), reply("done", ())])
+    session = _session(tmp_path, bus, llm, sandbox=FakeSandbox())
+
+    assert await session.run_turn("hello") == "done"
+
+    history = session.history.load()
+    assert [entry["role"] for entry in history] == ["user", "assistant", "tool", "assistant"]
+    for entry in history:
+        assert isinstance(entry["timestamp"], str)
+        assert datetime.fromisoformat(entry["timestamp"]).tzinfo is not None
+    user_content = next(entry["content"] for entry in history if entry["role"] == "user")
+    assert user_content == "hello"
+    assert [m["content"] for m in ag_ui_messages(session) if m["role"] == "user"] == ["hello"]
+    assert all(not str(entry.get("content", "")).startswith("[") for _, entry in session.visible_messages())
+    assert llm.calls[-1][1]["content"] == "hello"
