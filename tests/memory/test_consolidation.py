@@ -215,6 +215,10 @@ evil
         _output(("MEMORY.md", ""), ("memory/l2/topic.md", "body")),
         _output(("MEMORY.md", "- `memory/l2/topic.md`"), ("memory/l2/topic.md", " \n")),
         _output(("MEMORY.md", "- `memory/l2/missing.md`"), ("memory/l2/topic.md", "body")),
+        _output(("MEMORY.md", "- `memory/l2/missing file.md`"), ("memory/l2/topic.md", "body")),
+        _output(("MEMORY.md", "- (memory/l2/missing file.md)"), ("memory/l2/topic.md", "body")),
+        _output(("MEMORY.md", "- [[memory/l2/missing]]"), ("memory/l2/topic.md", "body")),
+        _output(("MEMORY.md", "- [[memory/l2/missing file]]"), ("memory/l2/topic.md", "body")),
         _output(
             ("MEMORY.md", "- `memory/l2/topic.md`"),
             ("memory/l2/Topic.md", "one"),
@@ -609,3 +613,158 @@ def test_unconfigured_manual_endpoint_returns_500_but_builtin_job_exists(tmp_pat
 
     assert response.status_code == 500
     assert response.json()["code"] == "consolidation_failed"
+
+
+def test_stage2_accepts_matching_l2_refs_with_spaces_and_wikilinks(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    output = _output(
+        ("MEMORY.md", "- `memory/l2/topic file.md`\n- [[memory/l2/topic file]]"),
+        ("memory/l2/topic file.md", "body"),
+    )
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(output)).run())
+
+    assert report.updated_l2 == ("memory/l2/topic file.md",)
+    assert vault.read_note("memory/l2/topic file.md") == "body"
+
+
+def test_state_validation_ignores_out_of_scope_paths_and_never_deletes_user(vault: Vault) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    _write(vault, "USER.md", "user content\n")
+    _write(vault, "memory/l2/old.md", "old\n")
+    _write(vault, "memory/l2/sub/evil.md", "keep me\n")
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(_L2_OUTPUT)).run())
+    state = json.loads(vault.read_note(_STATE_PATH))
+    state["managed_l1"] = {"raw/note.md": "USER.md"}
+    state["managed_l2"] = [
+        "USER.md",
+        "memory/l2/../USER.md",
+        "memory/l2/sub/evil.md",
+        "memory/l2/old.md",
+        "memory/l2/topic.md",
+    ]
+    _write(vault, _STATE_PATH, json.dumps(state))
+    _write(vault, "raw/note.md", "v2\n")
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert report.updated_l2 == ("memory/l2/topic.md",)
+    assert vault.read_note("USER.md") == "user content\n"
+    assert vault.read_note("memory/l2/sub/evil.md") == "keep me\n"
+    assert not (vault.root / "memory" / "l2" / "old.md").exists()
+    assert json.loads(vault.read_note(_STATE_PATH))["managed_l2"] == ["memory/l2/topic.md"]
+
+
+def test_state_validation_ignores_unsafe_managed_l1_on_deleted_raw(vault: Vault) -> None:
+    _write(vault, "USER.md", "user content\n")
+    _write(vault, "memory/l1/safe.md", "safe\n")
+    _write(
+        vault,
+        _STATE_PATH,
+        json.dumps(
+            {
+                "raw_digests": {"raw/old.md": "digest"},
+                "managed_l1": {"raw/old.md": "USER.md"},
+                "managed_l2": [],
+            }
+        ),
+    )
+
+    report = asyncio.run(DailyConsolidation(vault, l1_model=_model("unused"), l2_model=_model("unused")).run())
+
+    assert report.processed_raw == ("raw/old.md",)
+    assert vault.read_note("USER.md") == "user content\n"
+    assert vault.read_note("memory/l1/safe.md") == "safe\n"
+
+
+def test_stage2_publish_order_writes_before_deleting_stale_l2(vault: Vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    first_output = _output(("MEMORY.md", "- `memory/l2/old.md`"), ("memory/l2/old.md", "old"))
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(first_output)).run())
+    _write(vault, "raw/note.md", "v2\n")
+    operations: list[tuple[str, str]] = []
+    original_write = vault.write_note
+    original_delete = vault.delete_note
+
+    def spy_write(rel_path: str | Path, content: str) -> Path:
+        operations.append(("write", str(rel_path)))
+        return original_write(rel_path, content)
+
+    def spy_delete(rel_path: str | Path) -> None:
+        operations.append(("delete", str(rel_path)))
+        return original_delete(rel_path)
+
+    monkeypatch.setattr(vault, "write_note", spy_write)
+    monkeypatch.setattr(vault, "delete_note", spy_delete)
+
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    order = [
+        operations.index(("write", "memory/l2/topic.md")),
+        operations.index(("write", "MEMORY.md")),
+        operations.index(("write", _STATE_PATH)),
+        operations.index(("delete", "memory/l2/old.md")),
+    ]
+    assert order == sorted(order)
+
+
+def test_stage2_index_write_failure_keeps_stale_l2_before_rollback(
+    vault: Vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(vault, "raw/note.md", "v1\n")
+    first_output = _output(("MEMORY.md", "- `memory/l2/old.md`"), ("memory/l2/old.md", "old"))
+    asyncio.run(DailyConsolidation(vault, l1_model=_model("L1"), l2_model=_model(first_output)).run())
+    _write(vault, "raw/note.md", "v2\n")
+    deleted: list[str] = []
+    original_delete = vault.delete_note
+
+    def spy_delete(rel_path: str | Path) -> None:
+        deleted.append(str(rel_path))
+        return original_delete(rel_path)
+
+    def fail_index(content: str) -> Path:
+        assert (vault.root / "memory" / "l2" / "old.md").is_file()
+        raise OSError("disk full")
+
+    monkeypatch.setattr(vault, "delete_note", spy_delete)
+    monkeypatch.setattr(vault, "write_memory_index", fail_index)
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(DailyConsolidation(vault, l1_model=_model("L1-v2"), l2_model=_model(_L2_OUTPUT)).run())
+
+    assert "memory/l2/old.md" not in deleted
+    assert vault.read_note("memory/l2/old.md") == "old"
+    assert not (vault.root / "memory" / "l2" / "topic.md").exists()
+
+
+def test_stage2_excludes_l1_files_missing_from_current_state(vault: Vault) -> None:
+    _write(vault, "raw/a.md", "v1\n")
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            DailyConsolidation(
+                vault,
+                l1_model=_model("L1-A"),
+                l2_model=_model("not a valid multi-file output"),
+            ).run()
+        )
+    assert vault.read_note("memory/l1/a.md.md") == "L1-A"
+    (vault.root / "raw" / "a.md").unlink()
+    _write(vault, "raw/b.md", "v2\n")
+    stage2_prompts: list[str] = []
+
+    def respond(messages, info):
+        stage2_prompts.append(str(messages))
+        return ModelResponse(parts=[TextPart(_L2_OUTPUT)])
+
+    report = asyncio.run(
+        DailyConsolidation(
+            vault,
+            l1_model=_model("L1-B"),
+            l2_model=FunctionModel(respond),
+        ).run()
+    )
+
+    assert report.updated_l1 == ("memory/l1/b.md.md",)
+    assert len(stage2_prompts) == 1
+    assert "L1-B" in stage2_prompts[0]
+    assert "L1-A" not in stage2_prompts[0]

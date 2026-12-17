@@ -88,6 +88,7 @@ def _session(
         toolsets=(registry,) if registry else (),
         worker_manager=worker_manager,
         approval_gate=gate,
+        bus=bus,
         vault=vault,
         on_turn_log=on_turn_log,
     )
@@ -982,3 +983,88 @@ async def test_l0_log_failure_does_not_break_turn(tmp_path: Path, bus: EventBus)
     session = _session(tmp_path, bus, ScriptedModel([reply("hello", ())]), on_turn_log=fail)
 
     assert await session.run_turn("hi") == "hello"
+
+
+@pytest.mark.anyio
+async def test_turn_log_is_appended_before_mark_processed(
+    tmp_path: Path, bus: EventBus, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = Vault(tmp_path / "vault")
+    session = _session(tmp_path, bus, ScriptedModel([reply("done")]), vault=vault)
+    original = bus.mark_processed
+    observed: list[bool] = []
+
+    async def mark_processed(event_id: str) -> None:
+        log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
+        observed.append(log_path.exists() and f"<!-- turn:{event_id} -->" in log_path.read_text(encoding="utf-8"))
+        await original(event_id)
+
+    monkeypatch.setattr(bus, "mark_processed", mark_processed)
+
+    assert await session.run_turn("hi", turn_id="ordered") == "done"
+    assert observed == [True]
+
+
+@pytest.mark.anyio
+async def test_failed_turn_does_not_append_completed_l0_entry(tmp_path: Path, bus: EventBus) -> None:
+    vault = Vault(tmp_path / "vault")
+    session = _session(tmp_path, bus, ScriptedModel([RuntimeError("boom")]), vault=vault)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await session.run_turn("fail me", turn_id="failed-turn")
+
+    assert not (vault.root / "raw").exists()
+
+
+@pytest.mark.anyio
+async def test_shutdown_cancel_skips_l0_and_restart_resume_records_full_turn(tmp_path: Path) -> None:
+    db_path = tmp_path / "bus.db"
+    vault = Vault(tmp_path / "vault")
+    history = HistoryStore(tmp_path / "context.json")
+    entered = asyncio.Event()
+
+    class BlockingModel(ScriptedModel):
+        async def answer(self, messages, info):
+            entered.set()
+            await asyncio.Event().wait()
+
+    bus = EventBus(db_path)
+    await bus.start()
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox(), Vault(tmp_path / "vault")),
+        BlockingModel([]),
+        history,
+        bus=bus,
+        vault=vault,
+    )
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(session.run_turn("write report", turn_id="resume-turn"))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await bus.close()
+    assert not (vault.root / "raw").exists()
+
+    resumed = ScriptedModel([reply("final answer")])
+    bus2 = EventBus(db_path)
+    await bus2.start()
+    session2 = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox(), Vault(tmp_path / "vault")),
+        resumed,
+        history,
+        bus=bus2,
+        vault=vault,
+    )
+    try:
+        event = await asyncio.wait_for(bus2.next_event(), 1)
+        assert await session2.handle_event(event) == "final answer"
+        await bus2.mark_processed(event.event_id)
+    finally:
+        await bus2.close()
+
+    log_path = vault.root / "raw" / "conversations" / f"{datetime.now():%Y-%m-%d}.md"
+    text = log_path.read_text(encoding="utf-8")
+    assert text.count("<!-- turn:resume-turn -->") == 1
+    assert "write report" in text
+    assert "final answer" in text

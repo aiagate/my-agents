@@ -239,6 +239,10 @@ def test_append_raw_conversation_turn_id_is_idempotent_across_days(vault: Vault)
     assert vault.append_raw_conversation(entries, when=day2, turn_id="turn-1") is None
     assert not (vault.root / "raw" / "conversations" / "2025-01-03.md").exists()
 
+    day4 = datetime(2025, 1, 5, 4, 0, 0)
+    assert vault.append_raw_conversation(entries, when=day4, turn_id="turn-1") is None
+    assert not (vault.root / "raw" / "conversations" / "2025-01-05.md").exists()
+
     next_path = vault.append_raw_conversation([{"role": "user", "content": "二回目"}], when=day2, turn_id="turn-2")
     assert next_path == vault.root / "raw" / "conversations" / "2025-01-03.md"
     assert "<!-- turn:turn-2 -->" in next_path.read_text(encoding="utf-8")
@@ -333,3 +337,42 @@ def test_git_snapshot_handles_os_error_and_subprocess_error(
     monkeypatch.setattr("my_agents.memory.vault.subprocess.run", fail)
 
     assert vault.git_snapshot("snapshot") is False
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not available")
+def test_git_snapshot_resolves_relative_snapshot_dir_before_use(
+    tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    vault = Vault(tmp_vault, snapshot_git_dir=Path("state/vault_snapshots.git"))
+    vault.ensure_initialized()
+    vault.write_note("raw/note.md", "one\n")
+
+    assert vault._snapshot_git_dir is not None and vault._snapshot_git_dir.is_absolute()
+    assert vault.git_snapshot("relative snapshot") is True
+    assert (tmp_path / "state" / "vault_snapshots.git" / "HEAD").exists()
+    assert not (tmp_vault / ".git").exists()
+    subject = subprocess.run(
+        ["git", f"--git-dir={tmp_path / 'state' / 'vault_snapshots.git'}", "log", "-1", "--pretty=%s"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert subject == "relative snapshot"
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_git_snapshot_rejects_snapshot_dir_overlapping_vault(tmp_vault: Path, tmp_path: Path, nested: bool) -> None:
+    snapshot_dir = tmp_vault / "state" / "vault_snapshots.git" if nested else tmp_path
+    vault = Vault(tmp_vault, snapshot_git_dir=snapshot_dir)
+    vault.ensure_initialized()
+    vault.write_note("raw/note.md", "one\n")
+
+    assert vault.git_snapshot("overlap") is False
+    assert not (tmp_vault / ".git").exists()
+    if nested:
+        assert not snapshot_dir.exists()
+    assert vault._git(snapshot_dir, ["init", "--bare", str(snapshot_dir)], work_tree=False, cwd=tmp_path) is False
+    assert not (tmp_vault / ".git").exists()
+    if nested:
+        assert not snapshot_dir.exists()

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,7 +21,12 @@ _RAW_SUFFIXES = (".md", ".txt", ".csv")
 _THOUGHT_RE = re.compile(r"<(thought|think)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _FILE_HEADER_RE = re.compile(r"^\s*=== FILE: (.+?) ===\s*$")
 _FILE_END_RE = re.compile(r"^\s*=== END ===\s*$")
-_L2_REF_RE = re.compile(r"""memory/l2/[^\s`"'()\[\]<>]+?\.md(?![A-Za-z0-9_.-])""")
+_L2_REF_PATTERNS = (
+    re.compile(r"\[\[\s*memory/l2/([^\]|#\n]+?)(?:#[^\]|\n]*)?(?:\|[^\]\n]*)?\]\]"),
+    re.compile(r"`\s*memory/l2/([^`\n]+?)\s*`"),
+    re.compile(r"\(\s*memory/l2/([^)\n]+?)\s*\)"),
+    re.compile(r"""(?<![\w./-])memory/l2/([^\s`"'()\[\]<>]+?\.md)(?![A-Za-z0-9_.-])"""),
+)
 
 _L1_INSTRUCTIONS = """あなたは会話ログから長期記憶の素材を抽出する日本語アシスタントです。
 以下の規約を必ず守ってください。
@@ -141,6 +147,57 @@ def _l1_relative_path(raw_rel: str) -> Path:
     return Path("memory") / "l1" / f"{inner.as_posix()}.md"
 
 
+def _l2_references(index_content: str) -> list[str]:
+    references: list[str] = []
+    seen: set[str] = set()
+    for pattern in _L2_REF_PATTERNS:
+        for match in pattern.finditer(index_content):
+            reference = f"memory/l2/{match.group(1).strip()}"
+            if not reference.endswith(".md"):
+                reference = f"{reference}.md"
+            if reference not in seen:
+                seen.add(reference)
+                references.append(reference)
+    return references
+
+
+def _is_valid_l1_rel_path(value: str) -> bool:
+    if "\\" in value or not value.startswith("memory/l1/"):
+        return False
+    path = PurePosixPath(value)
+    return (
+        path.as_posix() == value
+        and len(path.parts) >= 3
+        and path.parts[0] == "memory"
+        and path.parts[1] == "l1"
+        and "." not in path.parts
+        and ".." not in path.parts
+    )
+
+
+def _is_valid_l2_rel_path(value: str) -> bool:
+    if "\\" in value or not value.startswith("memory/l2/"):
+        return False
+    path = PurePosixPath(value)
+    return (
+        path.as_posix() == value
+        and len(path.parts) == 3
+        and path.parts[0] == "memory"
+        and path.parts[1] == "l2"
+        and path.parts[2].endswith(".md")
+        and path.parts[2] != ".md"
+        and "." not in path.parts
+        and ".." not in path.parts
+    )
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
 def _revalidate_output(parsed: dict[str, str]) -> tuple[str, dict[str, str]]:
     validated: dict[str, str] = {}
     seen_lower: set[str] = set()
@@ -159,7 +216,7 @@ def _revalidate_output(parsed: dict[str, str]) -> tuple[str, dict[str, str]]:
     l2_paths = {path for path in validated if path != MEMORY_INDEX_NAME}
     if not l2_paths:
         raise _InvalidModelOutput("consolidation output is missing memory/l2/*.md files")
-    for reference in _L2_REF_RE.findall(index_content):
+    for reference in _l2_references(index_content):
         if reference not in l2_paths:
             raise _InvalidModelOutput(f"MEMORY.md references a missing topic file: {reference!r}")
     return index_content, {path: content for path, content in validated.items() if path != MEMORY_INDEX_NAME}
@@ -203,7 +260,9 @@ class DailyConsolidation:
             or not all(isinstance(value, str) for value in managed_l2)
         ):
             return _State({}, {}, ())
-        return _State(dict(raw_digests), dict(managed_l1), tuple(managed_l2))
+        safe_managed_l1 = {key: value for key, value in managed_l1.items() if _is_valid_l1_rel_path(value)}
+        safe_managed_l2 = tuple(value for value in managed_l2 if _is_valid_l2_rel_path(value))
+        return _State(dict(raw_digests), safe_managed_l1, safe_managed_l2)
 
     def _write_state(self, digests: dict[str, str], managed_l1: dict[str, str], managed_l2: list[str]) -> None:
         self._vault.write_note(
@@ -301,7 +360,7 @@ class DailyConsolidation:
             managed_l1.pop(raw_path, None)
 
         processed_raw = tuple(sorted(set(changed) | set(deleted_raw)))
-        l1_paths = self._vault.list_files("memory/l1", suffixes=(".md",))
+        l1_paths = sorted(Path(managed_l1[raw_path]) for raw_path in digests if raw_path in managed_l1)
         if not l1_paths:
             self._write_state(digests, managed_l1, list(state.managed_l2))
             git_committed = await asyncio.to_thread(self._vault.git_snapshot, "chore(memory): daily consolidation")
@@ -327,8 +386,8 @@ class DailyConsolidation:
         parsed = _parse_multi_file(_strip_thoughts(l2_result.output))
         index_content, validated = _revalidate_output(parsed)
         new_l2 = sorted(validated)
-        new_l2_lower = {path.lower() for path in new_l2}
-        stale_l2 = sorted({path for path in state.managed_l2 if path.lower() not in new_l2_lower})
+        new_l2_set = set(new_l2)
+        stale_l2 = sorted({path for path in state.managed_l2 if path not in new_l2_set})
 
         targets = list(dict.fromkeys([MEMORY_INDEX_NAME, *new_l2, *stale_l2, _STATE_PATH]))
         for rel_path in targets:
@@ -345,11 +404,15 @@ class DailyConsolidation:
         try:
             for rel_path in new_l2:
                 self._vault.write_note(rel_path, validated[rel_path])
-            for rel_path in stale_l2:
-                self._vault.delete_note(rel_path)
             if index_updated:
                 self._vault.write_memory_index(index_content)
             self._write_state(digests, managed_l1, new_l2)
+            new_l2_paths = [self._vault._resolve(rel_path) for rel_path in new_l2]
+            for rel_path in stale_l2:
+                old_path = self._vault._resolve(rel_path)
+                if any(_same_file(old_path, new_path) for new_path in new_l2_paths):
+                    continue
+                self._vault.delete_note(rel_path)
         except BaseException:
             self._restore(backups)
             raise

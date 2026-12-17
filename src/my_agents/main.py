@@ -82,11 +82,16 @@ def _is_allowed_host_origin(headers: Mapping[str, str], scheme: str, allowed_hos
     return parts.scheme == scheme and parts.netloc.lower() == host_header.lower()
 
 
-def _validate_no_overlap(workspace_path: Path, vault_path: Path) -> None:
+def _validate_no_overlap(workspace_path: Path, vault_path: Path, snapshot_git_dir: Path) -> None:
     workspace = workspace_path.expanduser().resolve()
     vault = vault_path.expanduser().resolve()
+    snapshots = snapshot_git_dir.expanduser().resolve()
     if workspace == vault or workspace.is_relative_to(vault) or vault.is_relative_to(workspace):
         raise ValueError("workspace_path and obsidian_vault_path must not overlap")
+    if snapshots == vault or snapshots.is_relative_to(vault) or vault.is_relative_to(snapshots):
+        raise ValueError("snapshot_git_dir and obsidian_vault_path must not overlap")
+    if snapshots == workspace or snapshots.is_relative_to(workspace) or workspace.is_relative_to(snapshots):
+        raise ValueError("snapshot_git_dir and workspace_path must not overlap")
 
 
 def create_app(
@@ -105,7 +110,8 @@ def create_app(
     pwa_dist_dir: Path | None = None,
 ) -> FastAPI:
     app_settings = load_settings() if settings is None else settings
-    _validate_no_overlap(app_settings.workspace_path, app_settings.obsidian_vault_path)
+    snapshot_git_dir = app_settings.db_path.expanduser().resolve().parent / "vault_snapshots.git"
+    _validate_no_overlap(app_settings.workspace_path, app_settings.obsidian_vault_path, snapshot_git_dir)
     trusted_hosts = {host.lower() for host in _DEFAULT_TRUSTED_HOSTS | (allowed_hosts or set())}
     if app_settings.public_host:
         trusted_hosts.add(app_settings.public_host.lower())
@@ -117,7 +123,7 @@ def create_app(
     vault = Vault(
         app_settings.obsidian_vault_path,
         profile_dir=app_settings.agent_profile_dir,
-        snapshot_git_dir=app_settings.db_path.parent / "vault_snapshots.git",
+        snapshot_git_dir=snapshot_git_dir,
     )
 
     def consolidation_model(explicit: Model | None, configured_name: str) -> Model | None:

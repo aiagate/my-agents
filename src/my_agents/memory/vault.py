@@ -7,9 +7,9 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 MEMORY_INDEX_NAME = "MEMORY.md"
 
@@ -123,7 +123,7 @@ class Vault:
         # containment checks work on resolved paths.
         self._root = Path(root).expanduser()
         self._profile_dir = profile_dir.strip()
-        self._snapshot_git_dir = Path(snapshot_git_dir).expanduser() if snapshot_git_dir is not None else None
+        self._snapshot_git_dir = Path(snapshot_git_dir).expanduser().resolve() if snapshot_git_dir is not None else None
 
     @property
     def root(self) -> Path:
@@ -242,13 +242,8 @@ class Vault:
         rel_path = Path("raw") / "conversations" / f"{timestamp:%Y-%m-%d}.md"
         marker = f"<!-- turn:{turn_id} -->" if turn_id else None
         if marker is not None:
-            yesterday = timestamp - timedelta(days=1)
-            for candidate in (
-                rel_path,
-                Path("raw") / "conversations" / f"{yesterday:%Y-%m-%d}.md",
-            ):
-                candidate_path = self._resolve(candidate)
-                if candidate_path.exists() and marker in self._read_file(candidate_path):
+            for candidate in self.list_files("raw/conversations", suffixes=(".md",)):
+                if marker in self._read_file(self._resolve(candidate)):
                     return None
         path = self._resolve(rel_path)
         block_body = "\n\n".join(sections)
@@ -279,28 +274,38 @@ class Vault:
             os.close(fd)
         return path
 
+    def _snapshot_git_dir_outside_vault(self) -> Path | None:
+        if self._snapshot_git_dir is None:
+            return None
+        git_dir = self._snapshot_git_dir.resolve()
+        vault_root = self._resolved_root()
+        if git_dir == vault_root or git_dir.is_relative_to(vault_root) or vault_root.is_relative_to(git_dir):
+            _LOG.warning("vault snapshot git dir overlaps the vault: %s", git_dir)
+            return None
+        return git_dir
+
     def git_snapshot(self, message: str) -> bool:
         """Commit all Vault changes into the isolated host snapshot repository."""
-        git_dir = self._snapshot_git_dir
+        git_dir = self._snapshot_git_dir_outside_vault()
         if git_dir is None:
             return False
         try:
             if not (git_dir / "HEAD").exists():
                 git_dir.parent.mkdir(parents=True, exist_ok=True)
                 initialized = self._git(git_dir, ["init", "--bare", str(git_dir)], work_tree=False, cwd=git_dir.parent)
-                if initialized.returncode != 0:
+                if initialized is False or initialized.returncode != 0:
                     return False
             added = self._git(git_dir, ["add", "-A"])
-            if added.returncode != 0:
+            if added is False or added.returncode != 0:
                 return False
             staged = self._git(git_dir, ["diff", "--cached", "--quiet"])
-            if staged.returncode != 1:
+            if staged is False or staged.returncode != 1:
                 return False
             committed = self._git(git_dir, ["commit", "-m", message])
         except (OSError, subprocess.SubprocessError) as exc:
             _LOG.warning("vault git snapshot failed: %s", exc)
             return False
-        return committed.returncode == 0
+        return committed is not False and committed.returncode == 0
 
     def _git(
         self,
@@ -309,15 +314,24 @@ class Vault:
         *,
         work_tree: bool = True,
         cwd: Path | None = None,
-    ) -> subprocess.CompletedProcess[bytes]:
+    ) -> subprocess.CompletedProcess[bytes] | Literal[False]:
+        resolved_git_dir = git_dir.resolve()
+        vault_root = self._resolved_root()
+        if (
+            resolved_git_dir == vault_root
+            or resolved_git_dir.is_relative_to(vault_root)
+            or vault_root.is_relative_to(resolved_git_dir)
+        ):
+            _LOG.warning("vault snapshot git dir overlaps the vault: %s", resolved_git_dir)
+            return False
         argv = ["git", *_GIT_CONFIG_ARGS]
         if work_tree:
-            argv.extend([f"--git-dir={git_dir}", f"--work-tree={self._root}"])
+            argv.extend([f"--git-dir={resolved_git_dir}", f"--work-tree={vault_root}"])
         argv.extend(args)
         env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
         return subprocess.run(
             argv,
-            cwd=cwd or self._root,
+            cwd=cwd or vault_root,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=_GIT_TIMEOUT_SEC,

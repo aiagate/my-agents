@@ -235,6 +235,8 @@ class ForegroundSession:
             self._owner = self.bus.checkpoint(turn_id) if self.bus else None
             with self._owner.activate() if self._owner else nullcontext():
                 result = await self._execute_turn(user_message, on_message, on_delta, event, turn_log)
+            if turn_log.persisted and (not heartbeat or turn_log.committed) and turn_log.entries:
+                self._append_turn_log(turn_log.entries, turn_id)
             if self.bus and not event:
                 await self.bus.mark_processed(turn_id)
             return result
@@ -243,8 +245,11 @@ class ForegroundSession:
             if heartbeat and self._heartbeat_hidden:
                 result = ""
                 return ""
-            if self.bus and self._owner and self._owner.data.get("stopped"):
-                await self.bus.mark_interrupted(turn_id)
+            if self._owner and self._owner.data.get("stopped"):
+                if turn_log.persisted and (not heartbeat or turn_log.committed) and turn_log.entries:
+                    self._append_turn_log(turn_log.entries, turn_id)
+                if self.bus:
+                    await self.bus.mark_interrupted(turn_id)
             raise
         except Exception:
             turn_status = "error"
@@ -252,8 +257,6 @@ class ForegroundSession:
                 await self.bus.mark_failed(turn_id)
             raise
         finally:
-            if turn_log.persisted and (not heartbeat or turn_log.committed) and turn_log.entries:
-                self._append_turn_log(turn_log.entries, turn_id)
             heartbeat_revealed = not self._heartbeat_hidden
             self._heartbeat_hidden = False
             self._owner = None
