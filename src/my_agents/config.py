@@ -22,6 +22,7 @@ class Settings(BaseModel):
     consolidation_l2_model: str = ""
     llm_timeout_sec: float = 300.0
     searxng_port: int | None = None
+    mac_calendar_enabled: bool = False
     mcp_config_path: Path | None = None
     obsidian_vault_path: Path = Path.home() / ".my-agents" / "vault"
     agent_profile_dir: str = "agents/default"
