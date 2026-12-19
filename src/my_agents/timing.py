@@ -97,6 +97,7 @@ def record(
     event_type: str | None = None,
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    cache_read_tokens: int | None = None,
     time_to_first_chunk_ms: float | None = None,
 ) -> None:
     try:
@@ -128,6 +129,7 @@ def record(
             ("event_type", event_type),
             ("input_tokens", input_tokens),
             ("output_tokens", output_tokens),
+            ("cache_read_tokens", cache_read_tokens),
             ("time_to_first_chunk_ms", time_to_first_chunk_ms),
         ):
             if value is not None:
@@ -202,6 +204,14 @@ def _tokens(attrs: Any, key: str) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _cache_read_tokens(attrs: Any) -> int | None:
+    for key in ("gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.details.cache_read_tokens"):
+        value = attrs.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
+
+
 class _LocalSpanProcessor(SpanProcessor):
     """Convert Pydantic AI model/tool spans into the existing local timing JSON lines."""
 
@@ -258,6 +268,10 @@ class _LocalSpanProcessor(SpanProcessor):
                 if status == "ok" and "gen_ai.response.model" in attrs:
                     extra["input_tokens"] = _tokens(attrs, "input")
                     extra["output_tokens"] = _tokens(attrs, "output")
+                    # Pydantic AI 2.81 omits zero-valued cache reads, so absence stays missing instead of 0.
+                    cache_read = _cache_read_tokens(attrs)
+                    if cache_read is not None:
+                        extra["cache_read_tokens"] = cache_read
                 # Pydantic AI's streaming-only metric: first chunk surfaced to the consumer, text or tool call.
                 # Non-streaming requests have no such attribute and are left absent.
                 ttfc = attrs.get("gen_ai.response.time_to_first_chunk")

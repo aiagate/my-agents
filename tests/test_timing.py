@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -12,6 +13,7 @@ from models import ScriptedModel, call, reply
 from opentelemetry import trace
 from pydantic_ai import FunctionToolset
 from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models import CompletedStreamedResponse
 from pydantic_ai.usage import RequestUsage
 
 from my_agents import timing
@@ -45,6 +47,7 @@ _ALLOWED_KEYS = {
     "event_type",
     "input_tokens",
     "output_tokens",
+    "cache_read_tokens",
     "time_to_first_chunk_ms",
 }
 
@@ -443,6 +446,7 @@ async def test_streaming_first_chunk_time_is_recorded_not_first_text(tmp_path: P
     assert models[0]["time_to_first_chunk_ms"] <= models[0]["duration_ms"] + 5
     assert models[1]["time_to_first_chunk_ms"] >= 20
     assert all("input_tokens" in entry and "output_tokens" in entry for entry in models)
+    assert all("cache_read_tokens" not in entry for entry in models)
     _assert_redacted(timing_logs)
 
 
@@ -457,7 +461,7 @@ async def test_tokens_are_recorded_and_non_streaming_has_no_first_chunk_time(
     await bus.start()
     response = ModelResponse(
         parts=[TextPart("SECRET_WORKER_OUTPUT")],
-        usage=RequestUsage(input_tokens=123, output_tokens=45),
+        usage=RequestUsage(input_tokens=123, output_tokens=45, cache_read_tokens=100),
     )
     manager = BackgroundWorkerManager(bus.publish, harness, ScriptedModel([response]), jobs=store)
     job = await store.create_job("9" * 32, {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running")
@@ -470,7 +474,59 @@ async def test_tokens_are_recorded_and_non_streaming_has_no_first_chunk_time(
     assert model["status"] == "ok"
     assert model["input_tokens"] == 123
     assert model["output_tokens"] == 45
+    assert model["cache_read_tokens"] == 100
     assert "time_to_first_chunk_ms" not in model
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_cache_read_tokens_are_recorded_for_streaming_foreground(tmp_path: Path, timing_logs: list[str]) -> None:
+    response = ModelResponse(
+        parts=[TextPart("SECRET_REPLY")],
+        usage=RequestUsage(input_tokens=12000, output_tokens=45, cache_read_tokens=11776),
+    )
+
+    class UsageStreamingModel(ScriptedModel):
+        @asynccontextmanager
+        async def request_stream(self, messages, model_settings, model_request_parameters, run_context=None):
+            await asyncio.sleep(0.01)
+            yield CompletedStreamedResponse(
+                response, model_request_parameters=model_request_parameters, replay_events=True
+            )
+
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        UsageStreamingModel(),
+        HistoryStore(tmp_path / "context.json"),
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="c" * 32) == "SECRET_REPLY"
+    model = next(entry for entry in _logs(timing_logs) if entry["span"] == "model_request")
+    assert model["input_tokens"] == 12000
+    assert model["output_tokens"] == 45
+    assert model["cache_read_tokens"] == 11776
+    assert model["time_to_first_chunk_ms"] >= 0
+    _assert_redacted(timing_logs)
+
+
+def test_cache_read_tokens_distinguish_missing_zero_and_fallback(timing_logs: list[str]) -> None:
+    tracer = timing._TRACER_PROVIDER.get_tracer("timing-test")
+    base = {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.response.model": "test-model",
+        "gen_ai.usage.input_tokens": 10,
+    }
+    cases = (
+        base,
+        {**base, "gen_ai.usage.cache_read.input_tokens": 0},
+        {**base, "gen_ai.usage.details.cache_read_tokens": 4},
+        {**base, "gen_ai.usage.cache_read.input_tokens": 6, "gen_ai.usage.details.cache_read_tokens": 4},
+        {**base, "gen_ai.usage.cache_read.input_tokens": -1},
+    )
+    for attrs in cases:
+        with tracer.start_as_current_span("chat test-model", attributes=attrs):
+            pass
+    models = [entry for entry in _logs(timing_logs) if entry["span"] == "model_request"]
+    assert [entry.get("cache_read_tokens") for entry in models] == [None, 0, 4, 6, None]
     _assert_redacted(timing_logs)
 
 
@@ -494,6 +550,7 @@ async def test_cancelled_model_request_is_marked_without_tokens(tmp_path: Path, 
     assert turn["status"] == "cancelled"
     assert "input_tokens" not in model
     assert "output_tokens" not in model
+    assert "cache_read_tokens" not in model
     assert "time_to_first_chunk_ms" not in model
     _assert_redacted(timing_logs)
 
