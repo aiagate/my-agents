@@ -42,6 +42,7 @@ from my_agents.execution.approval import ApprovalRequest
 from my_agents.memory.vault import Vault
 
 from .history import HistoryError, model_history
+from .pruning import cua_screenshot_pruning
 
 _LOG = logging.getLogger(__name__)
 
@@ -504,7 +505,7 @@ class ForegroundSession:
                     message_history=prior,
                     instructions=system_prompt,
                     toolsets=[*self.harness.web_tools(), *self.harness.mcp_toolsets()],
-                    capabilities=[hooks, timing.supplement()],
+                    capabilities=[hooks, cua_screenshot_pruning(), timing.supplement()],
                     event_stream_handler=stream,
                     metadata=timing.span_metadata(
                         actor="foreground",

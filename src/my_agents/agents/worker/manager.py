@@ -9,6 +9,7 @@ from pydantic_ai import Agent, FunctionToolset, ModelRetry, RunContext, UsageLim
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolReturn, ToolReturnPart
 
 from my_agents import recovery, timing
+from my_agents.agents.conversation.pruning import cua_screenshot_pruning
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.events.models import WorkerCompletedEvent
@@ -182,6 +183,7 @@ class BackgroundWorkerManager:
                 run_id=job.job_id,
                 capabilities=[
                     approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished),
+                    cua_screenshot_pruning(),
                     timing.supplement(),
                 ],
                 usage_limits=UsageLimits(request_limit=None),
