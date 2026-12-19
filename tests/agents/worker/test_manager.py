@@ -21,6 +21,7 @@ from my_agents.config import SandboxMode, Settings
 from my_agents.events import EventBus, WorkerCompletedEvent
 from my_agents.execution import BashResult
 from my_agents.execution.approval import ApprovalGate
+from my_agents.scheduling import AgentScheduler
 
 
 @pytest.fixture
@@ -131,6 +132,47 @@ async def test_worker_calendar_tools(tmp_path: Path, bus: EventBus, store: SQLit
             read.assert_not_called()
     finally:
         await manager.stop()
+
+
+@pytest.mark.anyio
+async def test_worker_schedules_task_with_shared_scheduler(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
+    scheduler = AgentScheduler(bus.publish)
+    scheduler.start()
+    llm = ScriptedModel(
+        [
+            reply(
+                "",
+                [
+                    call(
+                        "schedule",
+                        "schedule_task",
+                        {"task": {"job_id": "worker-task", "prompt": "check things", "hour": 7, "minute": 15}},
+                    )
+                ],
+            ),
+            reply("scheduled", ()),
+        ]
+    )
+    manager = BackgroundWorkerManager(
+        bus.publish,
+        AgentHarness(_settings(tmp_path), FakeSandbox(), scheduler=scheduler),
+        llm,
+        jobs=store,
+    )
+    try:
+        await manager.start()
+        job = await manager.submit("schedule it")
+        done = await _wait_job(manager, job.job_id)
+
+        assert done.result_summary == "scheduled"
+        [scheduled] = scheduler.list_jobs(builtin=False)
+        assert (scheduled.id, scheduled.args[2]) == ("worker-task", "check things")
+        assert "Use schedule_task" in llm.calls[0][0]["content"]
+    finally:
+        await manager.stop()
+        scheduler.stop()
 
 
 @pytest.mark.anyio

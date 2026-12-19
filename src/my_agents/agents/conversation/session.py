@@ -40,7 +40,6 @@ from my_agents.events.models import (
 from my_agents.events.store import EventBus
 from my_agents.execution.approval import ApprovalRequest
 from my_agents.memory.vault import Vault
-from my_agents.scheduling import AgentScheduler
 
 from .history import HistoryError, model_history
 
@@ -91,7 +90,6 @@ class ForegroundSession:
         toolsets: tuple[AbstractToolset, ...] = (),
         worker_manager: BackgroundWorkerManager | None = None,
         approval_gate=None,
-        scheduler: AgentScheduler | None = None,
         bus: EventBus | None = None,
         on_turn_log: Callable[[Sequence[Mapping[str, Any]]], Any] | None = None,
         vault: Vault | None = None,
@@ -108,11 +106,9 @@ class ForegroundSession:
             shared.append(worker_manager.toolset())
         if approval_gate is not None:
             shared.append(approval_tools(approval_gate))
-        if scheduler is not None:
-            shared.append(scheduler.toolset())
         self.agent = Agent(llm, toolsets=shared)
         self.agent.instrument = timing.INSTRUMENTATION
-        self.scheduler = scheduler
+        self.scheduler = harness.scheduler
         self._approval_gate = approval_gate
         if approval_gate is not None:
             approval_gate.on_change = self._notify_change

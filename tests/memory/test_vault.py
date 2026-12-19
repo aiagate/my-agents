@@ -59,6 +59,7 @@ def test_prompt_notes_combine_shared_and_profile_files(tmp_vault: Path) -> None:
         "SOUL.md": "profile soul",
         "IDENTITY.md": "profile identity",
         "AGENTS.md": "profile agents",
+        "TOOLS.md": "profile tools",
         "USER.md": "shared user",
         "MEMORY.md": "shared memory",
         "PROACTIVE_PREFERENCES.md": "profile proactive",

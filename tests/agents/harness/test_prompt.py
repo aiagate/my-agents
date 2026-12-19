@@ -68,7 +68,7 @@ def test_build_system_prompt(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("foreground", "expected"),
     [
-        (True, ["SOUL", "IDENTITY", "AGENTS", "USER", "MEMORY", "PROACTIVE_PREFERENCES"]),
+        (True, ["SOUL", "IDENTITY", "AGENTS", "TOOLS", "USER", "MEMORY", "PROACTIVE_PREFERENCES"]),
         (False, ["AGENTS", "TOOLS", "USER", "MEMORY"]),
     ],
 )

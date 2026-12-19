@@ -20,6 +20,12 @@ from my_agents.validation import NonEmpty
 
 _LOG = logging.getLogger(__name__)
 
+SCHEDULE_TASK_INSTRUCTIONS = (
+    "Use schedule_task for daily tasks and reminders. Resolve relative dates in scheduler "
+    "time unless specified. Clarify ambiguous times. Only report success on created=true. Include "
+    "the name and next_run_time with timezone. Explain failures and offer PWA settings for name conflicts."
+)
+
 # User schedules live in the persistent (or memory) default store. Harness jobs
 # live in a per-process memory store so re-registering them on startup can never
 # replace or delete a user job that happens to share the id.
@@ -180,13 +186,7 @@ class AgentScheduler:
         )
 
     def toolset(self) -> FunctionToolset:
-        tools = FunctionToolset(
-            instructions=(
-                "Use schedule_task for daily tasks and reminders. Resolve relative dates in scheduler "
-                "time unless specified. Clarify ambiguous times. Only report success on created=true. Include "
-                "the name and next_run_time with timezone. Explain failures and offer PWA settings for name conflicts."
-            )
-        )
+        tools = FunctionToolset(instructions=SCHEDULE_TASK_INSTRUCTIONS)
 
         @tools.tool_plain
         async def schedule_task(task: DailySchedule | OnceSchedule) -> dict:

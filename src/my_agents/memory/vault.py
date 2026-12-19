@@ -20,6 +20,7 @@ _FOREGROUND_NOTES = (
     "SOUL.md",
     "IDENTITY.md",
     "AGENTS.md",
+    "TOOLS.md",
     "USER.md",
     "MEMORY.md",
     "PROACTIVE_PREFERENCES.md",

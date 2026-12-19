@@ -185,9 +185,8 @@ async def test_prompt_notes_follow_current_event_and_reload_between_turns(tmp_pa
 
     direct, proactive, next_turn = (call[0]["content"] for call in llm.calls)
     for prompt in (direct, proactive, next_turn):
-        for name in ("IDENTITY", "USER", "AGENTS", "MEMORY", "PROACTIVE_PREFERENCES"):
+        for name in ("IDENTITY", "TOOLS", "USER", "AGENTS", "MEMORY", "PROACTIVE_PREFERENCES"):
             assert f"sentinel-{name}" in prompt
-        assert "sentinel-TOOLS" not in prompt
     assert "sentinel-SOUL" in direct
     assert "updated-persona" in proactive and "updated-persona" in next_turn
     assert "sentinel-SOUL" not in next_turn
@@ -829,7 +828,7 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
     )
     scheduler = AgentScheduler(bus.publish)
     scheduler.start()
-    harness = AgentHarness(settings, FakeSandbox(), vault)
+    harness = AgentHarness(settings, FakeSandbox(), vault, scheduler=scheduler)
     workers = BackgroundWorkerManager(bus.publish, harness, ScriptedModel([reply("bg")]), jobs=store)
     gate = ApprovalGate()
     llm = ScriptedModel(
@@ -850,7 +849,6 @@ async def test_foreground_prefix_and_tools_stay_identical_across_turn_types(
         HistoryStore(tmp_path / "context.json"),
         worker_manager=workers,
         approval_gate=gate,
-        scheduler=scheduler,
     )
     try:
         await session.handle_event(UserMessageEvent(text="first"))

@@ -153,20 +153,19 @@ def create_app(
             push.notify("approval", event.request_id)
 
     gate = ApprovalGate(on_request=notify_approval)
-    harness = AgentHarness(app_settings, bash, vault)
-    jobs = SQLiteJobStore(app_settings.db_path)
-    workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
-
     scheduler = AgentScheduler(
         event_bus.publish, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db")
     )
+    harness = AgentHarness(app_settings, bash, vault, scheduler=scheduler if enable_scheduler else None)
+    jobs = SQLiteJobStore(app_settings.db_path)
+    workers = BackgroundWorkerManager(event_bus.publish, harness, worker_llm or chat_llm, jobs=jobs, approval_gate=gate)
+
     session = ForegroundSession(
         harness,
         chat_llm,
         store,
         worker_manager=workers,
         bus=event_bus,
-        scheduler=scheduler if enable_scheduler else None,
         toolsets=toolsets,
         approval_gate=gate,
         vault=vault,

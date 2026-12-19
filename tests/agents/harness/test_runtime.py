@@ -17,6 +17,7 @@ from pydantic_ai.toolsets import PrefixedToolset
 from pydantic_ai.usage import RunUsage
 
 from my_agents.agents.harness import AgentHarness
+from my_agents.agents.harness.mac_calendar import calendar_tools
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.config import Settings
 from my_agents.execution import BashResult
@@ -64,6 +65,56 @@ def test_without_mcp_config_no_toolsets(tmp_path: Path) -> None:
 
     assert harness.mcp_toolsets() == []
     assert set(harness.tools().tools) == {"execute_bash", "view_media"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("scheduler_enabled", "calendar_enabled"),
+    [(False, False), (False, True), (True, False), (True, True)],
+)
+async def test_shared_tool_sets_match_between_foreground_and_worker(
+    tmp_path: Path, scheduler_enabled: bool, calendar_enabled: bool
+) -> None:
+    from my_agents.main import create_app
+
+    settings = _settings(tmp_path).model_copy(update={"mac_calendar_enabled": calendar_enabled})
+    parent = ScriptedModel([reply("parent done", ())] * 4)
+    worker = ScriptedModel([reply("worker done", ())])
+    app = create_app(
+        settings,
+        llm=parent,
+        worker_llm=worker,
+        bash_sandbox=FakeSandbox(),
+        enable_scheduler=scheduler_enabled,
+    )
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        assert await app.state.session.run_turn("hello") == "parent done"
+        job = await app.state.workers.submit("work")
+        while (await app.state.workers.get_job(job.job_id)).status != "completed":
+            await asyncio.sleep(0.01)
+
+    parent_tools = {
+        tool.name: (tool.description, tool.parameters_json_schema)
+        for tool in parent.respond.await_args_list[0].kwargs["tools"]
+    }
+    worker_tools = {
+        tool.name: (tool.description, tool.parameters_json_schema)
+        for tool in worker.respond.await_args_list[0].kwargs["tools"]
+    }
+    assert set(parent_tools) - set(worker_tools) == {"dispatch_worker", "list_workers", "stop_worker"}
+    assert set(worker_tools) - set(parent_tools) == set()
+    assert {name: spec for name, spec in parent_tools.items() if name in worker_tools} == worker_tools
+    assert ("schedule_task" in parent_tools) is scheduler_enabled
+    assert ("schedule_task" in worker_tools) is scheduler_enabled
+    assert (set(calendar_tools().tools) <= set(parent_tools)) is calendar_enabled
+    assert (set(calendar_tools().tools) <= set(worker_tools)) is calendar_enabled
+
+    parent_prompt = parent.calls[0][0]["content"]
+    worker_prompt = worker.calls[0][0]["content"]
+    assert parent_prompt.startswith("## Conversation")
+    assert worker_prompt.startswith("## Background work")
+    assert ("Use schedule_task" in parent_prompt) is scheduler_enabled
+    assert ("Use schedule_task" in worker_prompt) is scheduler_enabled
 
 
 @pytest.mark.anyio

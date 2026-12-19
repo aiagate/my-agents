@@ -12,6 +12,7 @@ from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 
 from my_agents.config import Settings
 from my_agents.execution import BashExecutor
+from my_agents.scheduling import SCHEDULE_TASK_INSTRUCTIONS, AgentScheduler
 
 from .mac_calendar import calendar_tools
 from .prompt import build_system_prompt, resolve_agent_paths
@@ -59,16 +60,22 @@ class AgentHarness:
     settings: Settings
     bash: BashExecutor
     notes: PromptNotes | None = None
+    scheduler: AgentScheduler | None = None
 
     def tools(self) -> FunctionToolset:
-        tools = execution_tools(
+        base = execution_tools(
             self.bash,
             host_workspace_path=getattr(self.bash, "workspace_path", self.settings.workspace_path),
             host_vault_path=getattr(self.bash, "vault_path", self.settings.obsidian_vault_path),
         )
         if self.settings.mac_calendar_enabled:
             for tool in calendar_tools().tools.values():
-                tools.add_tool(tool)
+                base.add_tool(tool)
+        if self.scheduler is None:
+            return base
+        tools = FunctionToolset(instructions=SCHEDULE_TASK_INSTRUCTIONS)
+        for tool in (*base.tools.values(), *self.scheduler.toolset().tools.values()):
+            tools.add_tool(tool)
         return tools
 
     def web_tools(self) -> list[AbstractToolset]:
