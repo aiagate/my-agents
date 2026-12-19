@@ -6,11 +6,11 @@ import base64
 import binascii
 import hashlib
 import json
-import re
 from typing import Any
 
+from my_agents.screenshot_keys import is_screenshot_key, screenshot_key
+
 _IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
-_KEY_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _screenshot(block: dict[str, Any]) -> tuple[str, bytes | None, str] | None:
@@ -22,9 +22,11 @@ def _screenshot(block: dict[str, Any]) -> tuple[str, bytes | None, str] | None:
         raw = base64.b64decode(data.encode("ascii") + b"=" * (-len(data) % 4), altchars=b"-_", validate=True)
     except (UnicodeEncodeError, binascii.Error, ValueError):
         raw = None
-    digest = hashlib.sha256(
-        media_type.encode("ascii") + b"\0" + (raw if raw is not None else data.encode("utf-8"))
-    ).hexdigest()
+    digest = (
+        screenshot_key(media_type, raw)
+        if raw is not None
+        else hashlib.sha256(media_type.encode("ascii") + b"\0" + data.encode("utf-8")).hexdigest()
+    )
     return media_type, raw or None, digest
 
 
@@ -60,7 +62,7 @@ def sanitize_tool_content(content: str) -> str:
 
 def find_screenshot(content: str, key: str) -> tuple[str, bytes] | None:
     """Return the image matching a content key, never another image at an old index."""
-    if not _KEY_RE.fullmatch(key):
+    if not is_screenshot_key(key):
         return None
     blocks = _blocks(content)
     if blocks is None:

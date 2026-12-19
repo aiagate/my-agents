@@ -6,10 +6,17 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic_ai import Agent, FunctionToolset, ModelRetry, RunContext, UsageLimits
-from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolReturn, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelRequest,
+    ModelResponse,
+    ToolReturn,
+    ToolReturnPart,
+)
 
 from my_agents import recovery, timing
-from my_agents.agents.conversation.pruning import cua_screenshot_pruning
+from my_agents.agents.conversation.pruning import cua_screenshot_pruning, cua_screenshot_recall_toolset
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.tool import approval_hooks, approval_tools
 from my_agents.events.models import WorkerCompletedEvent
@@ -53,7 +60,7 @@ class BackgroundWorkerManager:
         approval_gate: ApprovalGate | None = None,
     ):
         self.publish, self.harness, self.jobs = publish, harness, jobs
-        tools = [harness.tools()]
+        tools = [harness.tools(), cua_screenshot_recall_toolset(self._job_messages)]
         if approval_gate is not None:
             tools.append(approval_tools(approval_gate))
         self.gate = approval_gate
@@ -61,6 +68,15 @@ class BackgroundWorkerManager:
         self.agent.instrument = timing.INSTRUMENTATION
         self._tasks: dict[str, tuple[asyncio.Task, float]] = {}
         self.on_status: Callable[[JobRecord, str], None] | None = None
+
+    def _job_messages(self, ctx: RunContext[Any]) -> list[ModelMessage]:
+        owner = recovery.current.get()
+        if owner is None or not isinstance(ctx.run_id, str) or owner.owner != f"job:{ctx.run_id}":
+            return []
+        raw = owner.data.get("messages")
+        if not isinstance(raw, str) or not raw:
+            return []
+        return ModelMessagesTypeAdapter.validate_json(raw)
 
     def _notify_status(self, job: JobRecord) -> None:
         if self.on_status is not None:
@@ -183,7 +199,7 @@ class BackgroundWorkerManager:
                 run_id=job.job_id,
                 capabilities=[
                     approval_hooks(response_received, process_history=save_history, after_tool_execute=tool_finished),
-                    cua_screenshot_pruning(),
+                    cua_screenshot_pruning(self._job_messages),
                     timing.supplement(),
                 ],
                 usage_limits=UsageLimits(request_limit=None),

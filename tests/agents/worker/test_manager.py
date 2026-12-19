@@ -1,18 +1,21 @@
 """Background worker manager: submission, lifecycle events and in-process tools."""
 
 import asyncio
+import base64
 import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from mcp_server import write_mcp_server
 from models import ScriptedModel, call, reply
 from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models.function import FunctionModel
 
+from my_agents.agents.conversation.history import model_history
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.harness.mac_calendar import calendar_tools
 from my_agents.agents.worker.manager import BackgroundWorkerManager
@@ -22,6 +25,7 @@ from my_agents.events import EventBus, WorkerCompletedEvent
 from my_agents.execution import BashResult
 from my_agents.execution.approval import ApprovalGate
 from my_agents.scheduling import AgentScheduler
+from my_agents.screenshot_keys import screenshot_key
 
 
 @pytest.fixture
@@ -414,7 +418,12 @@ async def approval_worker(messages, info):
     last = messages[-1].parts[-1]
     if last.part_kind == "tool-return":
         return reply("approved" if info.function_tools else "denied")
-    assert {t.name for t in info.function_tools} == {"execute_bash", "view_media", "request_approval"}
+    assert {t.name for t in info.function_tools} == {
+        "execute_bash",
+        "view_media",
+        "view_cua_screenshot",
+        "request_approval",
+    }
     return reply("", [call("ask", "request_approval", {"action": "click"})])
 
 
@@ -455,3 +464,108 @@ async def test_parent_can_stop_one_worker_during_approval(
         assert (await store.get_job(second)).status == "completed"
     finally:
         await manager.stop()
+
+
+def _worker_png(tag: bytes) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + tag
+
+
+def _worker_pair(index: int, raw: bytes) -> list[dict[str, Any]]:
+    block = {
+        "kind": "binary",
+        "data": base64.urlsafe_b64encode(raw).decode(),
+        "media_type": "image/png",
+        "vendor_metadata": None,
+        "identifier": "dummy",
+    }
+    return [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": f"call-{index}",
+                    "type": "function",
+                    "function": {"name": "cua_get_window_state", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": f"call-{index}",
+            "content": json.dumps([block, f"text-{index}"], ensure_ascii=False, separators=(",", ":")),
+        },
+    ]
+
+
+def _worker_history(images: list[bytes]) -> list[dict[str, Any]]:
+    history: list[dict[str, Any]] = [{"role": "user", "content": "inspect screenshots"}]
+    for index, raw in enumerate(images):
+        history.extend(_worker_pair(index, raw))
+    return history
+
+
+async def _seed_worker_job(store: SQLiteJobStore, job_id: str, images: list[bytes]) -> None:
+    await store.create_job(job_id, {"prompt": "inspect", "timeout_sec": None}, status="running")
+    messages = model_history(_worker_history(images))
+    store.checkpoint(job_id).save(messages=ModelMessagesTypeAdapter.dump_json(messages).decode())
+
+
+@pytest.mark.anyio
+async def test_worker_recalls_own_hidden_cua_image_only_for_next_request(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
+    images = [_worker_png(f"worker-{index}".encode()) for index in range(10)]
+    first_key = screenshot_key("image/png", images[0])
+    second_key = screenshot_key("image/png", images[1])
+    await _seed_worker_job(store, "job-recall", images)
+    llm = ScriptedModel(
+        [
+            reply("", (call("r1", "view_cua_screenshot", {"key": first_key, "timeout_sec": 5}),)),
+            reply("", (call("r2", "view_cua_screenshot", {"key": second_key, "timeout_sec": 5}),)),
+            reply("worker saw both"),
+        ]
+    )
+    manager = BackgroundWorkerManager(bus.publish, AgentHarness(_settings(tmp_path), FakeSandbox()), llm, jobs=store)
+    job = await store.get_job("job-recall")
+    await manager._run(job)
+
+    assert (await store.get_job("job-recall")).result_summary == "worker saw both"
+    first_b64 = base64.urlsafe_b64encode(images[0]).decode()
+    second_b64 = base64.urlsafe_b64encode(images[1]).decode()
+    initial = json.dumps(llm.calls[0], ensure_ascii=False)
+    assert first_b64 not in initial and second_b64 not in initial
+    assert first_key in initial
+    after_first = json.dumps(llm.calls[1], ensure_ascii=False)
+    assert first_b64 in after_first and second_b64 not in after_first
+    after_second = json.dumps(llm.calls[2], ensure_ascii=False)
+    assert second_b64 in after_second and first_b64 not in after_second
+
+
+@pytest.mark.anyio
+async def test_worker_recall_rejects_another_jobs_image_and_uses_its_own(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
+    own_images = [_worker_png(f"own-{index}".encode()) for index in range(10)]
+    other_image = _worker_png(b"other-job-secret")
+    own_key = screenshot_key("image/png", own_images[0])
+    other_key = screenshot_key("image/png", other_image)
+    await _seed_worker_job(store, "job-own", own_images)
+    await _seed_worker_job(store, "job-other", [other_image])
+    llm = ScriptedModel(
+        [
+            reply("", (call("other", "view_cua_screenshot", {"key": other_key, "timeout_sec": 5}),)),
+            reply("", (call("own", "view_cua_screenshot", {"key": own_key, "timeout_sec": 5}),)),
+            reply("only own image"),
+        ]
+    )
+    manager = BackgroundWorkerManager(bus.publish, AgentHarness(_settings(tmp_path), FakeSandbox()), llm, jobs=store)
+    await manager._run(await store.get_job("job-own"))
+
+    other_b64 = base64.urlsafe_b64encode(other_image).decode()
+    own_b64 = base64.urlsafe_b64encode(own_images[0]).decode()
+    denied = json.dumps(llm.calls[1], ensure_ascii=False)
+    assert other_b64 not in denied
+    assert "not available in this history" in denied and "do not guess" in denied
+    recalled = json.dumps(llm.calls[2], ensure_ascii=False)
+    assert own_b64 in recalled and other_b64 not in recalled

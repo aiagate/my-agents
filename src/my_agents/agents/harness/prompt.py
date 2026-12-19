@@ -36,6 +36,10 @@ def build_system_prompt(
         "(or pdfplumber for tables) first, then render needed pages with pdftoppm/pdfimages and "
         "crop or compare with Pillow before calling view_media."
     )
+    lines.append(
+        "Older CUA screenshots may be omitted with a key; call view_cua_screenshot with that key "
+        "and a positive timeout_sec to view one on demand. Never guess omitted screenshot contents."
+    )
     if vault_path is not None:
         lines.append(f"Obsidian Vault: {vault_path} (read-write)")
         lines.append(

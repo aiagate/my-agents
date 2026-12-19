@@ -41,8 +41,8 @@ from my_agents.events.store import EventBus
 from my_agents.execution.approval import ApprovalRequest
 from my_agents.memory.vault import Vault
 
-from .history import HistoryError, model_history
-from .pruning import cua_screenshot_pruning
+from .history import HistoryError, model_history, read_model_history
+from .pruning import cua_screenshot_pruning, cua_screenshot_recall_toolset
 
 _LOG = logging.getLogger(__name__)
 
@@ -103,6 +103,7 @@ class ForegroundSession:
         self._owner: recovery.Checkpoint | None = None
         self.can_dispatch = worker_manager is not None
         shared = [harness.tools(), *toolsets]
+        shared.append(cua_screenshot_recall_toolset(self._history_messages))
         if worker_manager is not None:
             shared.append(worker_manager.toolset())
         if approval_gate is not None:
@@ -127,6 +128,9 @@ class ForegroundSession:
 
     def _timestamp(self) -> str:
         return self._now().isoformat(timespec="seconds")
+
+    def _history_messages(self, _ctx: Any = None):
+        return read_model_history(self.history.load())
 
     def snapshot(self) -> ConversationSnapshot:
         pending = self._approval_gate.pending_requests() if self._approval_gate is not None else ()
@@ -505,7 +509,7 @@ class ForegroundSession:
                     message_history=prior,
                     instructions=system_prompt,
                     toolsets=[*self.harness.web_tools(), *self.harness.mcp_toolsets()],
-                    capabilities=[hooks, cua_screenshot_pruning(), timing.supplement()],
+                    capabilities=[hooks, cua_screenshot_pruning(self._history_messages), timing.supplement()],
                     event_stream_handler=stream,
                     metadata=timing.span_metadata(
                         actor="foreground",

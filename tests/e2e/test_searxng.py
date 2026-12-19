@@ -127,6 +127,7 @@ async def test_searxng_session_per_turn_and_job(tmp_path, store, web):
         assert {t.name for t in tools} == {
             "execute_bash",
             "view_media",
+            "view_cua_screenshot",
             "search",
             "read_page",
             "scrape_page",

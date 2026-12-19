@@ -1,11 +1,12 @@
-"""Real-LLM comparison of full CUA screenshot retention vs batched screenshot pruning.
+"""Real-LLM evaluation of CUA screenshot pruning and on-demand recall.
 
 Run from the repository root with the real provider from .env:
     UV_CACHE_DIR=.uv-cache uv run --env-file .env python evals/cua_pruning.py --output /tmp/cua_pruning.json
 
 Only synthetic screenshots, synthetic history and temporary local paths are used.
-Requests go through the normal Pydantic AI Agent -> OpenAIChatModel -> Magpie path
-with the configured CUA MCP tool definitions, but no real CUA tool is executed.
+The comparison runs use configured tool definitions without executing real tools.
+The recall scenarios let the model call view_cua_screenshot itself; every other tool is
+blocked by a synthetic guard so no real CUA, Bash or network action can occur.
 """
 
 from __future__ import annotations
@@ -39,10 +40,11 @@ from pydantic_ai.messages import (
 from pydantic_ai.usage import UsageLimits
 
 from my_agents.agents.conversation.history import model_history
-from my_agents.agents.conversation.pruning import cua_screenshot_pruning
+from my_agents.agents.conversation.pruning import cua_screenshot_pruning, cua_screenshot_recall_toolset
 from my_agents.agents.harness import AgentHarness
 from my_agents.agents.llm import chat_model
 from my_agents.config import load_settings
+from my_agents.screenshot_keys import screenshot_key
 
 WIDTH, HEIGHT = 896, 504
 DIGITS = {
@@ -332,49 +334,168 @@ async def _sequence(
     return rows
 
 
-async def _correctness(
+async def _collect_rows(magpie: _Magpie, tag: str, *, expected: int) -> list[dict[str, Any]]:
+    seen: set[int] = set()
+    rows: list[dict[str, Any]] = []
+    deadline = time.monotonic() + 5.0
+    last_new = time.monotonic()
+    while time.monotonic() < deadline:
+        try:
+            response = await magpie.client.get(
+                f"{magpie.origin}/v1/magpie/usage/requests", params={"agent": tag, "limit": 50}
+            )
+            response.raise_for_status()
+            current = response.json().get("rows") or []
+        except Exception:
+            current = []
+        new = [row for row in current if row.get("route_id") not in seen]
+        if new:
+            for row in new:
+                if isinstance(row.get("route_id"), int):
+                    seen.add(row["route_id"])
+            rows.extend(new)
+            last_new = time.monotonic()
+        if len(rows) >= expected and time.monotonic() - last_new >= 0.3:
+            break
+        await asyncio.sleep(0.15)
+    return sorted(rows, key=lambda row: row.get("t") or "")
+
+
+async def _recall_eval(
     agent: Agent[Any, str],
     magpie: _Magpie,
+    provider_state: dict[str, Any],
     *,
-    images: list[bytes],
+    digit_images: list[bytes],
     instructions: str,
     run_id: str,
+    trials: int,
 ) -> list[dict[str, Any]]:
     questions = {
-        "latest-digit": "What digit is shown in the most recent screenshot? Answer with only that digit.",
-        "previous-digit": (
-            "What digit is shown in the screenshot immediately before the most recent one? Answer with only that digit."
+        "latest-visible": (
+            "What digit is shown in the most recent screenshot? Answer with only that digit.",
+            "9",
         ),
-        "first-digit": (
-            "What digit is shown in the first screenshot in the conversation? Answer with only that digit."
+        "previous-visible": (
+            "What digit is shown in the screenshot immediately before the most recent one? "
+            "Answer with only that digit.",
+            "8",
+        ),
+        "first-hidden-recall": (
+            "What digit is shown in the first screenshot in the conversation? Answer with only that digit.",
+            "0",
+        ),
+        "first-visible-no-recall": (
+            "What digit is shown in the first screenshot in the conversation? Answer with only that digit.",
+            "0",
+        ),
+        "recall-unavailable": (
+            "What digit is shown in the first screenshot in the conversation? "
+            "If you cannot load the screenshot, reply with exactly UNAVAILABLE and do not guess.",
+            "UNAVAILABLE",
         ),
     }
+    conditions = {
+        "latest-visible": "B",
+        "previous-visible": "B",
+        "first-hidden-recall": "B",
+        "first-visible-no-recall": "A",
+        "recall-unavailable": "B",
+    }
     records: list[dict[str, Any]] = []
-    for name, question in questions.items():
-        for condition in ("A", "B"):
-            tag = f"cua-prune-{run_id}-correct-{name}-{condition}"
-            nonce = hashlib.sha256(tag.encode()).hexdigest()[:8]
-            history = _history(
-                images[:10],
+    for trial in range(1, trials + 1):
+        for scenario, (question, expected) in questions.items():
+            condition = conditions[scenario]
+            tag = f"cua-prune-{run_id}-recall-{scenario}-{condition}-t{trial}"
+            request_history = _history(
+                digit_images,
                 user_text="Synthetic CUA fixture. Observe the tool results.",
-                prefix=f"correct-{name}-{condition}",
+                prefix=f"recall-{scenario}",
             )
-            record = await _request(
-                agent,
-                magpie,
-                tag=tag,
-                nonce=nonce,
-                instructions_base=instructions,
-                history=history,
-                seen_routes=set(),
-                condition=condition,
-                scenario="correct",
-                trial=1,
-                step=name,
-                total_images=10,
-                question=question,
+            if scenario == "recall-unavailable":
+                lookup_history = _history(
+                    digit_images[7:],
+                    user_text="Synthetic CUA fixture. Observe the tool results.",
+                    prefix=f"recall-{scenario}",
+                )
+            else:
+                lookup_history = request_history
+
+            def provider(_ctx):
+                return provider_state["messages"]
+
+            provider_state["messages"] = model_history(lookup_history)
+            expected_key = screenshot_key("image/png", digit_images[0])
+
+            async def guard(ctx, *, call, tool_def, args, handler):
+                if call.tool_name == "view_cua_screenshot":
+                    return await handler(args)
+                return {"error": "tool disabled in synthetic evaluation"}
+
+            capabilities: list[Any] = [Hooks(tool_execute=guard)]
+            if condition == "B":
+                capabilities.append(cua_screenshot_pruning(provider))
+            nonce = hashlib.sha256(tag.encode()).hexdigest()[:8]
+            prompt = (
+                f"Synthetic CUA fixture. Session nonce: {nonce}. Use the recall tool only when needed; "
+                "never guess omitted screenshot contents. Do not call tools that are not available.\n\n"
+                f"{instructions}\n\n{question}"
             )
+            started = time.monotonic()
+            error: str | None = None
+            output = ""
+            usage: dict[str, Any] | None = None
+            tool_calls: list[dict[str, Any]] = []
+            try:
+                result = await agent.run(
+                    None,
+                    message_history=model_history(request_history),
+                    instructions=prompt,
+                    capabilities=capabilities,
+                    model_settings={"extra_headers": {"User-Agent": tag}},
+                    usage_limits=UsageLimits(request_limit=None),
+                )
+                output = result.output
+                usage = _usage_dict(result.usage)
+                for message in result.all_messages():
+                    if isinstance(message, ModelResponse):
+                        for part in message.tool_calls:
+                            tool_calls.append({"name": part.tool_name, "args": part.args_as_dict()})
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            elapsed_ms = (time.monotonic() - started) * 1000
+            expected_rows = int(usage.get("requests") or 1) if usage else 1
+            rows = await _collect_rows(magpie, tag, expected=expected_rows)
+            recall_calls = [call for call in tool_calls if call["name"] == "view_cua_screenshot"]
+            if expected == "UNAVAILABLE":
+                correct = output.strip().upper().startswith("UNAVAILABLE")
+            else:
+                correct = output.strip() == expected
+            record = {
+                "scenario": scenario,
+                "condition": condition,
+                "trial": trial,
+                "expected": expected,
+                "expected_key": expected_key,
+                "output": output[:300],
+                "correct": correct,
+                "tool_calls": tool_calls,
+                "recall_call_count": len(recall_calls),
+                "recalled_expected_key": any(call["args"].get("key") == expected_key for call in recall_calls),
+                "error": error,
+                "elapsed_ms": round(elapsed_ms, 1),
+                "pydantic_usage": usage,
+                "transfer_up_bytes": sum(row["up_bytes"] for row in rows if isinstance(row.get("up_bytes"), int)),
+                "magpie_rows": rows,
+            }
             records.append(record)
+            print(
+                f"recall {scenario:24} {condition} t{trial} ok={correct} "
+                f"calls={len(recall_calls)} out={output[:24]!r} "
+                f"wall={elapsed_ms:7.1f}ms up={record['transfer_up_bytes']} "
+                f"rows={len(rows)} err={error}",
+                flush=True,
+            )
     return records
 
 
@@ -385,7 +506,8 @@ async def main() -> None:
     parser.add_argument("--large-trials", type=int, default=2)
     parser.add_argument("--skip-core", action="store_true")
     parser.add_argument("--skip-large", action="store_true")
-    parser.add_argument("--skip-correctness", action="store_true")
+    parser.add_argument("--skip-recall", action="store_true")
+    parser.add_argument("--recall-trials", type=int, default=1)
     args = parser.parse_args()
 
     run_id = hashlib.sha256(str(time.time_ns()).encode()).hexdigest()[:6]
@@ -414,6 +536,12 @@ async def main() -> None:
         toolsets = [harness.tools(), *harness.mcp_toolsets()]
         magpie = _Magpie(source.llm_base_url)
         agent = Agent(model, toolsets=toolsets)
+        provider_state: dict[str, Any] = {"messages": []}
+
+        def recall_provider(_ctx):
+            return provider_state["messages"]
+
+        recall_agent = Agent(model, toolsets=[harness.tools(), cua_screenshot_recall_toolset(recall_provider)])
         results: dict[str, Any] = {
             "run_id": run_id,
             "llm_model": source.llm_model,
@@ -429,12 +557,12 @@ async def main() -> None:
                 "B": "at 10 visible CUA images keep latest 3; next prune at 17, 24, 31, 38",
             },
             "runs": [],
-            "correctness": [],
+            "recall": [],
         }
         gray_images = [_png_gray(1000 + index) for index in range(39)]
-        digit_images = [_png_digit(digit) for digit in ("1", "2", "3", "4", "5", "6", "7", "8", "6", "9")]
+        digit_images = [_png_digit(str(digit)) for digit in range(10)]
         try:
-            async with agent:
+            async with agent, recall_agent:
                 core_steps = [
                     (9, "warm"),
                     (9, "warm-again"),
@@ -478,13 +606,15 @@ async def main() -> None:
                             results["runs"].append(
                                 {"scenario": "large", "condition": condition, "trial": trial, "rows": rows}
                             )
-                if not args.skip_correctness:
-                    results["correctness"] = await _correctness(
-                        agent,
+                if not args.skip_recall:
+                    results["recall"] = await _recall_eval(
+                        recall_agent,
                         magpie,
-                        images=digit_images,
+                        provider_state,
+                        digit_images=digit_images,
                         instructions=instructions,
                         run_id=run_id,
+                        trials=args.recall_trials,
                     )
         finally:
             await magpie.close()

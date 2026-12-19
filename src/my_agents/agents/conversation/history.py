@@ -79,8 +79,7 @@ def _prefix_timestamp(entry: core.UserMessage, timestamp: str) -> core.UserMessa
     return entry
 
 
-def model_history(messages: list[dict[str, Any]]):
-    """Validate editable AG-UI history, including call pairs that span multiple entries."""
+def _convert_history(messages: list[dict[str, Any]], *, require_pairs: bool):
     try:
         timestamps: list[str | None] = []
         normalized = []
@@ -97,16 +96,18 @@ def model_history(messages: list[dict[str, Any]]):
         pending: set[str] = set()
         for entry in entries:
             if isinstance(entry, core.ToolMessage):
-                if entry.tool_call_id not in pending:
-                    raise ValueError("unmatched tool result")
-                pending.remove(entry.tool_call_id)
-            elif pending:
+                if require_pairs:
+                    if entry.tool_call_id not in pending:
+                        raise ValueError("unmatched tool result")
+                    pending.remove(entry.tool_call_id)
+            elif pending and require_pairs:
                 raise ValueError("missing tool result")
             elif isinstance(entry, core.AssistantMessage):
                 for call in entry.tool_calls or ():
-                    if not call.id or call.id in pending:
+                    if not call.id or (require_pairs and call.id in pending):
                         raise ValueError("invalid tool call id")
-                    pending.add(call.id)
+                    if require_pairs:
+                        pending.add(call.id)
             elif isinstance(entry.content, list):
                 for part in entry.content:
                     if not isinstance(part, core.TextPart) and not (
@@ -115,7 +116,7 @@ def model_history(messages: list[dict[str, Any]]):
                         and bool(part.source.value.strip())
                     ):
                         raise ValueError("only uploaded file attachments are permitted")
-        if pending:
+        if require_pairs and pending:
             raise ValueError("missing tool result")
         entries = [
             _prefix_timestamp(_flatten_attachments(entry), timestamp)
@@ -126,6 +127,16 @@ def model_history(messages: list[dict[str, Any]]):
         return AGUIAdapter.load_messages(entries)
     except ValueError as exc:
         raise HistoryError("history_invalid_schema", "Invalid conversation history") from exc
+
+
+def model_history(messages: list[dict[str, Any]]):
+    """Validate editable AG-UI history, including call pairs that span multiple entries."""
+    return _convert_history(messages, require_pairs=True)
+
+
+def read_model_history(messages: list[dict[str, Any]]):
+    """Convert editable AG-UI history while a tool call may still be waiting for its result."""
+    return _convert_history(messages, require_pairs=False)
 
 
 def _read_regular(path: Path) -> str:
