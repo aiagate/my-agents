@@ -13,6 +13,7 @@ from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 from my_agents.config import Settings
 from my_agents.execution import BashExecutor
 
+from .mac_calendar import calendar_tools
 from .prompt import build_system_prompt, resolve_agent_paths
 from .tool import execution_tools
 from .web import web_tools
@@ -60,11 +61,15 @@ class AgentHarness:
     notes: PromptNotes | None = None
 
     def tools(self) -> FunctionToolset:
-        return execution_tools(
+        tools = execution_tools(
             self.bash,
             host_workspace_path=getattr(self.bash, "workspace_path", self.settings.workspace_path),
             host_vault_path=getattr(self.bash, "vault_path", self.settings.obsidian_vault_path),
         )
+        if self.settings.mac_calendar_enabled:
+            for tool in calendar_tools().tools.values():
+                tools.add_tool(tool)
+        return tools
 
     def web_tools(self) -> list[AbstractToolset]:
         port = self.settings.searxng_port

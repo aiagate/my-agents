@@ -14,6 +14,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
 
 from my_agents.agents.harness import AgentHarness
+from my_agents.agents.harness.mac_calendar import calendar_tools
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.agents.worker.sqlite import SQLiteJobStore
 from my_agents.config import SandboxMode, Settings
@@ -100,6 +101,34 @@ async def test_submit_completes_without_inbox(tmp_path: Path, bus: EventBus, sto
         event = await asyncio.wait_for(bus.next_event(), timeout=2)
         assert isinstance(event, WorkerCompletedEvent)
         assert (event.task_id, event.status) == (job.job_id, "completed")
+    finally:
+        await manager.stop()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_worker_calendar_tools(tmp_path: Path, bus: EventBus, store: SQLiteJobStore, mocker, enabled):
+    settings = _settings(tmp_path).model_copy(update={"mac_calendar_enabled": enabled})
+    read = mocker.patch("my_agents.agents.harness.mac_calendar._run", return_value="[]")
+    replies = [reply("done")]
+    if enabled:
+        replies.insert(0, reply("", [call("read", "get_calendar_events", {"day": "2026-12-19", "timeout_sec": 7})]))
+    llm = ScriptedModel(replies)
+    manager = BackgroundWorkerManager(bus.publish, AgentHarness(settings, FakeSandbox()), llm, jobs=store)
+    await manager.start()
+    try:
+        job = await manager.submit("Check calendar")
+        await _wait_job(manager, job.job_id)
+        names = {tool.name for tool in llm.respond.await_args_list[0].kwargs["tools"]}
+        expected = set(calendar_tools().tools)
+        if enabled:
+            assert expected <= names
+            read.assert_called_once()
+            assert read.call_args.args[0]["day"] == "2026-12-19"
+            assert read.call_args.args[1] == 7
+        else:
+            assert names.isdisjoint(expected)
+            read.assert_not_called()
     finally:
         await manager.stop()
 

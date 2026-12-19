@@ -23,7 +23,6 @@ from pydantic_ai.toolsets import AbstractToolset
 
 from my_agents.agents.conversation import ForegroundSession, HistoryStore
 from my_agents.agents.harness import AgentHarness
-from my_agents.agents.harness.mac_calendar import calendar_tools
 from my_agents.agents.llm import chat_model, chat_model_with_name
 from my_agents.agents.worker.jobs import JobRecord
 from my_agents.agents.worker.manager import BackgroundWorkerManager
@@ -161,8 +160,6 @@ def create_app(
     scheduler = AgentScheduler(
         event_bus.publish, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db")
     )
-    if app_settings.mac_calendar_enabled:
-        toolsets = (*toolsets, calendar_tools())
     session = ForegroundSession(
         harness,
         chat_llm,
