@@ -39,7 +39,7 @@ let timestamp = ISO8601DateFormatter()
 timestamp.timeZone = calendar.timeZone
 
 struct Request: Decodable {
-    enum Action: String, Decodable { case read, create, update, delete }
+    enum Action: String, Decodable { case read, create, update, delete, updateSeries, deleteSeries }
     let action: Action
     let day, through_day, event_id, title, start, end, calendar: String?
 }
@@ -54,12 +54,14 @@ func exclusiveEnd(_ event: EKEvent) -> Date {
 
 struct Appointment: Encodable {
     let event_id, calendar, title, start, end: String
-    let allDay: Bool
+    let allDay, recurring, detached: Bool
 
     init(_ event: EKEvent) {
         event_id = identifier(event)
         calendar = event.calendar.title
         title = event.title ?? ""
+        recurring = event.hasRecurrenceRules || event.isDetached
+        detached = event.isDetached
         allDay = event.isAllDay
         start = allDay ? day.string(from: event.startDate) : timestamp.string(from: event.startDate)
         end = allDay ? day.string(from: exclusiveEnd(event)) : timestamp.string(from: event.endDate)
@@ -81,13 +83,14 @@ func localDay(_ value: String) -> Date? {
     return date
 }
 
-func applyChanges(_ request: Request, to event: EKEvent) {
+func applyChanges(_ request: Request, to event: EKEvent, dayOffset: Int) {
     if let title = request.title { event.title = title }
     guard request.start != nil || request.end != nil else { return }
     let allDay = localDay(request.start ?? request.end!) != nil
     func parse(_ value: String?, existing: Date?) -> Date? {
         guard let value else { return event.isAllDay == allDay ? existing : nil }
-        return allDay ? localDay(value) : timestamp.date(from: value)
+        let date = allDay ? localDay(value) : timestamp.date(from: value)
+        return date.flatMap { calendar.date(byAdding: .day, value: dayOffset, to: $0) }
     }
     guard let start = parse(request.start, existing: event.startDate),
           let end = parse(request.end, existing: event.endDate == nil ? nil : exclusiveEnd(event)), start < end else {
@@ -105,6 +108,8 @@ else { finish("Invalid calendar request.") }
 
 do {
     let event: EKEvent
+    var dayOffset = 0
+    let series = request.action == .updateSeries || request.action == .deleteSeries
     if request.action == .create {
         guard request.title != nil, request.start != nil, request.end != nil else { finish("Missing fields.") }
         event = EKEvent(eventStore: store)
@@ -130,16 +135,30 @@ do {
         }
         let matches = events.filter { identifier($0) == request.event_id }
         guard matches.count == 1 else { finish("Occurrence missing or ambiguous. Read events again.") }
-        event = matches[0]
+        let selected = matches[0]
+        if series {
+            // EventKit applies futureEvents from the supplied occurrence, including it.
+            guard let first = store.calendarItem(withIdentifier: selected.calendarItemIdentifier) as? EKEvent,
+                  first.hasRecurrenceRules, !first.isDetached else {
+                finish("Cannot resolve the series. Select a regular occurrence of a recurring event.")
+            }
+            event = first
+            let anchor = selected.occurrenceDate ?? selected.startDate!
+            dayOffset = calendar.dateComponents([.day], from: calendar.startOfDay(for: anchor),
+                                                to: calendar.startOfDay(for: first.startDate)).day!
+        } else {
+            event = selected
+        }
     }
     guard event.calendar.allowsContentModifications else { finish("Calendar is read-only.") }
-    if request.action == .delete {
-        try store.remove(event, span: .thisEvent)
-        finish("Deleted.")
+    let span: EKSpan = series ? .futureEvents : .thisEvent
+    if request.action == .delete || request.action == .deleteSeries {
+        try store.remove(event, span: span)
+        finish(series ? "Series deleted." : "Deleted.")
     }
     guard request.title != nil || request.start != nil || request.end != nil else { finish("No changes specified.") }
-    applyChanges(request, to: event)
-    try store.save(event, span: .thisEvent)
+    applyChanges(request, to: event, dayOffset: dayOffset)
+    try store.save(event, span: span)
     FileHandle.standardOutput.write(try JSONEncoder().encode(Appointment(event)))
 } catch {
     finish("Calendar operation failed: \(error.localizedDescription)")

@@ -56,6 +56,12 @@ async def test_calendar_read(mocker):
     await delete_calendar_event(day, "a", 7)
     assert requests[-1] == dict(action="delete", day="2026-12-19", event_id="a")
 
+    await update_calendar_event(day, "a", 7, start="2026-12-19T10:00:00+09:00", entire_series=True)
+    assert requests[-1]["action"] == "updateSeries"
+    assert requests[-1]["start"] == "2026-12-19T10:00:00+09:00"
+    await delete_calendar_event(day, "a", 7, entire_series=True)
+    assert requests[-1] == dict(action="deleteSeries", day="2026-12-19", event_id="a")
+
     run.side_effect = None
     run.return_value = subprocess.CompletedProcess([], 0)
     assert "Full Access" in await get_calendar_events(date.today(), 7)
