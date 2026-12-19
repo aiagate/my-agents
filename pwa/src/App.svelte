@@ -32,7 +32,8 @@
     subscribeSession,
     resumeApproval,
     stopTurn,
-    readAttachments,
+    uploadAttachments,
+    attachmentUrl,
     ACCEPTED_MEDIA,
     ServerHistoryHttpAgent,
     extractToolResults,
@@ -166,7 +167,7 @@
   let connected = $state(false);
   let offline = $state(!navigator.onLine);
   let stopping = $state(false);
-  let attachments = $state.raw<Awaited<ReturnType<typeof readAttachments>>>([]);
+  let attachments = $state.raw<Awaited<ReturnType<typeof uploadAttachments>>>([]);
   let reading = $state(false);
   let fileRef: HTMLInputElement;
   let subscription: ReturnType<typeof subscribeSession>;
@@ -496,7 +497,8 @@
     if (!files.length) return;
     reading = true;
     try {
-      attachments = await readAttachments(files);
+      const uploaded = await uploadAttachments(files);
+      attachments = [...attachments, ...uploaded];
       errorText = null;
     } catch (error) {
       if (error instanceof Error) errorText = error.message;
@@ -581,12 +583,15 @@
                 {#each message.content as part}
                   {#if part.type === "text"}
                     {part.text}
-                  {:else if (part.type === "image" || part.type === "audio") && part.source.type === "data"}
-                    {@const src = `data:${part.source.mimeType};base64,${part.source.value}`}
+                  {:else if (part.type === "image" || part.type === "audio" || part.type === "document") && part.source.type === "file"}
+                    {@const src = attachmentUrl(part.source.value)}
+                    {@const label = typeof part.metadata?.filename === "string" && part.metadata.filename ? part.metadata.filename : part.source.value}
                     {#if part.type === "image"}
-                      <img {src} alt="添付画像" loading="lazy" />
-                    {:else}
+                      <img {src} alt={label} loading="lazy" />
+                    {:else if part.type === "audio"}
                       <audio {src} controls preload="none"></audio>
+                    {:else}
+                      <a class="attachment-link" href={src} target="_blank" rel="noopener noreferrer">PDF: {label}</a>
                     {/if}
                   {:else}
                     [{part.type}]
@@ -670,20 +675,22 @@
   {#if attachments.length}
     <div class="attachments">
       {#each attachments as part, index}
+        {@const kindLabel = part.type === "image" ? "画像" : part.type === "audio" ? "音声" : "PDF"}
+        {@const label = typeof part.metadata?.filename === "string" && part.metadata.filename ? part.metadata.filename : `${kindLabel} ${index + 1}`}
         <button class="btn" type="button" onclick={() => attachments = attachments.filter((_, i) => i !== index)}>
-          {part.type === "image" ? "画像" : "音声"} {index + 1} ×
+          {kindLabel}: {label} ×
         </button>
       {/each}
     </div>
   {/if}
   <form class="composer" onsubmit={handleSubmit}>
-    <input type="file" multiple hidden bind:this={fileRef} accept={ACCEPTED_MEDIA.join(",")}
+    <input type="file" multiple hidden bind:this={fileRef} accept={[...ACCEPTED_MEDIA, ".pdf"].join(",")}
       onchange={(event) => {
         void selectAttachments(Array.from(event.currentTarget.files ?? []));
         event.currentTarget.value = "";
       }} />
     <button class="btn attach icon-btn" type="button" onclick={() => fileRef.click()} disabled={reading}
-      aria-label="画像・音声ファイルを添付" title="画像・音声ファイルを添付">
+      aria-label="画像・音声・PDFファイルを添付" title="画像・音声・PDFファイルを添付">
       <Icon path={mdiPlus} />
     </button>
     <textarea

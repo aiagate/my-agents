@@ -60,7 +60,11 @@ class AgentHarness:
     notes: PromptNotes | None = None
 
     def tools(self) -> FunctionToolset:
-        return execution_tools(self.bash)
+        return execution_tools(
+            self.bash,
+            host_workspace_path=getattr(self.bash, "workspace_path", self.settings.workspace_path),
+            host_vault_path=getattr(self.bash, "vault_path", self.settings.obsidian_vault_path),
+        )
 
     def web_tools(self) -> list[AbstractToolset]:
         port = self.settings.searxng_port

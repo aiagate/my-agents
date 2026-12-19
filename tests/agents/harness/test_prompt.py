@@ -36,7 +36,9 @@ def test_build_system_prompt(tmp_path: Path) -> None:
     assert "Extra" not in base
 
     isolated = build_system_prompt(Path("/workspace"), Path("/vault"))
-    assert "/workspace" in isolated
+    assert "Workspace: /workspace" in isolated
+    assert "/workspace/attachments/" in isolated
+    assert "view_media" in isolated
     assert "Obsidian Vault: /vault (read-write)" in isolated
     assert "/vault/memory/l2/" in isolated and "/vault/raw/" in isolated
     assert str(workspace) not in isolated

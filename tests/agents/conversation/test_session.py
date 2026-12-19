@@ -438,12 +438,18 @@ async def test_malformed_approval_blocks_earlier_action_and_retry(tmp_path: Path
 
 @pytest.mark.anyio
 async def test_multimodal_input_and_transient_deltas(tmp_path: Path, bus: EventBus) -> None:
-    content = [{"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}}]
+    content = [
+        {
+            "type": "image",
+            "source": {"type": "file", "value": "a.png", "mimeType": "image/png"},
+            "metadata": {"filename": "a.png", "path": "/workspace/attachments/a.png", "size": 12},
+        }
+    ]
     received = []
     snapshots = []
 
     async def stream(messages, info):
-        assert messages[-1].parts[0].content[0].data == b"\0"
+        assert "/workspace/attachments/a.png" in str(messages[-1].parts[0].content)
         yield "this "
         yield "image"
         assert len(session.history.load()) == 1

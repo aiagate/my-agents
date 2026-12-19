@@ -410,7 +410,7 @@ it("follows OS color-scheme changes while using the system theme", () => {
 
 it("icon-only buttons keep accessible names", () => {
   const { button, source, target } = render();
-  expect(button("画像・音声ファイルを添付")?.title).toBe("画像・音声ファイルを添付");
+  expect(button("画像・音声・PDFファイルを添付")?.title).toBe("画像・音声・PDFファイルを添付");
   expect(button("送信")?.title).toBe("送信");
   expect(button("定時タスク")?.title).toBe("定時タスク");
   expect(button("通知")?.title).toBe("通知");
@@ -543,4 +543,46 @@ it("shows an error and allows retrying a screenshot fetch", async () => {
   retry.click();
   await vi.waitFor(() => expect(target.querySelector("img")?.getAttribute("src")).toBe("blob:retry"));
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("renders uploaded image, audio, and PDF file attachments via /api/attachments", () => {
+  const { source, target } = render();
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "MESSAGES_SNAPSHOT",
+      messages: [
+        {
+          id: "u-1",
+          role: "user",
+          content: [
+            { type: "text", text: "確認して" },
+            {
+              type: "image",
+              source: { type: "file", value: "img-1.png", mimeType: "image/png" },
+              metadata: { filename: "flyer.png" },
+            },
+            {
+              type: "audio",
+              source: { type: "file", value: "aud-1.wav", mimeType: "audio/wav" },
+              metadata: { filename: "memo.wav" },
+            },
+            {
+              type: "document",
+              source: { type: "file", value: "doc-1.pdf", mimeType: "application/pdf" },
+              metadata: { filename: "chirashi.pdf" },
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  flushSync();
+  const img = target.querySelector<HTMLImageElement>(".bubble-user img");
+  const audio = target.querySelector<HTMLAudioElement>(".bubble-user audio");
+  const link = target.querySelector<HTMLAnchorElement>(".bubble-user a.attachment-link");
+  expect(img?.getAttribute("src")).toBe("/api/attachments/img-1.png");
+  expect(img?.alt).toBe("flyer.png");
+  expect(audio?.getAttribute("src")).toBe("/api/attachments/aud-1.wav");
+  expect(link?.getAttribute("href")).toBe("/api/attachments/doc-1.pdf");
+  expect(link?.textContent).toContain("chirashi.pdf");
 });

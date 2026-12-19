@@ -4,6 +4,7 @@ import {
   type Interrupt,
   type ImagePart,
   type AudioPart,
+  type DocumentPart,
   type Message,
   type RunAgentInput,
   type RunAgentParameters,
@@ -154,24 +155,73 @@ export function subscribeSession(url: string, agent: ServerHistoryHttpAgent, han
   };
 }
 
+export type AttachmentPart = ImagePart | AudioPart | DocumentPart;
+
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
 export const ACCEPTED_MEDIA = [
-  "image/jpeg", "image/png", "image/gif", "image/webp", "audio/mpeg", "audio/wav", "audio/mp3", "audio/x-wav",
+  "image/jpeg", "image/png", "image/gif", "image/webp",
+  "audio/mpeg", "audio/wav", "audio/mp3", "audio/x-wav",
+  "application/pdf",
 ];
 
-export async function readAttachments(files: File[]): Promise<(ImagePart | AudioPart)[]> {
-  if (files.some((file) => !ACCEPTED_MEDIA.includes(file.type) || !file.size)) {
-    throw new Error("JPEG、PNG、GIF、WebP、MP3、WAV の空でないファイルを選んでください");
+function resolveUploadMime(file: File): string | null {
+  if (ACCEPTED_MEDIA.includes(file.type)) return file.type;
+  if (!file.type && file.name.toLowerCase().endsWith(".pdf")) return "application/pdf";
+  return null;
+}
+
+export function attachmentUrl(id: string, apiBase = "/api"): string {
+  return `${apiBase.replace(/\/+$/, "")}/attachments/${encodeURIComponent(id)}`;
+}
+
+interface UploadedAttachment {
+  id: string;
+  kind: "image" | "audio" | "document";
+  mimeType: string;
+  filename: string;
+  path: string;
+  size: number;
+}
+
+export async function uploadAttachments(
+  files: File[],
+  apiBase = "/api",
+  fetchFn: typeof fetch = fetch,
+): Promise<AttachmentPart[]> {
+  if (files.some((file) => !resolveUploadMime(file) || !file.size)) {
+    throw new Error("JPEG、PNG、GIF、WebP、MP3、WAV、PDF の空でないファイルを選んでください");
   }
-  if (files.reduce((sum, file) => sum + file.size, 0) > 10 * 1024 * 1024) {
-    throw new Error("添付ファイルは合計 10 MiB までです");
+  if (files.some((file) => file.size > MAX_ATTACHMENT_BYTES)) {
+    throw new Error("添付ファイルは 1 件あたり 10 MiB までです");
   }
-  return Promise.all(files.map((file) => new Promise<ImagePart | AudioPart>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("添付ファイルを読み込めませんでした"));
-    reader.onload = () => resolve({
-      type: file.type.startsWith("image/") ? "image" : "audio",
-      source: { type: "data", mimeType: file.type, value: String(reader.result).split(",")[1] },
+  const endpoint = `${apiBase.replace(/\/+$/, "")}/attachments`;
+  return Promise.all(files.map(async (file): Promise<AttachmentPart> => {
+    const mime = resolveUploadMime(file)!;
+    const response = await fetchFn(endpoint, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        "Content-Type": mime,
+        "X-Filename": encodeURIComponent(file.name || "attachment"),
+      },
+      body: file,
     });
-    reader.readAsDataURL(file);
-  })));
+    if (!response.ok) {
+      let detail = "";
+      try {
+        const err = await response.json() as { message?: unknown };
+        if (typeof err.message === "string") detail = err.message;
+      } catch {
+        // Ignore non-JSON error responses.
+      }
+      throw new Error(detail || "添付ファイルをアップロードできませんでした");
+    }
+    const uploaded = await response.json() as UploadedAttachment;
+    return {
+      type: uploaded.kind,
+      source: { type: "file", value: uploaded.id, mimeType: uploaded.mimeType },
+      metadata: { filename: uploaded.filename, path: uploaded.path, size: uploaded.size },
+    };
+  }));
 }

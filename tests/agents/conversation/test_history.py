@@ -43,6 +43,10 @@ def test_history_store_lifecycle(tmp_path: Path) -> None:
             "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
         },
         {"role": "user", "content": [{"type": "image", "source": {"type": "url", "value": "https://example.org/img"}}]},
+        {
+            "role": "user",
+            "content": [{"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}}],
+        },
     ],
 )
 def test_unusable_history_keeps_last_sendable_backup(tmp_path: Path, invalid: dict) -> None:
@@ -75,13 +79,21 @@ def test_model_history_prefixes_list_content_and_ignores_invalid_timestamp() -> 
     timestamp = "2025-01-02T03:04:05+09:00"
     content = [
         {"type": "text", "text": "look"},
-        {"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}},
+        {
+            "type": "image",
+            "source": {"type": "file", "value": "img-1.png", "mimeType": "image/png"},
+            "metadata": {"filename": "flyer.png", "path": "/workspace/attachments/img-1.png", "size": 123},
+        },
     ]
     messages = [{"role": "user", "content": content, "timestamp": timestamp}]
 
     loaded = model_history(messages)
 
-    assert loaded[0].parts[0].content[0] == f"[{timestamp}]"
+    parts = loaded[0].parts[0].content
+    assert parts[0] == f"[{timestamp}]"
+    assert parts[1] == "look"
+    assert "/workspace/attachments/img-1.png" in parts[2]
+    assert "view_media" in parts[2]
     assert messages[0]["content"] == content
 
     without_timestamp = model_history([{"role": "user", "content": "plain"}])
@@ -99,7 +111,11 @@ def test_model_history_does_not_double_prefix_list_content(leading_text: str) ->
     first_text = leading_text.format(timestamp=timestamp)
     content = [
         {"type": "text", "text": first_text},
-        {"type": "image", "source": {"type": "data", "mimeType": "image/png", "value": "AA=="}},
+        {
+            "type": "document",
+            "source": {"type": "file", "value": "doc-1.pdf", "mimeType": "application/pdf"},
+            "metadata": {"filename": "flyer.pdf", "path": "/workspace/attachments/doc-1.pdf", "size": 456},
+        },
     ]
     messages = [{"role": "user", "content": content, "timestamp": timestamp}]
 
@@ -107,4 +123,6 @@ def test_model_history_does_not_double_prefix_list_content(leading_text: str) ->
 
     parts = loaded[0].parts[0].content
     assert parts[0] == first_text
+    assert "/workspace/attachments/doc-1.pdf" in parts[1]
+    assert "pdftotext" in parts[1]
     assert len(parts) == 2

@@ -37,6 +37,7 @@ from my_agents.execution.sandbox import create_bash_sandbox
 from my_agents.interfaces.ag_ui import AgUIService
 from my_agents.interfaces.ag_ui.live import worker_label
 from my_agents.interfaces.api import register_api
+from my_agents.interfaces.attachments import AttachmentStore
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.interfaces.push import Push
 from my_agents.memory import DailyConsolidation, Vault
@@ -170,10 +171,12 @@ def create_app(
         approval_gate=gate,
         vault=vault,
     )
+    attachments = AttachmentStore(app_settings.workspace_path, agent_workspace_path=bash.agent_workspace_path)
     consumer = EventConsumer(event_bus, session.handle_event)
     ag_ui_service = AgUIService(
         session,
         configured=chat_llm is not None,
+        attachments=attachments,
     )
 
     errors = ErrorReporter(app_settings.error_webhook_file, app_settings.db_path.with_name("error-events.jsonl"))
@@ -319,6 +322,7 @@ def create_app(
         scheduler=scheduler if enable_scheduler else None,
         mcp_receiver=mcp_receiver,
         webhook_secret=app_settings.mcp_webhook_secret,
+        attachments=attachments,
     )
 
     resolved_pwa_dir = _DEFAULT_PWA_DIST if pwa_dist_dir is None else pwa_dist_dir

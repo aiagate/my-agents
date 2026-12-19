@@ -31,6 +31,39 @@ def _is_valid_history(messages: Any) -> bool:
     )
 
 
+def _attachment_prompt_text(part: core.ImagePart | core.AudioPart | core.DocumentPart) -> str:
+    meta = part.metadata if isinstance(part.metadata, dict) else {}
+    raw_path = meta.get("path")
+    path = raw_path if isinstance(raw_path, str) and raw_path.strip() else f"/workspace/attachments/{part.source.value}"
+    raw_name = meta.get("filename")
+    filename = raw_name if isinstance(raw_name, str) and raw_name.strip() else part.source.value
+    mime = part.source.mime_type or "application/octet-stream"
+    size = meta.get("size")
+    size_text = f", {size} bytes" if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else ""
+    hint = (
+        "use view_media to inspect or execute_bash to process"
+        if part.type in {"image", "audio"}
+        else "use execute_bash (pdfinfo/pdftotext/pdftoppm/pdfplumber + Pillow) and view_media to inspect"
+    )
+    return f"[Attachment ({part.type}): {filename} ({mime}{size_text}) at {path} — {hint}]"
+
+
+def _flatten_attachments(entry: core.UserMessage) -> core.UserMessage:
+    if not isinstance(entry.content, list):
+        return entry
+    converted: list[core.InputContent] = []
+    for part in entry.content:
+        if isinstance(part, core.TextPart):
+            converted.append(part)
+        elif isinstance(part, core.ImagePart | core.AudioPart | core.DocumentPart) and isinstance(
+            part.source, core.FileSource
+        ):
+            converted.append(core.TextPart(text=_attachment_prompt_text(part)))
+        else:
+            raise ValueError("only uploaded file attachments are permitted")
+    return entry.model_copy(update={"content": converted})
+
+
 def _prefix_timestamp(entry: core.UserMessage, timestamp: str) -> core.UserMessage:
     if isinstance(entry.content, str):
         prefix = f"[{timestamp}]\n"
@@ -77,15 +110,17 @@ def model_history(messages: list[dict[str, Any]]):
             elif isinstance(entry.content, list):
                 for part in entry.content:
                     if not isinstance(part, core.TextPart) and not (
-                        isinstance(part, core.ImagePart | core.AudioPart) and isinstance(part.source, core.DataSource)
+                        isinstance(part, core.ImagePart | core.AudioPart | core.DocumentPart)
+                        and isinstance(part.source, core.FileSource)
+                        and bool(part.source.value.strip())
                     ):
-                        raise ValueError("only inline attachments are permitted")
+                        raise ValueError("only uploaded file attachments are permitted")
         if pending:
             raise ValueError("missing tool result")
         entries = [
-            _prefix_timestamp(entry, timestamp)
+            _prefix_timestamp(_flatten_attachments(entry), timestamp)
             if timestamp is not None and isinstance(entry, core.UserMessage)
-            else entry
+            else (_flatten_attachments(entry) if isinstance(entry, core.UserMessage) else entry)
             for entry, timestamp in zip(entries, timestamps, strict=True)
         ]
         return AGUIAdapter.load_messages(entries)

@@ -30,6 +30,12 @@ def build_system_prompt(
 
     lines = ["## Runtime"]
     lines.append(f"Workspace: {workspace_path}")
+    lines.append(
+        f"Uploaded attachments are saved under {workspace_path}/attachments/. "
+        "Inspect images and audio on demand with view_media. For PDFs, check pdfinfo/pdftotext "
+        "(or pdfplumber for tables) first, then render needed pages with pdftoppm/pdfimages and "
+        "crop or compare with Pillow before calling view_media."
+    )
     if vault_path is not None:
         lines.append(f"Obsidian Vault: {vault_path} (read-write)")
         lines.append(

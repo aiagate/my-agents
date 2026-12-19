@@ -7,10 +7,11 @@ from dataclasses import asdict
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.execution.approval import ApprovalGate, ApprovalRequest
+from my_agents.interfaces.attachments import AttachmentStore, AttachmentTooLargeError
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation
 from my_agents.scheduling import AgentScheduler, is_builtin_job, schedule_input
@@ -55,6 +56,7 @@ def register_api(
     scheduler: AgentScheduler | None,
     mcp_receiver: MCPEventsReceiver,
     webhook_secret: str | None,
+    attachments: AttachmentStore | None = None,
 ) -> None:
     @app.get("/api/jobs")
     async def list_jobs(status: str | None = None) -> list[dict[str, Any]]:
@@ -177,3 +179,38 @@ def register_api(
         except ValueError as exc:
             return JSONResponse({"code": "invalid_payload", "message": str(exc)}, status_code=400)
         return JSONResponse({"status": "accepted", "event_id": event.event_id}, status_code=202)
+
+    if attachments is not None:
+
+        @app.post("/api/attachments", status_code=201)
+        async def upload_attachment(request: Request) -> Any:
+            try:
+                record = await attachments.save_stream(
+                    request.stream(),
+                    content_type=request.headers.get("content-type"),
+                    filename=request.headers.get("x-filename"),
+                )
+            except AttachmentTooLargeError as exc:
+                return JSONResponse({"code": "attachment_too_large", "message": str(exc)}, status_code=413)
+            except ValueError as exc:
+                return JSONResponse({"code": "invalid_attachment", "message": str(exc)}, status_code=400)
+            return JSONResponse(record.to_api_dict(), status_code=201)
+
+        @app.get("/api/attachments/{attachment_id}")
+        async def get_attachment(attachment_id: str) -> Any:
+            try:
+                record, chunks = attachments.open_stream(attachment_id)
+            except (FileNotFoundError, ValueError, OSError):
+                return JSONResponse(
+                    {"code": "attachment_not_found", "message": "attachment not found"}, status_code=404
+                )
+            return StreamingResponse(
+                chunks,
+                media_type=record.mime_type,
+                headers={
+                    "Content-Length": str(record.size),
+                    "Content-Disposition": "inline",
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "private, max-age=3600",
+                },
+            )

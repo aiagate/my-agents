@@ -6,7 +6,8 @@ import {
   extractToolResults,
   subscribeSession,
   resumeApproval,
-  readAttachments,
+  uploadAttachments,
+  attachmentUrl,
   screenshotUrl,
 } from "./agui";
 
@@ -236,17 +237,45 @@ describe("shared session", () => {
     expect(agent.pendingInterrupts).toEqual([]);
   });
 
-  it("sends media as typed data parts and consumes incremental text with progress", async () => {
-    vi.stubGlobal("FileReader", class {
-      result = "data:application/octet-stream;base64,QUJD";
-      onload?: () => void;
-      readAsDataURL() { this.onload?.(); }
+  it("uploads media and PDFs via /api/attachments and sends file parts over AG-UI", async () => {
+    let counter = 0;
+    const uploadFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      counter += 1;
+      const headers = new Headers(init?.headers);
+      const mimeType = headers.get("Content-Type") || "application/octet-stream";
+      const filename = decodeURIComponent(headers.get("X-Filename") || "attachment");
+      const kind = mimeType.startsWith("image/") ? "image" : mimeType.startsWith("audio/") ? "audio" : "document";
+      const ext = kind === "image" ? "png" : kind === "audio" ? "wav" : "pdf";
+      const id = `20261218_000000_${counter}.${ext}`;
+      return new Response(
+        JSON.stringify({ id, kind, mimeType, filename, path: `/workspace/attachments/${id}`, size: 3 }),
+        { status: 201, headers: { "Content-Type": "application/json" } },
+      );
     });
-    const media = await readAttachments(["image/png", "audio/wav"].map((type) => new File(["ABC"], "a", { type })));
+    const files = [
+      new File(["PNG"], "pic.png", { type: "image/png" }),
+      new File(["WAV"], "memo.wav", { type: "audio/wav" }),
+      new File(["PDF"], "flyer.pdf", { type: "" }),
+    ];
+    const media = await uploadAttachments(files, "/api", uploadFetch as unknown as typeof fetch);
     expect(media).toEqual([
-      { type: "image", source: { type: "data", mimeType: "image/png", value: "QUJD" } },
-      { type: "audio", source: { type: "data", mimeType: "audio/wav", value: "QUJD" } },
+      {
+        type: "image",
+        source: { type: "file", value: "20261218_000000_1.png", mimeType: "image/png" },
+        metadata: { filename: "pic.png", path: "/workspace/attachments/20261218_000000_1.png", size: 3 },
+      },
+      {
+        type: "audio",
+        source: { type: "file", value: "20261218_000000_2.wav", mimeType: "audio/wav" },
+        metadata: { filename: "memo.wav", path: "/workspace/attachments/20261218_000000_2.wav", size: 3 },
+      },
+      {
+        type: "document",
+        source: { type: "file", value: "20261218_000000_3.pdf", mimeType: "application/pdf" },
+        metadata: { filename: "flyer.pdf", path: "/workspace/attachments/20261218_000000_3.pdf", size: 3 },
+      },
     ]);
+    expect(attachmentUrl("a b.pdf")).toBe("/api/attachments/a%20b.pdf");
     const deltas: string[] = [];
     const states: string[] = [];
     const agent = new ServerHistoryHttpAgent({
@@ -278,9 +307,18 @@ describe("shared session", () => {
     expect(agent.messages.at(-1)?.content).toBe("onetwo");
   });
 
-  it("rejects unsupported or oversized files before reading them", async () => {
-    await expect(readAttachments([new File(["a"], "a", { type: "text/plain" })])).rejects.toThrow("JPEG");
-    const file = new File([new Uint8Array(6 * 1024 * 1024)], "a", { type: "image/jpeg" });
-    await expect(readAttachments([file, file])).rejects.toThrow("10 MiB");
+  it("rejects unsupported, empty, or oversized files before uploading", async () => {
+    const fetchSpy = vi.fn();
+    await expect(
+      uploadAttachments([new File(["a"], "a.txt", { type: "text/plain" })], "/api", fetchSpy as unknown as typeof fetch),
+    ).rejects.toThrow("PDF");
+    await expect(
+      uploadAttachments([new File([], "empty.pdf", { type: "application/pdf" })], "/api", fetchSpy as unknown as typeof fetch),
+    ).rejects.toThrow("PDF");
+    const big = new File([new Uint8Array(10 * 1024 * 1024 + 1)], "huge.pdf", { type: "application/pdf" });
+    await expect(
+      uploadAttachments([big], "/api", fetchSpy as unknown as typeof fetch),
+    ).rejects.toThrow("10 MiB");
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

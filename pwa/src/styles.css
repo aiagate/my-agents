@@ -485,3 +485,15 @@ body,
   max-height: 240px;
   border-radius: 8px;
 }
+
+.bubble-user .attachment-link {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 14px;
+}

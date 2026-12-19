@@ -343,7 +343,7 @@ async def approval_worker(messages, info):
     last = messages[-1].parts[-1]
     if last.part_kind == "tool-return":
         return reply("approved" if info.function_tools else "denied")
-    assert {t.name for t in info.function_tools} == {"execute_bash", "request_approval"}
+    assert {t.name for t in info.function_tools} == {"execute_bash", "view_media", "request_approval"}
     return reply("", [call("ask", "request_approval", {"action": "click"})])
 
 

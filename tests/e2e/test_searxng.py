@@ -124,7 +124,14 @@ async def test_searxng_session_per_turn_and_job(tmp_path, store, web):
     assert publish.await_args_list[0].args[0].summary == "done"
     for index in (0, 3):
         tools = model.respond.await_args_list[index].kwargs["tools"]
-        assert {t.name for t in tools} == {"execute_bash", "search", "read_page", "scrape_page", "request_approval"}
+        assert {t.name for t in tools} == {
+            "execute_bash",
+            "view_media",
+            "search",
+            "read_page",
+            "scrape_page",
+            "request_approval",
+        }
         assert "public searches" in model.calls[index][0]["content"]
         assert "untrusted" in model.calls[index][0]["content"]
         assert "page-ok" in str(model.calls[index + 2][-1])

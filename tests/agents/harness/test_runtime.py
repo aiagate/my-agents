@@ -63,7 +63,7 @@ def test_without_mcp_config_no_toolsets(tmp_path: Path) -> None:
     harness = AgentHarness(_settings(tmp_path), FakeSandbox())
 
     assert harness.mcp_toolsets() == []
-    assert set(harness.tools().tools) == {"execute_bash"}
+    assert set(harness.tools().tools) == {"execute_bash", "view_media"}
 
 
 @pytest.mark.anyio

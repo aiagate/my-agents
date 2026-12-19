@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from my_agents import timing
 from my_agents.agents.conversation import ForegroundSession, HistoryError
 from my_agents.execution.approval import ApprovalRequest
+from my_agents.interfaces.attachments import AttachmentStore
 
 from .live import LiveSession, interrupt, messages
 from .media import validate_content
@@ -93,10 +94,17 @@ class _Turn:
 
 
 class AgUIService:
-    def __init__(self, session: ForegroundSession, *, configured: bool = True) -> None:
+    def __init__(
+        self,
+        session: ForegroundSession,
+        *,
+        configured: bool = True,
+        attachments: AttachmentStore | None = None,
+    ) -> None:
         self.session = session
         self.configured = configured
         self.on_error: Callable[[str, BaseException], None] | None = None
+        self.attachments = attachments
         self.live = LiveSession(session)
         self.turns: dict[str, _Turn] = {}
         self.paused: dict[str, _Turn] = {}
@@ -193,7 +201,7 @@ class AgUIService:
         if len(run.messages) != 1 or not isinstance(run.messages[0], core.UserMessage):
             return JSONResponse({"code": "invalid_turn", "message": "Send one user message"}, status_code=422)
         try:
-            content = validate_content(run.messages[0].content)
+            content = validate_content(run.messages[0].content, self.attachments)
         except ValueError as exc:
             return JSONResponse({"code": "invalid_turn", "message": str(exc)}, status_code=422)
         if not self.configured:
