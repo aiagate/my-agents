@@ -628,3 +628,66 @@ async def test_scheduled_dispatch_worker_asks_once_at_commit(tmp_path: Path, app
         )
         assert bool(worker.respond.await_args_list[-1].kwargs["tools"]) == approved
         assert not app.state.approvals.pending_requests()
+
+
+def test_error_notifications_cover_failed_turn_and_http_503(tmp_path: Path, monkeypatch) -> None:
+    kinds = []
+    monkeypatch.setattr("my_agents.error_reporting._post", lambda webhook, kind: kinds.append(kind))
+    settings = _settings(tmp_path)
+    settings.error_webhook_file = tmp_path / "hook"
+    llm = ScriptedModel()
+    llm.respond.side_effect = RuntimeError("sensitive details")
+    app = create_app(settings, llm=llm, enable_scheduler=False, pwa_dist_dir=tmp_path / "missing")
+    with TestClient(app) as client:
+        assert client.get("/pwa/").status_code == 503
+        response = client.post("/ag-ui", json=_payload("private text"))
+        assert response.status_code == 200
+        assert _events(response.text)[-1]["type"] == "RUN_ERROR"
+    assert sorted(kinds) == ["http_503", "turn_failed"]
+    log = (tmp_path / "error-events.jsonl").read_text()
+    assert "sensitive details" not in log and "private text" not in log
+
+
+@pytest.mark.anyio
+async def test_detached_turn_failure_reports_once_but_cancel_does_not(tmp_path: Path, monkeypatch) -> None:
+    kinds = []
+    monkeypatch.setattr("my_agents.error_reporting._post", lambda webhook, kind: kinds.append(kind))
+    settings = _settings(tmp_path)
+    settings.error_webhook_file = tmp_path / "hook"
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class FailLater(ScriptedModel):
+        async def answer(self, messages, info):
+            entered.set()
+            await release.wait()
+            raise RuntimeError("private failure")
+
+    app = create_app(settings, llm=FailLater([]), enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        service = app.state.ag_ui
+        stream = service._stream("r1", "first")
+        await _next_event(stream, "RUN_STARTED")
+        await stream.aclose()
+        await entered.wait()
+        release.set()
+        while service.turns:
+            await asyncio.sleep(0.01)
+    assert kinds == ["turn_failed"]
+    log = (tmp_path / "error-events.jsonl").read_text()
+    assert "private failure" not in log and "first" not in log
+
+    entered.clear()
+    release.clear()
+    app = create_app(settings, llm=FailLater([]), enable_scheduler=False)
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        service = app.state.ag_ui
+        stream = service._stream("r2", "second")
+        await _next_event(stream, "RUN_STARTED")
+        await stream.aclose()
+        await entered.wait()
+        [turn_id] = service.turns
+        assert (await service.stop(turn_id)).status_code == 204
+        while service.turns:
+            await asyncio.sleep(0.01)
+    assert kinds == ["turn_failed"]

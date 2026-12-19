@@ -1,12 +1,13 @@
 """Startup validation and host-side snapshot placement in create_app."""
 
+import asyncio
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from models import ScriptedModel
+from models import ScriptedModel, reply
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
@@ -78,3 +79,31 @@ def test_create_app_rejects_snapshot_dir_overlapping_vault_or_workspace(tmp_path
 
     with pytest.raises(ValueError, match="snapshot_git_dir"):
         create_app(settings)
+
+
+@pytest.mark.anyio
+async def test_worker_failure_reports_once_without_payload(tmp_path: Path, monkeypatch) -> None:
+    kinds = []
+    monkeypatch.setattr("my_agents.error_reporting._post", lambda webhook, kind: kinds.append(kind))
+    settings = Settings(
+        workspace_path=tmp_path / "workspace",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "my_agents.db",
+        sandbox_mode="local_dev",
+        error_webhook_file=tmp_path / "hook",
+    )
+    app = create_app(
+        settings,
+        llm=ScriptedModel([reply("acknowledged", ())]),
+        worker_llm=ScriptedModel([RuntimeError("sensitive worker failure")]),
+        enable_scheduler=False,
+    )
+    async with app.router.lifespan_context(app), asyncio.timeout(5):
+        job = await app.state.workers.submit("private task")
+        while (await app.state.workers.get_job(job.job_id)).status != "failed":
+            await asyncio.sleep(0.01)
+        while (await app.state.workers.list_jobs(status="failed")) and app.state.consumer._handlers:
+            await asyncio.sleep(0.01)
+    assert kinds == ["worker_failed"]
+    log = (tmp_path / "error-events.jsonl").read_text()
+    assert "sensitive worker failure" not in log and "private task" not in log

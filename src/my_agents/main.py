@@ -28,6 +28,7 @@ from my_agents.agents.worker.jobs import JobRecord
 from my_agents.agents.worker.manager import BackgroundWorkerManager
 from my_agents.agents.worker.sqlite import SQLiteJobStore
 from my_agents.config import Settings, load_settings
+from my_agents.error_reporting import ErrorReporter
 from my_agents.events import EventBus, HeartbeatEvent
 from my_agents.events.consumer import EventConsumer
 from my_agents.execution import BashExecutor
@@ -175,7 +176,13 @@ def create_app(
         configured=chat_llm is not None,
     )
 
+    errors = ErrorReporter(app_settings.error_webhook_file, app_settings.db_path.with_name("error-events.jsonl"))
+    ag_ui_service.on_error = errors.report
+    consumer.on_error = errors.report
+
     def worker_status(job: JobRecord, status: str) -> None:
+        if status == "failed":
+            errors.report("worker_failed")
         ag_ui_service.live.worker_status(job.job_id, worker_label(str(job.payload.get("prompt", ""))), status)
         if push and status in ("completed", "failed"):
             push.notify(status, job.job_id)
@@ -228,6 +235,7 @@ def create_app(
             gate.cancel_all()
             if push:
                 await asyncio.gather(*push.tasks)
+            await asyncio.gather(*errors.tasks)
             await event_bus.close()
             if provider_model is not None:
                 await provider_model.client.close()
@@ -248,14 +256,21 @@ def create_app(
 
     @app.middleware("http")
     async def guard_host_origin(request: Request, call_next: Callable[[Request], Any]) -> Any:
-        if app_settings.dev_allow_insecure_host_origin:
-            return await call_next(request)
-        if not _is_allowed_host_origin(request.headers, request.url.scheme, trusted_hosts):
+        if not app_settings.dev_allow_insecure_host_origin and not _is_allowed_host_origin(
+            request.headers, request.url.scheme, trusted_hosts
+        ):
             return JSONResponse(
                 {"code": "forbidden", "message": "host or origin is not allowed"},
                 status_code=403,
             )
-        return await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            errors.report("http_exception", exc)
+            raise
+        if response.status_code >= 500:
+            errors.report(f"http_{response.status_code}")
+        return response
 
     if app_settings.dev_allow_insecure_host_origin:
         app.add_middleware(

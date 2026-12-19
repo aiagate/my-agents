@@ -13,6 +13,7 @@ class EventConsumer:
     def __init__(self, bus: EventBus, handle_event: Callable[[Event], Awaitable[object]]):
         self.bus = bus
         self.handle_event = handle_event
+        self.on_error: Callable[[str, BaseException], None] | None = None
         self._consumer: asyncio.Task | None = None
         self._handlers: set[asyncio.Task] = set()
 
@@ -26,8 +27,10 @@ class EventConsumer:
             try:
                 await self.bus.mark_in_progress(event.event_id)
                 await self.handle_event(event)
-            except Exception:
+            except Exception as exc:
                 item.mark("error")
+                if self.on_error:
+                    self.on_error("event_failed", exc)
                 await self.bus.mark_failed(event.event_id)
             else:
                 await self.bus.mark_processed(event.event_id)

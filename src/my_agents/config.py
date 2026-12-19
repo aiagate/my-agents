@@ -28,6 +28,7 @@ class Settings(BaseModel):
     workspace_path: Path = Path("data/workspace")
     db_path: Path = Path("data/my_agents.db")
     host: str = "127.0.0.1"
+    error_webhook_file: Path | None = None
     public_host: str = ""
     port: int = 8000
     sandbox_mode: SandboxMode = "gvisor"

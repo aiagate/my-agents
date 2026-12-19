@@ -155,12 +155,15 @@ async def test_stopping_consumer_preserves_inflight_delivery(bus: EventBus, tmp_
 
     event = UserMessageEvent(text="waiting")
     consumer = EventConsumer(bus, block)
+    errors = []
+    consumer.on_error = lambda kind, exc: errors.append((kind, exc))
     await consumer.start()
     try:
         await bus.publish(event)
         await asyncio.wait_for(entered.wait(), 3)
     finally:
         await consumer.stop()
+    assert errors == []
 
     with sqlite3.connect(tmp_path / "data" / "bus.db") as conn:
         row = conn.execute("SELECT status FROM events WHERE event_id=?", (event.event_id,)).fetchone()

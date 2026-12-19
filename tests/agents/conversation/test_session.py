@@ -324,6 +324,8 @@ async def test_consumer_marks_failed_on_error(tmp_path: Path, bus: EventBus) -> 
     session = _session(tmp_path, bus, ScriptedModel([RuntimeError("llm down")]))
 
     consumer = EventConsumer(bus, session.handle_event)
+    errors = []
+    consumer.on_error = lambda kind, exc: errors.append((kind, type(exc)))
     await consumer.start()
     try:
         event = UserMessageEvent(text="explode")
@@ -331,6 +333,7 @@ async def test_consumer_marks_failed_on_error(tmp_path: Path, bus: EventBus) -> 
         await _wait_status(tmp_path / "bus.db", event.event_id, "failed")
     finally:
         await consumer.stop()
+    assert errors == [("event_failed", RuntimeError)]
 
 
 def _approval_batch() -> ModelResponse:

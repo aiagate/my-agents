@@ -1,7 +1,7 @@
 """Translate AG-UI HTTP/SSE runs into turns on the single foreground session."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -92,6 +92,7 @@ class AgUIService:
     def __init__(self, session: ForegroundSession, *, configured: bool = True) -> None:
         self.session = session
         self.configured = configured
+        self.on_error: Callable[[str, BaseException], None] | None = None
         self.live = LiveSession(session)
         self.turns: dict[str, _Turn] = {}
         self.paused: dict[str, _Turn] = {}
@@ -129,8 +130,10 @@ class AgUIService:
         previous = self.live.last_outcome
         if turn.task.cancelled():
             self.live.last_outcome = "cancelled"
-        elif turn.task.exception() is not None:
+        elif (exc := turn.task.exception()) is not None:
             self.live.last_outcome = "failed"
+            if self.on_error:
+                self.on_error(exc.code if isinstance(exc, HistoryError) else "turn_failed", exc)
         else:
             self.live.last_outcome = None
         if self.live.last_outcome != previous:

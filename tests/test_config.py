@@ -18,6 +18,7 @@ def test_defaults() -> None:
     assert settings.dev_allow_insecure_host_origin is False
     assert settings.heartbeat_interval_sec == 1800
     assert settings.mcp_config_path is None
+    assert settings.error_webhook_file is None
     assert settings.agent_profile_dir == "agents/default"
     assert settings.consolidation_l1_model == ""
     assert settings.consolidation_l2_model == ""
@@ -27,11 +28,13 @@ def test_defaults() -> None:
             "AGENT_PROFILE_DIR": "agents/work",
             "CONSOLIDATION_L1_MODEL": "small",
             "CONSOLIDATION_L2_MODEL": "large",
+            "ERROR_WEBHOOK_FILE": "/tmp/error-webhook",
         }
     )
     assert overridden.agent_profile_dir == "agents/work"
     assert overridden.consolidation_l1_model == "small"
     assert overridden.consolidation_l2_model == "large"
+    assert overridden.error_webhook_file == Path("/tmp/error-webhook")
 
 
 def test_mcp_config_path_blank_is_none_and_nonblank_is_path() -> None:
