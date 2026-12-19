@@ -35,26 +35,112 @@ day.locale = Locale(identifier: "en_US_POSIX")
 day.calendar = calendar
 day.timeZone = calendar.timeZone
 day.dateFormat = "yyyy-MM-dd"
-guard CommandLine.arguments.count == 2,
-      let start = day.date(from: CommandLine.arguments[1]),
-      let end = calendar.date(byAdding: .day, value: 1, to: start) else { exit(2) }
-
-struct Appointment: Encodable {
-    let title: String
-    let start: String
-    let end: String
-    let allDay: Bool
-}
-
 let timestamp = ISO8601DateFormatter()
 timestamp.timeZone = calendar.timeZone
-let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-let events = store.events(matching: predicate)
-    .filter { $0.status != .canceled && $0.startDate < end && $0.endDate > start }
-    .sorted { $0.startDate < $1.startDate }
-    .map { event in
-        let from = event.isAllDay ? day.string(from: event.startDate) : timestamp.string(from: event.startDate)
-        let to = event.isAllDay ? day.string(from: event.endDate) : timestamp.string(from: event.endDate)
-        return Appointment(title: event.title ?? "", start: from, end: to, allDay: event.isAllDay)
+
+struct Request: Decodable {
+    enum Action: String, Decodable { case read, create, update, delete }
+    let action: Action
+    let day, through_day, event_id, title, start, end, calendar: String?
+}
+
+// Some providers end an all-day event at 23:59:59 instead of the next midnight.
+func exclusiveEnd(_ event: EKEvent) -> Date {
+    guard event.isAllDay else { return event.endDate }
+    let midnight = calendar.startOfDay(for: event.endDate)
+    if midnight == event.endDate && midnight > event.startDate { return midnight }
+    return calendar.date(byAdding: .day, value: 1, to: midnight)!
+}
+
+struct Appointment: Encodable {
+    let event_id, calendar, title, start, end: String
+    let allDay: Bool
+
+    init(_ event: EKEvent) {
+        event_id = identifier(event)
+        calendar = event.calendar.title
+        title = event.title ?? ""
+        allDay = event.isAllDay
+        start = allDay ? day.string(from: event.startDate) : timestamp.string(from: event.startDate)
+        end = allDay ? day.string(from: exclusiveEnd(event)) : timestamp.string(from: event.endDate)
     }
-FileHandle.standardOutput.write(try JSONEncoder().encode(events))
+}
+
+func identifier(_ event: EKEvent) -> String {
+    // Recurring occurrences share a calendar item identifier.
+    "\(event.calendarItemIdentifier):\(event.startDate.timeIntervalSince1970)"
+}
+
+func finish(_ message: String) -> Never {
+    FileHandle.standardOutput.write(Data(message.utf8))
+    exit(0)
+}
+
+func localDay(_ value: String) -> Date? {
+    guard let date = day.date(from: value), day.string(from: date) == value else { return nil }
+    return date
+}
+
+func applyChanges(_ request: Request, to event: EKEvent) {
+    if let title = request.title { event.title = title }
+    guard request.start != nil || request.end != nil else { return }
+    let allDay = localDay(request.start ?? request.end!) != nil
+    func parse(_ value: String?, existing: Date?) -> Date? {
+        guard let value else { return event.isAllDay == allDay ? existing : nil }
+        return allDay ? localDay(value) : timestamp.date(from: value)
+    }
+    guard let start = parse(request.start, existing: event.startDate),
+          let end = parse(request.end, existing: event.endDate == nil ? nil : exclusiveEnd(event)), start < end else {
+        finish("Invalid time range. Use two ordered dates or ISO timestamps with seconds and offset.")
+    }
+    event.isAllDay = allDay
+    event.startDate = start
+    // macOS EventKit includes the day containing the supplied all-day end.
+    event.endDate = allDay ? end.addingTimeInterval(-1) : end
+}
+
+guard CommandLine.arguments.last == "--request",
+      let request = try? JSONDecoder().decode(Request.self, from: FileHandle.standardInput.readDataToEndOfFile())
+else { finish("Invalid calendar request.") }
+
+do {
+    let event: EKEvent
+    if request.action == .create {
+        guard request.title != nil, request.start != nil, request.end != nil else { finish("Missing fields.") }
+        event = EKEvent(eventStore: store)
+        if let name = request.calendar {
+            let matches = store.calendars(for: .event).filter { $0.title == name }
+            guard matches.count == 1 else { finish("Calendar name missing or ambiguous.") }
+            event.calendar = matches[0]
+        } else {
+            guard let target = store.defaultCalendarForNewEvents else { finish("No default calendar.") }
+            event.calendar = target
+        }
+    } else {
+        guard let start = localDay(request.day ?? ""),
+              let last = localDay(request.through_day ?? request.day ?? ""), start <= last,
+              let end = calendar.date(byAdding: .day, value: 1, to: last) else { finish("Invalid day range.") }
+        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+        let events = store.events(matching: predicate)
+            .filter { $0.status != .canceled && $0.startDate < end && exclusiveEnd($0) > start }
+        if request.action == .read {
+            let items = events.sorted { $0.startDate < $1.startDate }.map(Appointment.init)
+            FileHandle.standardOutput.write(try JSONEncoder().encode(items))
+            exit(0)
+        }
+        let matches = events.filter { identifier($0) == request.event_id }
+        guard matches.count == 1 else { finish("Occurrence missing or ambiguous. Read events again.") }
+        event = matches[0]
+    }
+    guard event.calendar.allowsContentModifications else { finish("Calendar is read-only.") }
+    if request.action == .delete {
+        try store.remove(event, span: .thisEvent)
+        finish("Deleted.")
+    }
+    guard request.title != nil || request.start != nil || request.end != nil else { finish("No changes specified.") }
+    applyChanges(request, to: event)
+    try store.save(event, span: .thisEvent)
+    FileHandle.standardOutput.write(try JSONEncoder().encode(Appointment(event)))
+} catch {
+    finish("Calendar operation failed: \(error.localizedDescription)")
+}
