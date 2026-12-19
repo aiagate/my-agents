@@ -17,6 +17,7 @@ from my_agents.execution.approval import ApprovalRequest
 
 from .live import LiveSession, interrupt, messages
 from .media import validate_content
+from .screenshots import find_screenshot, sanitize_tool_content
 
 type Content = str | list[dict[str, Any]]
 type Output = asyncio.Queue[core.BaseEvent | core.Interrupt | None]
@@ -62,11 +63,14 @@ class _Turn:
             self.message_id = None
             return
         if message["role"] == "tool":
+            content = message["content"]
+            if isinstance(content, str):
+                content = sanitize_tool_content(content)
             self.emit(
                 core.ToolCallResultEvent(
                     message_id=uuid4().hex,
                     tool_call_id=message["tool_call_id"],
-                    content=message["content"],
+                    content=content,
                     role="tool",
                 )
             )
@@ -102,11 +106,34 @@ class AgUIService:
 
     def messages(self) -> JSONResponse:
         try:
-            return JSONResponse({"threadId": "main", "messages": messages(self.session)})
+            return JSONResponse(
+                {"threadId": "main", "messages": messages(self.session)},
+                headers={"Cache-Control": "no-store"},
+            )
         except HistoryError as exc:
             return JSONResponse({"code": exc.code, "message": exc.message}, status_code=500)
         except ValueError:
             return JSONResponse({"code": "invalid_history"}, status_code=500)
+
+    def screenshot(self, key: str) -> Response:
+        try:
+            for _, entry in self.session.visible_messages():
+                if entry["role"] != "tool" or not isinstance(entry.get("content"), str):
+                    continue
+                if found := find_screenshot(entry["content"], key):
+                    media_type, raw = found
+                    return Response(
+                        raw,
+                        media_type=media_type,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                    )
+        except HistoryError as exc:
+            return JSONResponse({"code": exc.code, "message": exc.message}, status_code=500)
+        except ValueError:
+            return JSONResponse({"code": "invalid_history"}, status_code=500)
+        return JSONResponse(
+            {"code": "screenshot_not_found", "message": "Screenshot is not in history"}, status_code=404
+        )
 
     def approval_requested(self, event: ApprovalRequest) -> None:
         self.live.changed()

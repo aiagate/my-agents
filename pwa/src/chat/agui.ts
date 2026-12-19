@@ -13,6 +13,10 @@ import { noteSnapshotReceived, nowMs } from "./timing";
 
 export const THREAD_ID = "main";
 
+export function screenshotUrl(url: string, key: string): string {
+  return `${url.replace(/\/+$/, "")}/threads/main/screenshots/${encodeURIComponent(key)}`;
+}
+
 // The session owns history. Never replay a previous, interrupted user turn.
 export class ServerHistoryHttpAgent extends HttpAgent {
   protected override prepareRunAgentInput(parameters?: RunAgentParameters): RunAgentInput {

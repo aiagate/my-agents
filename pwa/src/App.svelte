@@ -16,6 +16,7 @@
   import PushSettings from "./settings/PushSettings.svelte";
   import ScheduleSettings from "./settings/ScheduleSettings.svelte";
   import AssistantMarkdown from "./chat/AssistantMarkdown.svelte";
+  import Screenshot from "./chat/Screenshot.svelte";
   import MessageFeed from "./chat/MessageFeed.svelte";
   import { onMount, tick } from "svelte";
   import {
@@ -35,6 +36,7 @@
     ACCEPTED_MEDIA,
     ServerHistoryHttpAgent,
     extractToolResults,
+    screenshotUrl,
   } from "./chat/agui";
   import { emitTiming, newTimingId, nowMs, takeSnapshotReceived } from "./chat/timing";
 
@@ -96,6 +98,34 @@
     } catch {
       return trimmed;
     }
+  }
+
+  type ToolResultPart = { type: "text"; text: string } | { type: "screenshot"; key: string; text: string };
+
+  function parseToolResult(content: string): ToolResultPart[] | null {
+    if (!content.startsWith("[")) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed) || !parsed.some((item) =>
+      item && typeof item === "object" && (item as Record<string, unknown>).type === "screenshot"
+      && typeof (item as Record<string, unknown>).key === "string"
+      && /^[0-9a-f]{64}$/.test((item as Record<string, unknown>).key as string)
+    )) {
+      return null;
+    }
+    let imageIndex = 0;
+    return parsed.map((item) => {
+      const record = item && typeof item === "object" ? item as Record<string, unknown> : null;
+      if (record?.type === "screenshot" && typeof record.key === "string" && /^[0-9a-f]{64}$/.test(record.key)) {
+        imageIndex += 1;
+        return { type: "screenshot" as const, key: record.key, text: `スクリーンショット ${imageIndex}` };
+      }
+      return { type: "text" as const, text: typeof item === "string" ? item : JSON.stringify(item, null, 2) };
+    });
   }
 
   function formatToolOutput(name: string, result: ToolMessage): string {
@@ -592,7 +622,20 @@
                   </summary>
                   <div class="tool-body">
                     {#if args}<pre class="tool-pre">{args}</pre>{/if}
-                    {#if result}<pre class="tool-pre">{formatToolOutput(call.function.name, result) || "(empty)"}</pre>{/if}
+                    {#if result}
+                      {@const parts = parseToolResult(renderMessageText(result.content))}
+                      {#if parts}
+                        {#each parts as part, index (index)}
+                          {#if part.type === "screenshot"}
+                            <Screenshot url={screenshotUrl(AG_UI_URL, part.key)} label={part.text} />
+                          {:else if part.text}
+                            <pre class="tool-pre">{part.text}</pre>
+                          {/if}
+                        {/each}
+                      {:else}
+                        <pre class="tool-pre">{formatToolOutput(call.function.name, result) || "(empty)"}</pre>
+                      {/if}
+                    {/if}
                   </div>
                 </details>
               {/each}

@@ -11,6 +11,8 @@ from ag_ui.encoder import EventEncoder
 from my_agents.agents.conversation import ForegroundSession, HistoryError
 from my_agents.execution.approval import ApprovalRequest
 
+from .screenshots import sanitize_tool_content
+
 
 def interrupt(event: ApprovalRequest) -> core.Interrupt:
     return core.Interrupt(
@@ -30,6 +32,8 @@ def messages(session: ForegroundSession) -> list[dict[str, Any]]:
     result = []
     for index, entry in session.visible_messages():
         content = entry.get("content") or ""
+        if entry["role"] == "tool" and isinstance(content, str):
+            content = sanitize_tool_content(content)
         message = {
             "id": f"history-{index}",
             "role": entry["role"],

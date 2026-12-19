@@ -7,9 +7,16 @@ import {
   subscribeSession,
   resumeApproval,
   readAttachments,
+  screenshotUrl,
 } from "./agui";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("builds same-origin screenshot URLs without a double slash", () => {
+  expect(screenshotUrl("/ag-ui", "a".repeat(64))).toBe(`/ag-ui/threads/main/screenshots/${"a".repeat(64)}`);
+  expect(screenshotUrl("https://example.test/ag-ui/", "b".repeat(64)))
+    .toBe(`https://example.test/ag-ui/threads/main/screenshots/${"b".repeat(64)}`);
+});
 
 function sseResponse(events: BaseEvent[]): Response {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");

@@ -307,6 +307,10 @@ def create_app(
     async def ag_ui_thread_messages() -> Response:
         return ag_ui_service.messages()
 
+    @app.get("/ag-ui/threads/main/screenshots/{key}")
+    async def ag_ui_screenshot(key: str) -> Response:
+        return ag_ui_service.screenshot(key)
+
     register_api(
         app,
         workers=workers,

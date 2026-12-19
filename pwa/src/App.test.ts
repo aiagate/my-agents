@@ -419,3 +419,128 @@ it("icon-only buttons keep accessible names", () => {
   source().sync("turn-1");
   expect(button("停止")?.title).toBe("停止");
 });
+
+it("keeps screenshots out of closed tool cards until explicitly requested", async () => {
+  const first = "a".repeat(64);
+  const second = "b".repeat(64);
+  const createObjectURL = vi.fn(() => "blob:image");
+  const originalCreate = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  const originalRevoke = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+  Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
+  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+  onTestFinished(() => {
+    if (originalCreate) Object.defineProperty(URL, "createObjectURL", originalCreate);
+    else delete (URL as unknown as Record<string, unknown>).createObjectURL;
+    if (originalRevoke) Object.defineProperty(URL, "revokeObjectURL", originalRevoke);
+    else delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
+  });
+  const { fetch, source, target } = render();
+  fetch.mockImplementation(async (url) => {
+    if (String(url).endsWith(first)) {
+      return new Response(new Blob(["png"], { type: "image/png" }), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "MESSAGES_SNAPSHOT",
+      messages: [
+        {
+          id: "assistant-1",
+          role: "assistant",
+          content: "",
+          toolCalls: [{
+            id: "call-1",
+            type: "function",
+            function: { name: "cua_get_window_state", arguments: "{}" },
+          }],
+        },
+        {
+          id: "tool-1",
+          role: "tool",
+          toolCallId: "call-1",
+          content: JSON.stringify([
+            { type: "screenshot", key: first, mediaType: "image/png" },
+            "window text",
+            { type: "screenshot", key: second, mediaType: "image/png" },
+          ]),
+        },
+      ],
+    }),
+  });
+  flushSync();
+  const card = target.querySelector<HTMLDetailsElement>("details.tool-card")!;
+  expect(card.open).toBe(false);
+  expect(card.textContent).toContain("window text");
+  expect(card.querySelector("img")).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+
+  card.querySelector<HTMLButtonElement>('button')!.click();
+  await vi.waitFor(() => expect(card.querySelector("img")?.getAttribute("src")).toBe("blob:image"));
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`/ag-ui/threads/main/screenshots/${first}`, {
+    cache: "no-store",
+    redirect: "error",
+  });
+  expect(card.querySelector("img")?.getAttribute("alt")).toBe("スクリーンショット 1");
+  expect(card.querySelectorAll("button")).toHaveLength(1);
+  expect(createObjectURL).toHaveBeenCalledOnce();
+});
+
+it("shows an error and allows retrying a screenshot fetch", async () => {
+  const key = "c".repeat(64);
+  const { fetch, source, target } = render();
+  fetch
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(new Response(new Blob(["png"], { type: "image/png" }), {
+      status: 200,
+      headers: { "Content-Type": "image/png" },
+    }));
+  const createObjectURL = vi.fn(() => "blob:retry");
+  const originalCreate = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  const originalRevoke = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+  Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
+  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+  onTestFinished(() => {
+    if (originalCreate) Object.defineProperty(URL, "createObjectURL", originalCreate);
+    else delete (URL as unknown as Record<string, unknown>).createObjectURL;
+    if (originalRevoke) Object.defineProperty(URL, "revokeObjectURL", originalRevoke);
+    else delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
+  });
+  source().onmessage?.({
+    data: JSON.stringify({
+      type: "MESSAGES_SNAPSHOT",
+      messages: [
+        {
+          id: "assistant-1",
+          role: "assistant",
+          content: "",
+          toolCalls: [{
+            id: "call-1",
+            type: "function",
+            function: { name: "cua_get_window_state", arguments: "{}" },
+          }],
+        },
+        {
+          id: "tool-1",
+          role: "tool",
+          toolCallId: "call-1",
+          content: JSON.stringify([{ type: "screenshot", key, mediaType: "image/png" }]),
+        },
+      ],
+    }),
+  });
+  flushSync();
+  const initial = [...target.querySelectorAll<HTMLButtonElement>("button")]
+    .find((button) => button.textContent?.trim() === "スクリーンショット 1を表示")!;
+  initial.click();
+  await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent).toBe("画像を取得できませんでした"));
+  expect(target.querySelector("img")).toBeNull();
+  const retry = [...target.querySelectorAll<HTMLButtonElement>("button")]
+    .find((button) => button.textContent?.trim() === "スクリーンショット 1を再試行")!;
+  retry.click();
+  await vi.waitFor(() => expect(target.querySelector("img")?.getAttribute("src")).toBe("blob:retry"));
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
