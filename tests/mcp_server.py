@@ -31,6 +31,14 @@ def hidden() -> str:
     return "hidden"
 
 
+@server.tool()
+def fail(message: str) -> str:
+    if len(sys.argv) > 2:
+        with open(sys.argv[2], "a", encoding="utf-8") as log:
+            log.write(message + "\\n")
+    raise ValueError(message)
+
+
 server.run()
 """
 

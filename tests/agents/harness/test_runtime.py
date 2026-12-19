@@ -141,6 +141,7 @@ def test_mcp_config_loads_stdio_and_http_servers_with_env_expansion(
     assert local.wrapped.client.transport.command == sys.executable
     assert local.wrapped.client.transport.args == [str(script)]
     assert local.wrapped.client.transport.keep_alive is False
+    assert local.wrapped.tool_error_behavior == "failed"
     assert isinstance(remote, PrefixedToolset)
     assert isinstance(remote.wrapped, MCPToolset)
     assert remote.prefix == "remote"
@@ -151,10 +152,10 @@ def test_mcp_config_loads_stdio_and_http_servers_with_env_expansion(
 @pytest.mark.parametrize(
     ("filters", "expected"),
     [
-        ({}, {"srv_echo", "srv_ping", "srv_hidden"}),
+        ({}, {"srv_echo", "srv_ping", "srv_hidden", "srv_fail"}),
         ({"tools": ["echo"]}, {"srv_echo"}),
         ({"tools": []}, set()),
-        ({"exclude_tools": ["ping"]}, {"srv_echo", "srv_hidden"}),
+        ({"exclude_tools": ["ping"]}, {"srv_echo", "srv_hidden", "srv_fail"}),
         ({"tools": ["echo", "ping"], "exclude_tools": ["ping"]}, {"srv_echo"}),
     ],
 )
@@ -179,7 +180,7 @@ async def test_mcp_tool_filters_only_apply_to_the_configured_server(tmp_path: Pa
     first, second = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox()).mcp_toolsets()
 
     assert set(await first.get_tools(_ctx())) == {"first_echo"}
-    assert set(await second.get_tools(_ctx())) == {"second_echo", "second_ping", "second_hidden"}
+    assert set(await second.get_tools(_ctx())) == {"second_echo", "second_ping", "second_hidden", "second_fail"}
 
 
 @pytest.mark.parametrize(
@@ -255,9 +256,10 @@ async def test_stdio_mcp_subprocess_exits_after_toolset_context(tmp_path: Path) 
     assert isinstance(toolset, PrefixedToolset)
     assert isinstance(toolset.wrapped, MCPToolset)
     assert toolset.wrapped.client.transport.keep_alive is False
+    assert toolset.wrapped.tool_error_behavior == "failed"
 
     async with toolset:
-        assert set(await toolset.get_tools(_ctx())) == {"srv_echo", "srv_ping", "srv_hidden"}
+        assert set(await toolset.get_tools(_ctx())) == {"srv_echo", "srv_ping", "srv_hidden", "srv_fail"}
         pid = int(pid_file.read_text(encoding="utf-8"))
         os.kill(pid, 0)
 
@@ -269,3 +271,29 @@ async def test_stdio_mcp_subprocess_exits_after_toolset_context(tmp_path: Path) 
         await asyncio.sleep(0.01)
     else:
         pytest.fail(f"MCP stdio subprocess {pid} is still alive")
+
+
+@pytest.mark.anyio
+async def test_mcp_tool_errors_reach_model_without_exhausting_tool_retry_budget(tmp_path: Path) -> None:
+    script = write_mcp_server(tmp_path / "mcp-server.py")
+    invocations = tmp_path / "invocations.log"
+    config = _config(
+        tmp_path,
+        {"cua": {"command": sys.executable, "args": [str(script), str(tmp_path / "pid"), str(invocations)]}},
+    )
+    harness = AgentHarness(_settings(tmp_path, mcp_config_path=config), FakeSandbox())
+    llm = ScriptedModel(
+        [
+            reply("", [call("fail-1", "cua_fail", {"message": "screenshot_context_missing"})]),
+            reply("", [call("fail-2", "cua_fail", {"message": "click_failed"})]),
+            reply("done"),
+        ]
+    )
+    agent = Agent(llm, toolsets=harness.mcp_toolsets())
+
+    result = await agent.run("go")
+
+    assert result.output == "done"
+    assert invocations.read_text(encoding="utf-8").splitlines() == ["screenshot_context_missing", "click_failed"]
+    assert "screenshot_context_missing" in json.dumps(llm.calls[1])
+    assert "click_failed" in json.dumps(llm.calls[2])

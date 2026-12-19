@@ -26,13 +26,15 @@ def _tool_list(server_name: str, key: str, value: object) -> list[str] | None:
     return value
 
 
-def _disable_keep_alive(toolset: AbstractToolset) -> None:
+def _configure_mcp_toolset(toolset: AbstractToolset) -> None:
     while isinstance(toolset, WrapperToolset):
         toolset = toolset.wrapped
     if isinstance(toolset, MCPToolset):
         transport: Any = toolset.client.transport
         if hasattr(transport, "keep_alive"):
             transport.keep_alive = False
+        # Completed tool errors are results for the model, not retries charged to the per-tool budget.
+        toolset.tool_error_behavior = "failed"
 
 
 def _tool_filter(
@@ -70,7 +72,7 @@ class AgentHarness:
             return []
         toolsets = load_mcp_toolsets(config_path)
         for toolset in toolsets:
-            _disable_keep_alive(toolset)
+            _configure_mcp_toolset(toolset)
         servers = json.loads(config_path.read_text(encoding="utf-8"))["mcpServers"]
         filtered: list[AbstractToolset] = []
         for server_name, toolset in zip(servers, toolsets, strict=True):
