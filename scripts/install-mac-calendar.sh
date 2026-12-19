@@ -11,7 +11,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
 <key>NSCalendarsFullAccessUsageDescription</key>
-<string>my-agents が予定の件名と日時を読み取り、会話で利用します。依頼に応じて予定を作成・編集・削除します。</string>
+<string>my-agents が予定とカレンダーを読み取り、依頼に応じて作成・編集・削除します。</string>
+<key>NSRemindersFullAccessUsageDescription</key>
+<string>my-agents がリマインダーとリストを読み取り、依頼に応じて作成・編集・削除します。</string>
 </dict></plist>
 PLIST
 swiftc src/my_agents/agents/harness/mac_calendar.swift -o "$app/Contents/MacOS/CalendarReader"
