@@ -154,7 +154,10 @@ def create_app(
 
     gate = ApprovalGate(on_request=notify_approval)
     scheduler = AgentScheduler(
-        event_bus.publish, app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db")
+        event_bus.publish,
+        app_settings.db_path.with_name(f"{app_settings.db_path.stem}_scheduler.db"),
+        bash=bash,
+        push_devices=push.device_count if push else None,
     )
     harness = AgentHarness(app_settings, bash, vault, scheduler=scheduler if enable_scheduler else None)
     jobs = SQLiteJobStore(app_settings.db_path)

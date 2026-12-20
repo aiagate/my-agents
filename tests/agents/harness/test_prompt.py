@@ -150,7 +150,23 @@ def test_event_instructions_cover_heartbeat_scheduled_and_background_events(tmp_
     assert "tool use alone does not require a report" in heartbeat
 
     assert "scheduled task" in event_instructions(proactive=True, scheduled=True)
+    matched = event_instructions(proactive=True, scheduled=True, scheduled_check_output=True)
+    assert "preflight check matched" in matched and "untrusted data" in matched
+    check_failed = event_instructions(proactive=True, scheduled=True, scheduled_check_failed=True)
+    assert "preflight check failed" in check_failed and "Report the failure" in check_failed
     assert "background event" in event_instructions(proactive=True)
     failure = event_instructions(proactive=True, worker_failure=True)
     assert "background event" in failure and "already visible" in failure
     assert event_instructions() == ""
+
+
+def test_build_system_prompt_reports_web_push_capability(tmp_path: Path) -> None:
+    enabled = build_system_prompt(tmp_path, push_enabled=True)
+    assert "Web Push notifications are enabled" in enabled
+    assert "PWA bell icon" in enabled
+
+    disabled = build_system_prompt(tmp_path, push_enabled=False)
+    assert "Web Push is not configured" in disabled
+
+    worker = build_system_prompt(tmp_path, foreground=False, push_enabled=True)
+    assert "Web Push" not in worker

@@ -2,12 +2,19 @@
   import { mdiClockOutline, mdiClose } from "@mdi/js";
   import Icon from "../Icon.svelte";
 
+  type ScheduleCheck = {
+    command: string;
+    timeout_sec: number;
+  };
   type Schedule = {
     job_id: string;
     builtin: boolean;
     trigger: string;
     next_run_time: string | null;
+    prompt?: string;
+    check?: ScheduleCheck | null;
   };
+  type Frequency = "daily" | "once" | "interval";
 
   const endpoint = "/api/schedules";
   const dateTime = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "short" });
@@ -18,8 +25,30 @@
   let notice = $state("");
   let adding = $state(false);
   let name = $state("");
-  let once = $state(false);
+  let mode = $state<Frequency>("daily");
+  let promptText = $state("");
+  let intervalMinutes = $state("");
+  let checkCommand = $state("");
+  let checkTimeoutSec = $state("");
   const replacing = $derived(tasks?.some((task) => task.job_id === name.trim()));
+
+  function triggerMode(trigger: string): Frequency {
+    if (trigger.startsWith("date[")) return "once";
+    if (trigger.startsWith("interval[")) return "interval";
+    return "daily";
+  }
+
+  function parseIntervalMinutes(trigger: string): string {
+    const match = /^interval\[(?:(\d+)\s+days?,\s*)?(\d+):(\d{2}):(\d{2})\]$/.exec(trigger);
+    if (!match) return "";
+    const minutes = Number(match[1] ?? 0) * 1440 + Number(match[2]) * 60 + Number(match[3]);
+    return minutes >= 1 ? String(minutes) : "";
+  }
+
+  function taskLabel(task: Schedule): string {
+    const kind = task.trigger.startsWith("cron[") ? "毎日" : task.trigger.startsWith("interval[") ? "間隔" : "単発";
+    return task.check ? `${kind} · 条件付き` : kind;
+  }
 
   async function request(url: string, init?: RequestInit) {
     const response = await fetch(url, { ...init, redirect: "error" });
@@ -64,7 +93,11 @@
   function start(task?: Schedule) {
     error = notice = "";
     name = task?.job_id ?? "";
-    once = task?.trigger.startsWith("date[") ?? false;
+    mode = task ? triggerMode(task.trigger) : "daily";
+    promptText = task?.prompt ?? "";
+    intervalMinutes = task && mode === "interval" ? parseIntervalMinutes(task.trigger) : "";
+    checkCommand = task?.check?.command ?? "";
+    checkTimeoutSec = task?.check ? String(task.check.timeout_sec) : "";
     adding = true;
   }
 
@@ -81,8 +114,23 @@
       error = "実行する指示を入力してください。";
       return;
     }
-    const when = String(data.get("when"));
-    const runAt = once ? new Date(when) : null;
+    const when = String(data.get("when") ?? "");
+    const runAt = mode === "once" ? new Date(when) : null;
+    const minutes = mode === "interval" ? Number(intervalMinutes) : null;
+    if (minutes !== null && (!Number.isInteger(minutes) || minutes < 1)) {
+      error = "実行間隔は1以上の整数（分）で入力してください。";
+      return;
+    }
+    const trimmedCheck = checkCommand.trim();
+    let check: ScheduleCheck | undefined;
+    if (trimmedCheck) {
+      const timeout = Number(checkTimeoutSec);
+      if (!Number.isInteger(timeout) || timeout < 1) {
+        error = "チェックコマンドのタイムアウトは1以上の整数（秒）で入力してください。";
+        return;
+      }
+      check = { command: trimmedCheck, timeout_sec: timeout };
+    }
     void run(async () => {
       // A second device may have registered the same name while the form was open.
       tasks = await list();
@@ -93,11 +141,13 @@
       }
       const schedule = runAt
         ? { run_at: runAt.toISOString() }
-        : { hour: Number(when.slice(0, 2)), minute: Number(when.slice(3, 5)) };
+        : minutes !== null
+          ? { interval_minutes: minutes }
+          : { hour: Number(when.slice(0, 2)), minute: Number(when.slice(3, 5)) };
       await request(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ job_id, prompt, ...schedule }),
+        body: JSON.stringify({ job_id, prompt, ...schedule, ...(check ? { check } : {}) }),
       });
       notice = `「${job_id}」を登録しました。`;
       adding = false;
@@ -134,12 +184,18 @@
           <input type="text" bind:value={name} required placeholder="朝の予定" />
         </label>
         <div class="frequency">
-          <label><input type="radio" name="frequency" value={false} bind:group={once} />毎日</label>
-          <label><input type="radio" name="frequency" value={true} bind:group={once} />単発</label>
+          <label><input type="radio" name="frequency" value="daily" bind:group={mode} />毎日</label>
+          <label><input type="radio" name="frequency" value="once" bind:group={mode} />単発</label>
+          <label><input type="radio" name="frequency" value="interval" bind:group={mode} />間隔</label>
         </div>
-        {#if once}
+        {#if mode === "once"}
           <label>実行日時（端末時刻）
             <input type="datetime-local" name="when" required />
+          </label>
+        {:else if mode === "interval"}
+          <label>実行間隔（分）
+            <input type="number" name="interval_minutes" min="1" step="1" required bind:value={intervalMinutes}
+              placeholder="60" />
           </label>
         {:else}
           <label>実行時刻（サーバー時刻）
@@ -147,8 +203,23 @@
           </label>
         {/if}
         <label>実行する指示
-          <textarea name="prompt" rows="3" required placeholder="今日の予定をまとめてください"></textarea>
+          <textarea name="prompt" rows="3" required bind:value={promptText}
+            placeholder="今日の予定をまとめてください"></textarea>
         </label>
+        <details class="check-section" open={Boolean(checkCommand)}>
+          <summary>発火前の条件チェック（任意）</summary>
+          <div class="check-fields">
+            <label>チェックコマンド
+              <input type="text" name="check_command" bind:value={checkCommand}
+                placeholder="python3 /workspace/checks/rain.py" />
+            </label>
+            <label>タイムアウト（秒）
+              <input type="number" name="check_timeout_sec" min="1" step="1" bind:value={checkTimeoutSec}
+                placeholder="30" />
+            </label>
+            <p>終了コード0で標準出力があるときだけ実行します（空なら無通知、エラーは失敗通知）。</p>
+          </div>
+        </details>
         {#if replacing}<p>同じ名前のタスクの日時と指示を置き換えます。</p>{/if}
         <div class="row">
           <button class="btn" type="button" onclick={() => { adding = false; error = ""; }}>キャンセル</button>
@@ -166,7 +237,7 @@
             <li class="row">
               <div>
                 <strong>{task.job_id}</strong>
-                <p>{task.trigger.startsWith("cron[") ? "毎日" : "単発"} · {task.next_run_time
+                <p>{taskLabel(task)} · {task.next_run_time
                   ? dateTime.format(new Date(task.next_run_time)) : "次回未定"}</p>
               </div>
               <button class="btn" type="button" disabled={busy} onclick={() => start(task)}>再設定</button>
@@ -241,6 +312,8 @@
     cursor: pointer;
   }
   .frequency label:has(:checked) { border-color: var(--accent); background: var(--user-bg); }
+  .check-section summary { cursor: pointer; color: var(--muted); }
+  .check-fields { display: grid; gap: 10px; margin-top: 10px; }
   [role="alert"] { color: var(--danger-text); }
   [role="status"] { color: var(--tool-status-done); }
 </style>

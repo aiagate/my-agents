@@ -522,6 +522,26 @@ def test_chat_daily_schedule_shared_with_settings(tmp_path: Path) -> None:
         assert all(j["builtin"] for j in client.get("/api/schedules").json())
 
 
+def test_chat_conditional_schedule_reports_web_push_devices(tmp_path: Path) -> None:
+    args = {
+        "job_id": "rain",
+        "prompt": "雨なら傘を知らせて",
+        "hour": 7,
+        "check": {"command": "python3 /workspace/rain.py", "timeout_sec": 20},
+    }
+    llm = ScriptedModel([reply("", (tool_call("sched", "schedule_task", {"task": args}),)), reply("登録しました")])
+    settings = _settings(tmp_path).model_copy(update={"push_subject": "https://example.com"})
+    with TestClient(create_app(settings, llm=llm)) as client:
+        events = _events(client.post("/ag-ui", json=_payload("毎朝7時に降水確率50%以上なら教えて")).text)
+        result = next(json.loads(e["content"]) for e in events if e["type"] == "TOOL_CALL_RESULT")
+        assert result["created"] is True
+        assert result["job_id"] == "rain"
+        assert result["web_push_devices"] == 0
+        (job,) = [j for j in client.get("/api/schedules").json() if not j["builtin"]]
+        assert job["check"] == args["check"]
+        assert job["prompt"] == args["prompt"]
+
+
 @pytest.mark.anyio
 async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> None:
     fired = asyncio.Event()
@@ -575,6 +595,11 @@ async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> N
         {"run_at": "2099-01-01T12:00:00"},
         {"run_at": "2099-01-01T12:00:00Z", "hour": 8},
         {"hour": 8, "replace_existing": True},
+        {"interval_minutes": 0},
+        {"interval_minutes": True},
+        {"hour": 8, "check": {"command": "  ", "timeout_sec": 10}},
+        {"hour": 8, "check": {"command": "echo hi", "timeout_sec": 0}},
+        {"hour": 8, "check": {"command": "echo hi"}},
     ],
 )
 def test_chat_rejects_invalid_schedules(tmp_path: Path, args: dict) -> None:

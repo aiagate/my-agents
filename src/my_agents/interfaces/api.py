@@ -29,12 +29,21 @@ def _approval_payload(event: ApprovalRequest) -> dict[str, Any]:
 
 def _schedule_payload(job: Any) -> dict[str, Any]:
     next_run = getattr(job, "next_run_time", None)
-    return {
+    builtin = is_builtin_job(job)
+    data: dict[str, Any] = {
         "job_id": job.id,
         "trigger": str(job.trigger),
         "next_run_time": next_run.isoformat() if next_run is not None else None,
-        "builtin": is_builtin_job(job),
+        "builtin": builtin,
     }
+    if not builtin and len(getattr(job, "args", ())) >= 4:
+        prompt = job.args[2]
+        payload = job.args[3]
+        if isinstance(prompt, str):
+            data["prompt"] = prompt
+        if isinstance(payload, dict) and isinstance(payload.get("check"), dict):
+            data["check"] = payload["check"]
+    return data
 
 
 def _signature_matches(secret: str, raw_body: bytes, signature: str | None) -> bool:

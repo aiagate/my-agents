@@ -218,6 +218,96 @@ async def test_turn_notifications_by_source_and_outcome(settings):
 
 
 @pytest.mark.anyio
+async def test_conditional_schedule_push_kinds_and_device_count(settings):
+    from unittest.mock import call
+
+    from models import ScriptedModel, reply
+
+    from my_agents.events import ScheduledTaskEvent
+    from my_agents.execution import BashResult
+    from my_agents.scheduling import _fire as fire
+
+    class Sandbox:
+        agent_workspace_path = settings.workspace_path
+        agent_vault_path = settings.obsidian_vault_path
+
+        def __init__(self):
+            self.outcomes = [
+                BashResult("", "", 0, False, 1),
+                BashResult("降水確率 60%", "", 0, False, 1),
+                BashResult("", "503 Service Unavailable", 1, False, 1),
+            ]
+
+        async def execute(self, command: str, timeout_sec: int) -> BashResult:
+            return self.outcomes.pop(0)
+
+    llm = ScriptedModel([reply("今日は傘が必要です"), reply("天気の確認に失敗しました")])
+    app = create_app(settings, llm=llm, bash_sandbox=Sandbox(), enable_scheduler=True)
+    with TestClient(app) as client, patch("my_agents.interfaces.push.Push.notify") as notify:
+        assert app.state.scheduler._push_devices is not None
+        assert app.state.scheduler._push_devices() == 0
+        sub = device(client)
+        assert client.post("/api/push/subscriptions", json=sub).status_code == 200
+        assert app.state.scheduler._push_devices() == 1
+
+        created = client.post(
+            "/api/schedules",
+            json={
+                "job_id": "rain",
+                "hour": 7,
+                "prompt": "雨なら通知して",
+                "check": {"command": "python3 /workspace/rain.py", "timeout_sec": 15},
+            },
+        )
+        assert created.status_code == 201
+        [rain_api] = [j for j in client.get("/api/schedules").json() if not j["builtin"]]
+        assert rain_api["prompt"] == "雨なら通知して"
+        assert rain_api["check"] == {"command": "python3 /workspace/rain.py", "timeout_sec": 15}
+
+        [rain_job] = app.state.scheduler.list_jobs(builtin=False)
+        portal = client.portal
+        assert portal is not None
+
+        # 1. Silent (20% -> empty stdout): no LLM call, no history, no Push.
+        portal.call(fire, *rain_job.args)
+        assert len(llm.calls) == 0
+        assert app.state.history.load() == []
+        notify.assert_not_called()
+
+        # 2. Matched (60%): LLM gets check output, sends scheduled Push once.
+        portal.call(fire, *rain_job.args)
+        portal.call(_wait_for_calls, llm, 1, app.state.session)
+        assert "降水確率 60%" in llm.calls[0][-1]["content"]
+        assert "Web Push notifications are enabled" in llm.calls[0][0]["content"]
+
+        # 3. Failed (exit 1): LLM gets failure details, sends error Push once.
+        portal.call(fire, *rain_job.args)
+        portal.call(_wait_for_calls, llm, 2, app.state.session)
+        assert "503 Service Unavailable" in llm.calls[1][-1]["content"]
+        assert llm.calls[0][0]["content"] == llm.calls[1][0]["content"]
+
+        assert [c.args[0] for c in notify.call_args_list] == ["scheduled", "error"]
+        assert notify.call_args_list[0].args[2] == "今日は傘が必要です"
+        assert notify.call_args_list[1].args[2] == "天気の確認に失敗しました"
+
+        # Verify direct turn_finished routing for ScheduledTaskEvent failure flag.
+        notify.reset_mock()
+        ok_event = ScheduledTaskEvent(job_id="rain", prompt="p", payload={"check_output": "60%"})
+        fail_event = ScheduledTaskEvent(job_id="rain", prompt="p", payload={"check_failed": True})
+        app.state.session.on_finish(ok_event, "t1", "rain")
+        app.state.session.on_finish(fail_event, "t2", "failed")
+        assert notify.call_args_list == [call("scheduled", "t1", "rain"), call("error", "t2", "failed")]
+
+
+async def _wait_for_calls(llm, count: int, session) -> None:
+    import asyncio
+
+    async with asyncio.timeout(5):
+        while len(llm.calls) < count or session.snapshot().busy:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
 async def test_visibility_and_previews_are_device_specific(settings):
     from fastapi import FastAPI
 

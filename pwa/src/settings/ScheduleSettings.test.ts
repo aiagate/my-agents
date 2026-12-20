@@ -149,3 +149,43 @@ it("allows retrying a failed reload without treating it as an empty schedule", a
   click("再読み込み");
   await vi.waitFor(() => expect(dialog.querySelector("strong")?.textContent).toBe(daily.job_id));
 });
+
+it("creates an interval task with a preflight check and preserves it on edit", async () => {
+  const { dialog, tasks, click, fill, write } = await render();
+  click("タスクを追加");
+  fill('input[type="text"]', "雨チェック");
+  dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]')[2].click();
+  flushSync();
+  fill('input[name="interval_minutes"]', "60");
+  fill("textarea", "傘が必要なら教えて");
+  fill('input[name="check_command"]', "python3 /workspace/checks/rain.py");
+  fill('input[name="check_timeout_sec"]', "30");
+  write.mockImplementationOnce(async () => {
+    tasks.push({
+      job_id: "雨チェック",
+      trigger: "interval[1:00:00]",
+      next_run_time: "2035-05-15T08:00:00+09:00",
+      builtin: false,
+      prompt: "傘が必要なら教えて",
+      check: { command: "python3 /workspace/checks/rain.py", timeout_sec: 30 },
+    } as typeof daily);
+    return Response.json({ job_id: "雨チェック" }, { status: 201 });
+  });
+  click("登録");
+  await vi.waitFor(() => expect(dialog.querySelector("strong")?.textContent).toBe("雨チェック"));
+  expect(JSON.parse(String(write.mock.calls[0][1].body))).toEqual({
+    job_id: "雨チェック",
+    prompt: "傘が必要なら教えて",
+    interval_minutes: 60,
+    check: { command: "python3 /workspace/checks/rain.py", timeout_sec: 30 },
+  });
+  expect(dialog.querySelector("li")?.textContent).toContain("間隔 · 条件付き");
+
+  click("再設定");
+  expect(dialog.querySelector<HTMLInputElement>('input[name="interval_minutes"]')?.value).toBe("60");
+  expect(dialog.querySelector("textarea")?.value).toBe("傘が必要なら教えて");
+  expect(dialog.querySelector<HTMLInputElement>('input[name="check_command"]')?.value).toBe(
+    "python3 /workspace/checks/rain.py",
+  );
+  expect(dialog.querySelector<HTMLInputElement>('input[name="check_timeout_sec"]')?.value).toBe("30");
+});

@@ -115,6 +115,11 @@ class Push:
         self._vapid = Vapid(private_key=private, conf={"no-strict": _https_contact(subject)})
         self.public_key = _encode(private.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint))
 
+    def device_count(self) -> int:
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT COUNT(*) FROM push_devices").fetchone()
+            return int(row[0]) if row else 0
+
     def remove(self, sub: Subscription):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM push_devices WHERE subscription=?", (sub.model_dump_json(),))
@@ -151,7 +156,7 @@ class Push:
         elif result.strip():
             kind: PushKind = "reply"
             if isinstance(event, ScheduledTaskEvent):
-                kind = "scheduled"
+                kind = "error" if event.payload.get("check_failed") else "scheduled"
             elif isinstance(event, (HeartbeatEvent, McpNotificationEvent)):
                 kind = "proactive"
             self.notify(kind, tag, result)

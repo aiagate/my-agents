@@ -121,4 +121,5 @@ class AgentHarness:
             foreground=foreground,
             can_dispatch=can_dispatch,
             profile_dir=self.settings.agent_profile_dir,
+            push_enabled=bool(self.settings.push_subject),
         )

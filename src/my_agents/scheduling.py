@@ -16,14 +16,19 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic_ai import FunctionToolset
 
 from my_agents.events.models import ScheduledTaskEvent
-from my_agents.validation import NonEmpty
+from my_agents.execution import BashExecutor
+from my_agents.validation import NonEmpty, Timeout
 
 _LOG = logging.getLogger(__name__)
 
 SCHEDULE_TASK_INSTRUCTIONS = (
-    "Use schedule_task for daily tasks and reminders. Resolve relative dates in scheduler "
-    "time unless specified. Clarify ambiguous times. Only report success on created=true. Include "
-    "the name and next_run_time with timezone. Explain failures and offer PWA settings for name conflicts."
+    "Use schedule_task for daily, interval (interval_minutes), or one-off (run_at) tasks and reminders. "
+    "Resolve relative dates in scheduler time unless specified. Clarify ambiguous times. "
+    "Optional check={command, timeout_sec} runs in the bash sandbox before triggering: exit 0 with "
+    "empty stdout skips the run, exit 0 with non-empty stdout triggers the task with stdout attached, "
+    "and non-zero exit or timeout reports a failure. Only report success on created=true. Include the "
+    "name and next_run_time with timezone. If web_push_devices is 0, mention PWA notification settings "
+    "(bell icon). Explain failures and offer PWA settings for name conflicts."
 )
 
 # User schedules live in the persistent (or memory) default store. Harness jobs
@@ -57,14 +62,53 @@ async def _fire(key, job_id, prompt, payload, use_callback, jobstore):
         result = callback()
         if inspect.isawaitable(result):
             await result
-    else:
-        await service.publish(ScheduledTaskEvent(job_id=job_id, prompt=prompt, payload=payload))
+        return
+
+    event_payload = dict(payload) if isinstance(payload, dict) else {}
+    check = event_payload.get("check")
+    if isinstance(check, dict):
+        event_payload.pop("check", None)
+        command = check.get("command")
+        timeout_sec = check.get("timeout_sec")
+        if service.bash is None:
+            event_payload.update(check_failed=True, check_error="bash sandbox is not configured")
+        elif not isinstance(command, str) or isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int):
+            event_payload.update(check_failed=True, check_error="invalid schedule check configuration")
+        else:
+            try:
+                result = await service.bash.execute(command, timeout_sec)
+            except Exception as exc:
+                _LOG.warning("scheduled check %s crashed (%s)", job_id, type(exc).__name__)
+                event_payload.update(check_failed=True, check_error=f"{type(exc).__name__}: {exc}")
+            else:
+                if result.timed_out or result.exit_code != 0:
+                    event_payload.update(
+                        check_failed=True,
+                        exit_code=result.exit_code,
+                        timed_out=result.timed_out,
+                        check_stderr=result.stderr.strip(),
+                        check_stdout=result.stdout.strip(),
+                    )
+                else:
+                    output = result.stdout.strip()
+                    if not output:
+                        _LOG.info("scheduled check %s produced no output; skipping run", job_id)
+                        return
+                    event_payload["check_output"] = output
+    await service.publish(ScheduledTaskEvent(job_id=job_id, prompt=prompt, payload=event_payload))
+
+
+class ScheduleCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    command: NonEmpty
+    timeout_sec: Timeout
 
 
 class Schedule(BaseModel):
     model_config = ConfigDict(extra="forbid")
     job_id: NonEmpty
     prompt: NonEmpty
+    check: ScheduleCheck | None = None
 
 
 class DailySchedule(Schedule):
@@ -72,16 +116,29 @@ class DailySchedule(Schedule):
     minute: Annotated[int, Field(strict=True, ge=0, le=59)] = 0
 
 
+class IntervalSchedule(Schedule):
+    interval_minutes: Annotated[int, Field(strict=True, ge=1)]
+
+
 class OnceSchedule(Schedule):
     run_at: AwareDatetime
 
 
-schedule_input = TypeAdapter(DailySchedule | OnceSchedule)
+schedule_input = TypeAdapter(DailySchedule | IntervalSchedule | OnceSchedule)
 
 
 class AgentScheduler:
-    def __init__(self, publish: Callable[[ScheduledTaskEvent], Awaitable[None]], db_path: Path | None = None):
+    def __init__(
+        self,
+        publish: Callable[[ScheduledTaskEvent], Awaitable[None]],
+        db_path: Path | None = None,
+        *,
+        bash: BashExecutor | None = None,
+        push_devices: Callable[[], int] | None = None,
+    ):
         self.publish = publish
+        self.bash = bash
+        self._push_devices = push_devices
         self._key = str(db_path.resolve()) if db_path else uuid4().hex
         self._callbacks = {}
         stores = {BUILTIN_JOBSTORE: MemoryJobStore()}
@@ -175,22 +232,38 @@ class AgentScheduler:
     def now(self) -> datetime:
         return datetime.now(self._scheduler.timezone)
 
-    def save_schedule(self, task: DailySchedule | OnceSchedule, *, replace_existing: bool) -> str:
+    def save_schedule(self, task: DailySchedule | IntervalSchedule | OnceSchedule, *, replace_existing: bool) -> str:
         job_id = task.job_id.strip()
+        if task.check is not None and self.bash is None:
+            raise ValueError("preflight check requires a bash sandbox")
+        payload = {"check": task.check.model_dump()} if task.check is not None else None
         if isinstance(task, OnceSchedule):
             if task.run_at <= self.now():
                 raise ValueError("run_at must be in the future")
-            return self.add_once_job(job_id, task.run_at, task.prompt, replace_existing=replace_existing)
+            return self.add_once_job(job_id, task.run_at, task.prompt, payload, replace_existing=replace_existing)
+        if isinstance(task, IntervalSchedule):
+            return self.add_interval_job(
+                job_id,
+                seconds=task.interval_minutes * 60,
+                prompt=task.prompt,
+                payload=payload,
+                replace_existing=replace_existing,
+            )
         return self.add_cron_job(
-            job_id, hour=task.hour, minute=task.minute, prompt=task.prompt, replace_existing=replace_existing
+            job_id,
+            hour=task.hour,
+            minute=task.minute,
+            prompt=task.prompt,
+            payload=payload,
+            replace_existing=replace_existing,
         )
 
     def toolset(self) -> FunctionToolset:
         tools = FunctionToolset(instructions=SCHEDULE_TASK_INSTRUCTIONS)
 
         @tools.tool_plain
-        async def schedule_task(task: DailySchedule | OnceSchedule) -> dict:
-            """Create a task with a self-contained prompt. Use daily server time or a future ISO time with offset."""
+        async def schedule_task(task: DailySchedule | IntervalSchedule | OnceSchedule) -> dict:
+            """Create a task with a self-contained prompt and optional preflight check command."""
             try:
                 job_id = self.save_schedule(task, replace_existing=False)
             except ConflictingIdError:
@@ -198,7 +271,10 @@ class AgentScheduler:
             except ValueError as exc:
                 return {"created": False, "error": str(exc)}
             job = self._scheduler.get_job(job_id, jobstore=DEFAULT_JOBSTORE)
-            return {"created": True, "job_id": job_id, "next_run_time": job.next_run_time.isoformat()}
+            result: dict = {"created": True, "job_id": job_id, "next_run_time": job.next_run_time.isoformat()}
+            if self._push_devices is not None:
+                result["web_push_devices"] = self._push_devices()
+            return result
 
         return tools
 

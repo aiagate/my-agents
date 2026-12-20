@@ -203,3 +203,109 @@ async def test_callbacks_are_scoped_by_jobstore(tmp_path: Path, bus: EventBus) -
         assert calls == ["builtin"]
     finally:
         first.stop()
+
+
+class _ScriptedSandbox:
+    agent_workspace_path = Path("/workspace")
+    agent_vault_path: Path | None = Path("/vault")
+
+    def __init__(self, outcomes: list[object]) -> None:
+        self._outcomes = list(outcomes)
+        self.calls: list[tuple[str, int]] = []
+
+    async def execute(self, command: str, timeout_sec: int):
+        self.calls.append((command, timeout_sec))
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+@pytest.mark.anyio
+async def test_preflight_check_skips_silent_triggers_on_output_and_reports_failures(bus: EventBus) -> None:
+    from my_agents.execution import BashResult
+    from my_agents.scheduling import DailySchedule, IntervalSchedule, ScheduleCheck
+
+    sandbox = _ScriptedSandbox(
+        [
+            BashResult(stdout="   \n", stderr="debug", exit_code=0, timed_out=False, duration_ms=1),
+            BashResult(stdout="東京 降水確率 60%\n", stderr="", exit_code=0, timed_out=False, duration_ms=1),
+            BashResult(stdout="", stderr="HTTPError: 503", exit_code=1, timed_out=False, duration_ms=1),
+            BashResult(stdout="", stderr="", exit_code=-1, timed_out=True, duration_ms=5000),
+            RuntimeError("container daemon down"),
+        ]
+    )
+    scheduler = AgentScheduler(bus.publish, bash=sandbox)
+    scheduler.start()
+    try:
+        check = ScheduleCheck(command="python3 /workspace/checks/rain.py", timeout_sec=15)
+        scheduler.save_schedule(
+            DailySchedule(job_id="rain", hour=7, prompt="雨なら傘を知らせて", check=check),
+            replace_existing=False,
+        )
+        scheduler.save_schedule(
+            IntervalSchedule(job_id="feed", interval_minutes=30, prompt="新着を要約して", check=check),
+            replace_existing=False,
+        )
+        [rain_job] = [j for j in scheduler.list_jobs() if j.id == "rain"]
+        [feed_job] = [j for j in scheduler.list_jobs() if j.id == "feed"]
+        assert feed_job.trigger.interval.total_seconds() == 1800
+
+        # 1. exit 0 + empty stdout -> silent skip (no event published)
+        await fire(*rain_job.args)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(bus.next_event(), timeout=0.05)
+
+        # 2. exit 0 + stdout -> fires with check_output and preserves stored job payload
+        await fire(*rain_job.args)
+        matched = await asyncio.wait_for(bus.next_event(), timeout=1)
+        assert isinstance(matched, ScheduledTaskEvent)
+        assert matched.payload == {"check_output": "東京 降水確率 60%"}
+        assert rain_job.args[3]["check"] == {"command": "python3 /workspace/checks/rain.py", "timeout_sec": 15}
+
+        # 3. exit 1 -> check_failed (never swallowed as silent)
+        await fire(*rain_job.args)
+        failed = await asyncio.wait_for(bus.next_event(), timeout=1)
+        assert isinstance(failed, ScheduledTaskEvent)
+        assert failed.payload["check_failed"] is True
+        assert failed.payload["exit_code"] == 1
+        assert failed.payload["check_stderr"] == "HTTPError: 503"
+
+        # 4. timeout -> check_failed
+        await fire(*rain_job.args)
+        timed_out = await asyncio.wait_for(bus.next_event(), timeout=1)
+        assert isinstance(timed_out, ScheduledTaskEvent)
+        assert timed_out.payload["check_failed"] is True
+        assert timed_out.payload["timed_out"] is True
+
+        # 5. sandbox crash -> check_failed
+        await fire(*rain_job.args)
+        crashed = await asyncio.wait_for(bus.next_event(), timeout=1)
+        assert isinstance(crashed, ScheduledTaskEvent)
+        assert crashed.payload["check_failed"] is True
+        assert "RuntimeError: container daemon down" in crashed.payload["check_error"]
+
+        assert sandbox.calls == [("python3 /workspace/checks/rain.py", 15)] * 5
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.anyio
+async def test_preflight_check_requires_sandbox(bus: EventBus) -> None:
+    from my_agents.scheduling import DailySchedule, ScheduleCheck
+
+    scheduler = AgentScheduler(bus.publish)
+    scheduler.start()
+    try:
+        with pytest.raises(ValueError, match="sandbox"):
+            scheduler.save_schedule(
+                DailySchedule(
+                    job_id="rain",
+                    hour=7,
+                    prompt="通知",
+                    check=ScheduleCheck(command="echo hi", timeout_sec=10),
+                ),
+                replace_existing=False,
+            )
+    finally:
+        scheduler.stop()

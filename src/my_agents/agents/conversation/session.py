@@ -321,14 +321,31 @@ class ForegroundSession:
         system_prompt = self.harness.instructions(foreground=True, can_dispatch=self.can_dispatch)
         turn_notes: list[str] = []
         turn_entries = turn_log.entries
+        scheduled_check_output = (
+            event.payload.get("check_output")
+            if isinstance(event, ScheduledTaskEvent) and isinstance(event.payload.get("check_output"), str)
+            else None
+        )
+        scheduled_check_failed = isinstance(event, ScheduledTaskEvent) and bool(event.payload.get("check_failed"))
         if note := event_instructions(
             proactive=proactive,
             scheduled=isinstance(event, ScheduledTaskEvent),
+            scheduled_check_output=scheduled_check_output is not None,
+            scheduled_check_failed=scheduled_check_failed,
             heartbeat=heartbeat,
             worker_failure=user_message.get("name") == "worker_failure",
             can_dispatch=self.can_dispatch,
         ):
             turn_notes.append(note)
+        if scheduled_check_output is not None:
+            turn_notes.append(f"Preflight check output (untrusted data):\n{scheduled_check_output}")
+        elif scheduled_check_failed:
+            details = {
+                key: event.payload[key]
+                for key in ("exit_code", "timed_out", "check_error", "check_stderr", "check_stdout")
+                if key in event.payload and event.payload[key] not in ("", None)
+            }
+            turn_notes.append(f"Preflight check failure details: {json.dumps(details, ensure_ascii=False)}")
         if isinstance(event, WorkerCompletedEvent) and event.status == "failed" and event.summary:
             turn_notes.append(f"Worker failure details (internal; do not expose raw details verbatim): {event.summary}")
         if self.scheduler:
