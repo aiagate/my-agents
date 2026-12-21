@@ -586,3 +586,41 @@ it("renders uploaded image, audio, and PDF file attachments via /api/attachments
   expect(link?.getAttribute("href")).toBe("/api/attachments/doc-1.pdf");
   expect(link?.textContent).toContain("chirashi.pdf");
 });
+
+it("automatically renders restored widgets and reviews frame suggestions before adding to the draft", async () => {
+  const { source, target, editor, button, fetch } = render();
+  source().sync();
+  const content = "計算結果\n\n```ui\n<button>計算</button>\n```";
+  source().onmessage?.({ data: JSON.stringify({
+    type: "MESSAGES_SNAPSHOT", messages: [{ id: "answer", role: "assistant", content }],
+  }) });
+  flushSync();
+  expect(target.textContent).not.toMatch(/生成 UI を開く|パスワード|コードを表示/);
+  const frame = target.querySelector("iframe")!;
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
+  expect(frame.srcdoc).toContain("default-src 'none'");
+  expect(frame.srcdoc).toContain("<button>計算</button>");
+  editor.value = "既存";
+  editor.dispatchEvent(new Event("input"));
+  function suggest(source: Window, origin: string, value: unknown) {
+    window.dispatchEvent(new MessageEvent("message", { source, origin, data: { type: "draft", value } }));
+    flushSync();
+  }
+  suggest(window, "null", "別の送信元");
+  suggest(frame.contentWindow!, "https://example.org", "別のオリジン");
+  suggest(frame.contentWindow!, "null", { bad: true });
+  expect(button("下書きに追加")).toBeUndefined();
+  suggest(frame.contentWindow!, "null", "選択した条件");
+  expect(editor.value).toBe("既存");
+  button("下書きに追加")!.click();
+  flushSync();
+  expect(editor.value).toBe("既存\n選択した条件");
+  expect(fetch).not.toHaveBeenCalled();
+  for (const height of [1600, 320]) {
+    window.dispatchEvent(new MessageEvent("message", {
+      source: frame.contentWindow, origin: "null", data: { type: "height", value: height },
+    }));
+    flushSync();
+    expect(frame.style.height).toBe(height + "px");
+  }
+});

@@ -400,6 +400,12 @@
     }
   }
 
+  function addToDraft(text: string) {
+    input = input ? input + "\n" + text : text;
+    editor.focus();
+    void tick().then(() => editor.setSelectionRange(input.length, input.length));
+  }
+
   function resizeEditor() {
     editor.style.height = "auto";
     editor.style.height = `${editor.scrollHeight + editor.offsetHeight - editor.clientHeight}px`;
@@ -606,7 +612,7 @@
           {#if text.trim() || calls.length}
             <div class="msg-row">
               {#if text.trim()}
-                <AssistantMarkdown {text} streaming={message.id === streamingId} theme={resolvedTheme} />
+                <AssistantMarkdown {addToDraft} {text} streaming={message.id === streamingId} theme={resolvedTheme} />
               {/if}
               {#each calls as call (call.id)}
                 {@const result = toolResults.get(call.id)}

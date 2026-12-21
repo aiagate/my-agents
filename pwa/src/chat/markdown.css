@@ -53,3 +53,7 @@
     border-collapse: collapse;
   }
 }
+
+.bubble-assistant:has(iframe[title="生成 UI"]) {
+  width: 100%;
+}

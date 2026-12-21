@@ -54,3 +54,16 @@ describe("AssistantMarkdown", () => {
     expect(target.querySelector("img,script")).toBeNull();
   });
 });
+
+it("only renders a complete ui fence after streaming ends", () => {
+  const source = "```ui\n<script>bad()</script>";
+  const { target, state } = render(source, true);
+  expect(target.textContent).toContain("操作画面を生成中");
+  state.current = { text: source, streaming: false };
+  flushSync();
+  expect(target.querySelector("iframe,script,[aria-label='生成 UI']")).toBeNull();
+  state.current = { text: source + "\n```", streaming: false };
+  flushSync();
+  expect(target.querySelector("iframe")?.srcdoc).toContain("bad()");
+  expect(target.textContent).not.toContain("bad()");
+});
