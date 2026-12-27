@@ -5,6 +5,7 @@
     mdiChevronRight,
     mdiClose,
     mdiDownload,
+    mdiMenuOpen,
     mdiPlus,
     mdiRefresh,
     mdiStop,
@@ -44,6 +45,7 @@
   const AG_UI_URL = import.meta.env.VITE_AG_UI_URL || "/ag-ui";
   const DRAFT_KEY = "my-agents.draft";
   const THEME_KEY = "my-agents-theme";
+  const SIDEBAR_KEY = "my-agents-sidebar-collapsed";
 
   type ThemeMode = "system" | "light" | "dark";
   const themeLabels: Record<ThemeMode, string> = { system: "OS に合わせる", light: "ライト", dark: "ダーク" };
@@ -169,6 +171,7 @@
   let stopping = $state(false);
   let attachments = $state.raw<Awaited<ReturnType<typeof uploadAttachments>>>([]);
   let reading = $state(false);
+  let dragDepth = $state(0);
   let fileRef: HTMLInputElement;
   let subscription: ReturnType<typeof subscribeSession>;
   let responding = $state(false);
@@ -406,6 +409,35 @@
     void tick().then(() => editor.setSelectionRange(input.length, input.length));
   }
 
+  function readSidebarCollapsed(): boolean {
+    try {
+      return localStorage.getItem(SIDEBAR_KEY) === "true";
+    } catch {
+      return false;
+    }
+  }
+
+  let sidebarCollapsed = $state(readSidebarCollapsed());
+  const sidebarLabel = $derived(sidebarCollapsed ? "サイドバーを開く" : "サイドバーを閉じる");
+
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    try {
+      localStorage.setItem(SIDEBAR_KEY, String(sidebarCollapsed));
+    } catch {
+      // Keep toggling in memory when browser storage is unavailable.
+    }
+    void tick().then(resizeEditor);
+  }
+
+  function handleSidebarShortcut(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey ||
+        event.metaKey === event.ctrlKey || event.key.toLowerCase() !== "b" || window.innerWidth < 1024) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    toggleSidebar();
+  }
+
   function resizeEditor() {
     editor.style.height = "auto";
     editor.style.height = `${editor.scrollHeight + editor.offsetHeight - editor.clientHeight}px`;
@@ -500,7 +532,7 @@
   };
 
   const selectAttachments = async (files: File[]) => {
-    if (!files.length) return;
+    if (!files.length || reading) return;
     reading = true;
     try {
       const uploaded = await uploadAttachments(files);
@@ -511,6 +543,38 @@
     } finally {
       reading = false;
     }
+  };
+
+  const isFileDrag = (event: DragEvent) =>
+    !!event.dataTransfer && Array.from(event.dataTransfer.types).includes("Files");
+  const preventFileNavigation = (event: DragEvent) => {
+    if (isFileDrag(event)) event.preventDefault();
+  };
+  const handleWindowDrop = (event: DragEvent) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+  };
+  const handleDragEnter = (event: DragEvent) => {
+    if (!isFileDrag(event) || reading) return;
+    event.preventDefault();
+    dragDepth += 1;
+  };
+  const handleDragOver = (event: DragEvent) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = reading ? "none" : "copy";
+  };
+  const handleDragLeave = (event: DragEvent) => {
+    if (!isFileDrag(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+  };
+  const handleDrop = (event: DragEvent) => {
+    if (!isFileDrag(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    if (reading) return;
+    void selectAttachments(Array.from(event.dataTransfer?.files ?? []));
   };
 
   const handleInstall = async () => {
@@ -525,13 +589,16 @@
 
 <svelte:document onvisibilitychange={() => { if (document.visibilityState === "visible") reconnect(); }} />
 <svelte:window
+  onkeydown={handleSidebarShortcut}
   onresize={resizeEditor}
   onpageshow={(event) => { if (event.persisted) reconnect(); }}
   ononline={reconnect}
   onoffline={() => { offline = true; connected = false; }}
+  ondragover={preventFileNavigation}
+  ondrop={handleWindowDrop}
 />
 
-<div class="app" use:fitViewport>
+<div class="app" class:sidebar-collapsed={sidebarCollapsed} use:fitViewport>
   <header class="header">
     <div class="header-title">
       <h1>my-agents</h1>
@@ -543,6 +610,10 @@
       {/if}
     </div>
     <div class="header-actions">
+      <button type="button" class="btn icon-btn sidebar-toggle" onclick={toggleSidebar}
+        aria-label={sidebarLabel} title={sidebarLabel} aria-expanded={!sidebarCollapsed}>
+        <Icon path={mdiMenuOpen} />
+      </button>
       <button type="button" class="btn icon-btn" onclick={cycleTheme}
         aria-label={`テーマ: ${themeLabels[theme]}`} title={`テーマ: ${themeLabels[theme]}`}>
         <Icon path={themeIcons[theme]} />
@@ -573,6 +644,8 @@
     </div>
   {/if}
 
+  <div class="conversation-drop" class:drag-over={dragDepth > 0} role="region" aria-label="会話"
+    ondragenter={handleDragEnter} ondragover={handleDragOver} ondragleave={handleDragLeave} ondrop={handleDrop}>
   <MessageFeed bind:this={feed} awaitingApproval={approvals.length > 0}>
     {#if isHydrating}
       <div class="empty-state">{offline ? "接続が戻ると履歴を読み込みます。" : "履歴を読み込んでいます…"}</div>
@@ -669,6 +742,10 @@
       </div>
     {/each}
   </MessageFeed>
+  {#if dragDepth > 0}
+    <div class="drop-overlay" aria-hidden="true">ここにドロップして添付</div>
+  {/if}
+  </div>
 
   {#if status || session.subagents.length}
     <div class="session-status" role="status">
@@ -708,10 +785,11 @@
       placeholder={offline ? "オフライン・下書き" : isRunning || session.busy ? "次のメッセージを入力" : "メッセージを入力"}
       autocomplete="off"
       onkeydown={(event) => {
-        if (event.key === "Enter" && !event.isComposing && (event.metaKey || event.ctrlKey)) {
-          event.preventDefault();
-          event.currentTarget.form?.requestSubmit();
-        }
+        if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+        const desktopSubmit = window.innerWidth >= 1024 && !event.shiftKey && !event.altKey;
+        if (!desktopSubmit && !event.metaKey && !event.ctrlKey) return;
+        event.preventDefault();
+        event.currentTarget.form?.requestSubmit();
       }}
     ></textarea>
     {#if session.activeTurnId}

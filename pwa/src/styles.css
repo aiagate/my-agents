@@ -209,6 +209,10 @@ body,
   display: block;
 }
 
+.sidebar-toggle {
+  display: none;
+}
+
 .btn-primary {
   border-color: var(--accent);
   background: var(--accent);
@@ -496,4 +500,67 @@ body,
   color: var(--text);
   text-decoration: none;
   font-size: 14px;
+}
+
+@media (min-width: 1024px) {
+  .app {
+    max-width: 1440px;
+  }
+
+  .sidebar-toggle {
+    display: inline-flex;
+  }
+
+  .app:not(.sidebar-collapsed) {
+    --sidebar-width: clamp(260px, 23vw, 340px);
+    padding-left: var(--sidebar-width);
+  }
+
+  .app:not(.sidebar-collapsed)::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--sidebar-width);
+    box-sizing: border-box;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+  }
+
+  .app .messages {
+    padding: 24px 32px;
+    gap: 16px;
+  }
+
+  .header,
+  .composer {
+    padding: 12px 32px;
+  }
+}
+
+.conversation-drop {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.conversation-drop > .feed {
+  flex: 1;
+  min-height: 0;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  pointer-events: none;
 }

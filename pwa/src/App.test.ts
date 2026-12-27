@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { flushSync, mount, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import App from "./App.svelte";
 import indexHtml from "../index.html?raw";
@@ -49,6 +49,71 @@ afterEach(() => {
   localStorage.clear();
   document.documentElement.removeAttribute("data-theme");
   vi.unstubAllGlobals();
+});
+
+it("toggles the desktop sidebar once per shortcut without intercepting mobile input", async () => {
+  vi.stubGlobal("innerWidth", 1280);
+  const { target, editor } = render();
+  const press = (options: KeyboardEventInit) => {
+    const event = new KeyboardEvent("keydown", { key: "b", bubbles: true, cancelable: true, ...options });
+    editor.dispatchEvent(event);
+    flushSync();
+    return event.defaultPrevented;
+  };
+  expect(press({ metaKey: true })).toBe(true);
+  press({ metaKey: true, repeat: true });
+  expect(target.querySelector(".sidebar-collapsed")).toBeTruthy();
+  expect(press({ ctrlKey: true })).toBe(true);
+  expect(target.querySelector(".sidebar-collapsed")).toBeNull();
+  expect(press({ ctrlKey: true, shiftKey: true })).toBe(false);
+  expect(press({ metaKey: true, isComposing: true })).toBe(false);
+  vi.stubGlobal("innerWidth", 390);
+  expect(press({ metaKey: true })).toBe(false);
+  await tick();
+});
+
+it("toggles the desktop sidebar from its header button while keeping the draft", () => {
+  vi.stubGlobal("innerWidth", 1280);
+  const { target, editor, button } = render();
+  editor.value = "下書き";
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  const toggle = button("サイドバーを閉じる")!;
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  toggle.click();
+  flushSync();
+  expect(target.querySelector(".sidebar-collapsed")).toBeTruthy();
+  expect(button("サイドバーを開く")?.getAttribute("aria-expanded")).toBe("false");
+  expect(localStorage.getItem("my-agents-sidebar-collapsed")).toBe("true");
+  expect(editor.value).toBe("下書き");
+  editor.dispatchEvent(new KeyboardEvent("keydown", { key: "b", bubbles: true, cancelable: true, ctrlKey: true }));
+  flushSync();
+  expect(target.querySelector(".sidebar-collapsed")).toBeNull();
+  expect(localStorage.getItem("my-agents-sidebar-collapsed")).toBe("false");
+});
+
+it("restores the saved sidebar state and toggles when browser storage is unavailable", () => {
+  vi.stubGlobal("innerWidth", 1280);
+  localStorage.setItem("my-agents-sidebar-collapsed", "true");
+  const restored = render();
+  expect(restored.target.querySelector(".sidebar-collapsed")).toBeTruthy();
+  expect(restored.button("サイドバーを開く")).toBeTruthy();
+  const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new Error("blocked");
+  });
+  const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new Error("blocked");
+  });
+  onTestFinished(() => {
+    getItem.mockRestore();
+    setItem.mockRestore();
+  });
+  const { target, button } = render();
+  expect(target.querySelector(".sidebar-collapsed")).toBeNull();
+  button("サイドバーを閉じる")!.click();
+  flushSync();
+  expect(target.querySelector(".sidebar-collapsed")).toBeTruthy();
+  expect(button("サイドバーを開く")).toBeTruthy();
 });
 
 it("refreshes on return, ignores old snapshots, and stops only the server turn shown", async () => {
@@ -170,6 +235,56 @@ it("keeps multiline drafts editable during a turn and offline without sending on
   editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, metaKey: true, isComposing: true }));
   expect(editor.value).toBe("次の質問\n変換中");
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("submits with Enter on desktop, keeps Shift/Option+Enter and mobile Enter as newlines, and ignores IME confirmation", async () => {
+  vi.stubGlobal("innerWidth", 1024);
+  const { fetch, editor, source } = render();
+  source().sync();
+  editor.value = "一行目";
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  const press = (options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...options });
+    editor.dispatchEvent(event);
+    flushSync();
+    return event.defaultPrevented;
+  };
+  expect(press({ shiftKey: true })).toBe(false);
+  expect(press({ altKey: true })).toBe(false);
+  expect(press({ isComposing: true })).toBe(false);
+  expect(press({ keyCode: 229 })).toBe(false);
+  vi.stubGlobal("innerWidth", 1023);
+  expect(press()).toBe(false);
+  vi.stubGlobal("innerWidth", 1024);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(editor.value).toBe("一行目");
+  source().sync("in-progress");
+  expect(press()).toBe(true);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(editor.value).toBe("一行目");
+  expect(press({ altKey: true })).toBe(false);
+  expect(press({ ctrlKey: true })).toBe(true);
+  expect(press({ metaKey: true })).toBe(true);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(editor.value).toBe("一行目");
+  fetch.mockImplementation(async (url, init) => {
+    if (url !== "/ag-ui" || init?.method !== "POST") return new Response(null, { status: 204 });
+    const body = JSON.parse(String(init.body));
+    const ids = { threadId: body.threadId, runId: body.runId };
+    const events = [
+      { type: "RUN_STARTED", ...ids, protocolVersion: "1.0" },
+      { type: "RUN_FINISHED", ...ids, outcome: { type: "success" } },
+    ];
+    return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  });
+  source().sync();
+  expect(press()).toBe(true);
+  await vi.waitFor(() => expect(editor.value).toBe(""));
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/ag-ui", expect.objectContaining({ method: "POST" })));
 });
 
 it("keeps the standalone viewport on the screen bottom with an opaque status bar and cover insets", () => {
@@ -623,4 +738,72 @@ it("automatically renders restored widgets and reviews frame suggestions before 
     flushSync();
     expect(frame.style.height).toBe(height + "px");
   }
+});
+
+it("attaches files dropped on the conversation, shows feedback, and blocks duplicate uploads", async () => {
+  const { target, fetch } = render();
+  const zone = target.querySelector<HTMLElement>(".conversation-drop")!;
+  let resolveUpload!: (response: Response) => void;
+  fetch.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveUpload = resolve; }));
+  const file = new File(["hello"], "note.pdf", { type: "application/pdf" });
+  const dragEvent = (type: string, transfer: { types: string[]; files: File[] }) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", { value: { ...transfer, dropEffect: "" } });
+    return event as DragEvent;
+  };
+  const enter = dragEvent("dragenter", { types: ["Files"], files: [file] });
+  zone.dispatchEvent(enter);
+  flushSync();
+  expect(enter.defaultPrevented).toBe(true);
+  expect(zone.classList.contains("drag-over")).toBe(true);
+  expect(zone.querySelector(".drop-overlay")?.textContent).toContain("ドロップ");
+  const over = dragEvent("dragover", { types: ["Files"], files: [file] });
+  zone.dispatchEvent(over);
+  expect(over.defaultPrevented).toBe(true);
+  const drop = dragEvent("drop", { types: ["Files"], files: [file] });
+  zone.dispatchEvent(drop);
+  flushSync();
+  expect(drop.defaultPrevented).toBe(true);
+  expect(zone.classList.contains("drag-over")).toBe(false);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0][0]).toBe("/api/attachments");
+  expect(target.textContent).not.toContain("note.pdf");
+  const duplicate = dragEvent("drop", { types: ["Files"], files: [file] });
+  zone.dispatchEvent(duplicate);
+  flushSync();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  resolveUpload(new Response(JSON.stringify({
+    id: "doc-1.pdf",
+    kind: "document",
+    mimeType: "application/pdf",
+    filename: "note.pdf",
+    path: "/tmp/note.pdf",
+    size: 5,
+  }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  await vi.waitFor(() => expect(target.querySelector(".attachments")?.textContent).toContain("PDF: note.pdf"));
+  expect(target.querySelector("form")?.textContent).not.toContain("送信中");
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("prevents page navigation only for file drags and keeps validation errors visible", async () => {
+  const { target, fetch } = render();
+  const zone = target.querySelector<HTMLElement>(".conversation-drop")!;
+  const dragEvent = (target: EventTarget, type: string, transfer: { types: string[]; files: File[] }) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", { value: { ...transfer, dropEffect: "" } });
+    target.dispatchEvent(event);
+    return event;
+  };
+  const fileOver = dragEvent(window, "dragover", { types: ["Files"], files: [] });
+  expect(fileOver.defaultPrevented).toBe(true);
+  const fileDrop = dragEvent(window, "drop", { types: ["Files"], files: [new File(["x"], "x.csv", { type: "text/csv" })] });
+  expect(fileDrop.defaultPrevented).toBe(true);
+  expect(fetch).not.toHaveBeenCalled();
+  const textDrop = dragEvent(zone, "drop", { types: ["text/plain"], files: [] });
+  expect(textDrop.defaultPrevented).toBe(false);
+  const invalid = dragEvent(zone, "drop", { types: ["Files"], files: [new File(["x"], "x.csv", { type: "text/csv" })] });
+  expect(invalid.defaultPrevented).toBe(true);
+  await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent)
+    .toContain("JPEG、PNG、GIF、WebP、MP3、WAV、PDF の空でないファイルを選んでください"));
+  expect(fetch).not.toHaveBeenCalled();
 });
