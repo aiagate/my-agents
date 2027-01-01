@@ -1,10 +1,13 @@
 """One OpenAI-compatible provider for foreground and worker agents."""
 
-from openai import AsyncOpenAI
 from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from my_agents.config import Settings
+from my_agents.timing import TimedAsyncOpenAI
+
+# Kept as a module-level name so tests can substitute a client with a mock transport.
+AsyncOpenAI = TimedAsyncOpenAI
 
 
 def chat_model(settings: Settings) -> OpenAIChatModel | None:

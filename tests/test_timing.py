@@ -49,6 +49,22 @@ _ALLOWED_KEYS = {
     "output_tokens",
     "cache_read_tokens",
     "time_to_first_chunk_ms",
+    "model_span_id",
+    "error_kind",
+    "retry_kind",
+    "retry_cause",
+    "attempt",
+    "max_retries",
+    "outcome",
+    "http_attempts",
+    "retry_count",
+    "first_error_kind",
+    "retry_outcome",
+    "recovered_attempt",
+    "added_ms",
+    "same_kind_repeats",
+    "retry_inputs",
+    "model_seq",
 }
 
 
@@ -115,6 +131,7 @@ def _assert_redacted(records: list[str]) -> None:
         "SECRET_REPLY",
         "SECRET_TOOL_OUTPUT",
         "SECRET_QUERY",
+        "SECRET_ARG",
         "SECRET_URL",
         "SECRET_PAGE",
         "SECRET_PROVIDER_ERROR",
@@ -188,6 +205,11 @@ async def test_foreground_intervals_are_identifiable(tmp_path: Path, timing_logs
     assert tools[0]["seq"] == 1
     assert tools[0]["duration_ms"] >= 50
     assert tools[0]["status"] == "ok"
+    assert not [entry for entry in entries if entry["span"] in {"retry", "model_attempt"}]
+    assert all(
+        not ({"retry_inputs", "http_attempts", "retry_count", "retry_outcome", "error_kind"} & set(entry))
+        for entry in models
+    )
     _assert_redacted(timing_logs)
 
 
@@ -619,3 +641,482 @@ async def test_parallel_sandbox_phases_identify_their_tool(tmp_path: Path, timin
     assert len(ids) == 2
     assert {e["tool_span_id"] for e in entries if e["span"] == "sandbox_prepare"} == ids
     _assert_redacted(timing_logs)
+
+
+def _sse_reply(text: str) -> str:
+    chunks = [
+        {
+            "id": "test",
+            "created": 123,
+            "object": "chat.completion.chunk",
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None if delta else "stop"}],
+        }
+        for delta in [{"role": "assistant", "content": text}, {}]
+    ]
+    return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
+async def _no_sleep(*args, **kwargs):
+    return None
+
+
+def _chat_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        llm_base_url="http://llm.local/v1",
+        llm_model="test-model",
+        llm_api_key="dummy",
+        workspace_path=tmp_path / "ws",
+        obsidian_vault_path=tmp_path / "vault",
+        db_path=tmp_path / "db",
+    )
+
+
+@pytest.mark.anyio
+async def test_communication_retry_429_recovers_correlated_with_model_request(
+    tmp_path: Path, timing_logs: list[str], mocker
+) -> None:
+    from functools import partial
+
+    import httpx2
+
+    from my_agents.agents.llm import chat_model
+
+    attempts = 0
+
+    def provider(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx2.Response(
+                429,
+                headers={"Retry-After": "0"},
+                json={"error": {"message": "SECRET_PROVIDER_ERROR"}},
+            )
+        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, text=_sse_reply("SECRET_REPLY"))
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(provider))
+    mocker.patch("my_agents.agents.llm.AsyncOpenAI", partial(timing.TimedAsyncOpenAI, http_client=http))
+    settings = _chat_settings(tmp_path)
+    model = chat_model(settings)
+    assert model is not None
+    mocker.patch.object(model.client, "_sleep_for_retry", side_effect=_no_sleep)
+    session = ForegroundSession(AgentHarness(settings, FakeSandbox()), model, HistoryStore(tmp_path / "context.json"))
+    assert await session.run_turn("SECRET_USER", turn_id="b" * 32) == "SECRET_REPLY"
+    await model.client.close()
+    assert attempts == 2
+
+    entries = _logs(timing_logs)
+    model_entry = next(entry for entry in entries if entry["span"] == "model_request")
+    assert model_entry["status"] == "ok"
+    assert model_entry["http_attempts"] == 2
+    assert model_entry["retry_count"] == 1
+    assert model_entry["first_error_kind"] == "http_429"
+    assert model_entry["retry_outcome"] == "recovered"
+    assert model_entry["recovered_attempt"] == 2
+    assert model_entry["same_kind_repeats"] == 0
+    assert model_entry["added_ms"] >= 0
+    attempt_entries = sorted(
+        (entry for entry in entries if entry["span"] == "model_attempt"), key=lambda entry: entry["at_ms"]
+    )
+    assert [(entry["attempt"], entry["status"], entry.get("error_kind")) for entry in attempt_entries] == [
+        (1, "error", "http_429"),
+        (2, "ok", None),
+    ]
+    assert all(entry["model_span_id"] == model_entry["model_span_id"] for entry in attempt_entries)
+    assert all(entry["request_id"] == model_entry["request_id"] == "b" * 32 for entry in attempt_entries)
+    assert not [entry for entry in entries if entry["span"] == "retry"]
+    assert "retry_inputs" not in model_entry
+    assert "llm.local" not in "\n".join(timing_logs)
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_communication_retry_connection_exhaustion_is_classified(
+    tmp_path: Path, timing_logs: list[str], mocker
+) -> None:
+    from functools import partial
+
+    import httpx2
+    from pydantic_ai.exceptions import ModelConnectionError
+
+    from my_agents.agents.llm import chat_model
+
+    def provider(request):
+        raise httpx2.ConnectError("SECRET_PROVIDER_ERROR")
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(provider))
+    mocker.patch("my_agents.agents.llm.AsyncOpenAI", partial(timing.TimedAsyncOpenAI, http_client=http))
+    settings = _chat_settings(tmp_path)
+    model = chat_model(settings)
+    assert model is not None
+    mocker.patch.object(model.client, "_sleep_for_retry", side_effect=_no_sleep)
+    session = ForegroundSession(AgentHarness(settings, FakeSandbox()), model, HistoryStore(tmp_path / "context.json"))
+    with pytest.raises(ModelConnectionError):
+        await session.run_turn("SECRET_USER", turn_id="d" * 32)
+    await model.client.close()
+
+    entries = _logs(timing_logs)
+    model_entry = next(entry for entry in entries if entry["span"] == "model_request")
+    assert model_entry["status"] == "error"
+    assert model_entry["error_kind"] == "connection"
+    assert model_entry["http_attempts"] == 3
+    assert model_entry["retry_count"] == 2
+    assert model_entry["first_error_kind"] == "connection"
+    assert model_entry["retry_outcome"] == "exhausted"
+    assert model_entry["same_kind_repeats"] == 2
+    assert "recovered_attempt" not in model_entry
+    attempt_entries = sorted(
+        (entry for entry in entries if entry["span"] == "model_attempt"), key=lambda entry: entry["at_ms"]
+    )
+    assert [(entry["attempt"], entry["status"], entry.get("error_kind")) for entry in attempt_entries] == [
+        (1, "error", "connection"),
+        (2, "error", "connection"),
+        (3, "error", "connection"),
+    ]
+    assert all(entry["model_span_id"] == model_entry["model_span_id"] for entry in attempt_entries)
+    turn = next(entry for entry in entries if entry["span"] == "turn")
+    assert turn["status"] == "error"
+    assert turn["error_kind"] == "connection"
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_tool_validation_retry_recovers_without_marking_normal_next_call(
+    tmp_path: Path, timing_logs: list[str]
+) -> None:
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    async def lookup(query: str):
+        return "SECRET_TOOL_OUTPUT"
+
+    llm = ScriptedModel(
+        [
+            reply("", (call("t1", "lookup", {}),)),
+            reply("", (call("t2", "lookup", {"query": "SECRET_QUERY"}),)),
+            reply("SECRET_REPLY", ()),
+        ]
+    )
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "context.json"),
+        toolsets=(toolset,),
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="e" * 32) == "SECRET_REPLY"
+
+    entries = _logs(timing_logs)
+    models = [entry for entry in entries if entry["span"] == "model_request"]
+    assert [entry["seq"] for entry in models] == [1, 2, 3]
+    assert "retry_inputs" not in models[0]
+    assert models[1]["retry_inputs"] == 1
+    assert models[1]["retry_cause"] == "validation_error"
+    assert "retry_inputs" not in models[2]
+    retries = [entry for entry in entries if entry["span"] == "retry"]
+    assert len(retries) == 1
+    retry = retries[0]
+    assert retry["retry_kind"] == "tool_validation"
+    assert retry["retry_cause"] == "validation_error"
+    assert retry["tool"] == "lookup"
+    assert retry["attempt"] == 1
+    assert retry["max_retries"] == 1
+    assert retry["outcome"] == "recovered"
+    assert retry["model_seq"] == 1
+    assert retry["request_id"] == "e" * 32
+    tools = [entry for entry in entries if entry["span"] == "tool"]
+    assert [(entry["tool"], entry["status"]) for entry in tools] == [("lookup", "ok")]
+    assert not [entry for entry in entries if entry["span"] == "model_attempt"]
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_tool_validation_retry_exhausts_and_records_repeat(tmp_path: Path, timing_logs: list[str]) -> None:
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    async def lookup(query: str):
+        return "SECRET_TOOL_OUTPUT"
+
+    llm = ScriptedModel(
+        [
+            reply("", (call("t1", "lookup", {}),)),
+            reply("", (call("t2", "lookup", {}),)),
+        ]
+    )
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "context.json"),
+        toolsets=(toolset,),
+    )
+    with pytest.raises(UnexpectedModelBehavior):
+        await session.run_turn("SECRET_USER", turn_id="f" * 32)
+
+    entries = _logs(timing_logs)
+    retries = sorted((entry for entry in entries if entry["span"] == "retry"), key=lambda entry: entry["at_ms"])
+    assert [(entry["attempt"], entry["outcome"], entry["model_seq"]) for entry in retries] == [
+        (1, "repeated", 1),
+        (2, "exhausted", 2),
+    ]
+    assert all(entry["retry_kind"] == "tool_validation" and entry["tool"] == "lookup" for entry in retries)
+    assert all(entry["max_retries"] == 1 for entry in retries)
+    assert retries[0]["retry_cause"] == retries[1]["retry_cause"] == "validation_error"
+    models = [entry for entry in entries if entry["span"] == "model_request"]
+    assert [entry["seq"] for entry in models] == [1, 2]
+    assert models[1]["retry_inputs"] == 1
+    turn = next(entry for entry in entries if entry["span"] == "turn")
+    assert turn["status"] == "error"
+    assert turn["error_kind"] == "tool_retry_exhausted"
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_multiple_tool_errors_are_distinct_from_regeneration_and_switch_is_unconfirmed(
+    tmp_path: Path, timing_logs: list[str]
+) -> None:
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    async def first(value: str):
+        return "SECRET_FIRST"
+
+    @toolset.tool_plain
+    async def second(value: str):
+        return "SECRET_SECOND"
+
+    llm = ScriptedModel(
+        [
+            reply("", (call("c1", "first", {}), call("c2", "second", {}))),
+            reply("SECRET_REPLY", ()),
+        ]
+    )
+    session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        llm,
+        HistoryStore(tmp_path / "context.json"),
+        toolsets=(toolset,),
+    )
+    assert await session.run_turn("SECRET_USER", turn_id="1" * 33) == "SECRET_REPLY"
+    entries = _logs(timing_logs)
+    retries = [entry for entry in entries if entry["span"] == "retry"]
+    assert sorted(entry["tool"] for entry in retries) == ["first", "second"]
+    assert all(entry["attempt"] == 1 and entry["outcome"] == "unconfirmed" for entry in retries)
+    models = [entry for entry in entries if entry["span"] == "model_request"]
+    assert [entry["seq"] for entry in models] == [1, 2]
+    assert models[1]["retry_inputs"] == 2
+    assert sum(1 for entry in models if "retry_inputs" in entry) == 1
+    _assert_redacted(timing_logs)
+
+    timing_logs.clear()
+    switch_llm = ScriptedModel(
+        [
+            reply("", (call("c3", "first", {}),)),
+            reply("", (call("c4", "second", {"value": "SECRET_ARG"}),)),
+            reply("SECRET_REPLY", ()),
+        ]
+    )
+    switch_session = ForegroundSession(
+        AgentHarness(_settings(tmp_path), FakeSandbox()),
+        switch_llm,
+        HistoryStore(tmp_path / "context.json"),
+        toolsets=(toolset,),
+    )
+    assert await switch_session.run_turn("SECRET_USER", turn_id="2" * 33) == "SECRET_REPLY"
+    switch_entries = _logs(timing_logs)
+    retry = next(entry for entry in switch_entries if entry["span"] == "retry")
+    assert retry["tool"] == "first"
+    assert retry["outcome"] == "unconfirmed"
+    assert not any(entry["span"] == "retry" and entry["outcome"] == "recovered" for entry in switch_entries)
+    switch_models = [entry for entry in switch_entries if entry["span"] == "model_request"]
+    assert [entry["seq"] for entry in switch_models] == [1, 2, 3]
+    assert [entry.get("retry_inputs") for entry in switch_models] == [None, 1, None]
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_output_validation_retry_recovers_and_exhausts(tmp_path: Path, timing_logs: list[str]) -> None:
+    from pydantic_ai import Agent
+    from pydantic_ai.exceptions import UnexpectedModelBehavior
+
+    agent = Agent(
+        ScriptedModel(
+            [
+                reply("", (call("o1", "final_result", {"response": "nope"}),)),
+                reply("", (call("o2", "final_result", {"response": 42}),)),
+            ]
+        ),
+        output_type=int,
+    )
+    agent.instrument = timing.INSTRUMENTATION
+    result = await agent.run(
+        "SECRET_USER",
+        capabilities=[timing.supplement()],
+        metadata=timing.span_metadata(actor="foreground", request_id="3" * 33),
+    )
+    assert result.output == 42
+    entries = _logs(timing_logs)
+    models = [entry for entry in entries if entry["span"] == "model_request"]
+    assert [entry["seq"] for entry in models] == [1, 2]
+    assert models[1]["retry_inputs"] == 1
+    assert models[1]["retry_cause"] == "validation_error"
+    assert all("input_tokens" in entry and "output_tokens" in entry for entry in models)
+    retry = next(entry for entry in entries if entry["span"] == "retry")
+    assert retry["retry_kind"] == "output_validation"
+    assert retry["retry_cause"] == "validation_error"
+    assert retry["attempt"] == 1
+    assert retry["max_retries"] == 1
+    assert retry["outcome"] == "recovered"
+    assert retry["model_seq"] == 1
+    assert retry["request_id"] == "3" * 33
+    _assert_redacted(timing_logs)
+
+    timing_logs.clear()
+    exhausting = Agent(
+        ScriptedModel(
+            [
+                reply("", (call("o3", "final_result", {"response": "nope"}),)),
+                reply("", (call("o4", "final_result", {"response": "still-nope"}),)),
+            ]
+        ),
+        output_type=int,
+    )
+    exhausting.instrument = timing.INSTRUMENTATION
+    with pytest.raises(UnexpectedModelBehavior):
+        await exhausting.run(
+            "SECRET_USER",
+            capabilities=[timing.supplement()],
+            metadata=timing.span_metadata(actor="foreground", request_id="4" * 33),
+        )
+    exhaust_entries = _logs(timing_logs)
+    retries = sorted((entry for entry in exhaust_entries if entry["span"] == "retry"), key=lambda entry: entry["at_ms"])
+    assert [(entry["attempt"], entry["outcome"]) for entry in retries] == [(1, "repeated"), (2, "exhausted")]
+    assert retries[0]["retry_cause"] == "validation_error"
+    assert retries[1]["retry_cause"] == "unknown"
+    assert all(entry["max_retries"] == 1 for entry in retries)
+    _assert_redacted(timing_logs)
+
+
+@pytest.mark.anyio
+async def test_worker_output_validation_retry_is_correlated_and_cancelled_validation_is_marked(
+    tmp_path: Path, timing_logs: list[str]
+) -> None:
+    settings = _settings(tmp_path)
+    harness = AgentHarness(settings, FakeSandbox())
+    bus = EventBus(tmp_path / "app.db")
+    store = SQLiteJobStore(tmp_path / "app.db")
+    await bus.start()
+    manager = BackgroundWorkerManager(
+        bus.publish,
+        harness,
+        ScriptedModel([ModelResponse(parts=[]), reply("SECRET_WORKER_OUTPUT", ())]),
+        jobs=store,
+    )
+    job = await store.create_job("5" * 33, {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running")
+    try:
+        await manager._run(job)
+    finally:
+        await store.close()
+        await bus.close()
+    entries = _logs(timing_logs)
+    worker_models = [entry for entry in entries if entry["span"] == "model_request" and entry.get("actor") == "worker"]
+    assert [entry["seq"] for entry in worker_models] == [1, 2]
+    assert worker_models[1]["retry_inputs"] == 1
+    assert worker_models[1]["retry_cause"] == "no_output"
+    retry = next(entry for entry in entries if entry["span"] == "retry")
+    assert retry["retry_kind"] == "output_validation"
+    assert retry["retry_cause"] == "no_output"
+    assert retry["outcome"] == "recovered"
+    assert retry["model_seq"] == 1
+    assert retry["actor"] == "worker"
+    assert retry["worker_id"] == worker_models[0]["worker_id"]
+    assert retry["request_id"] == worker_models[0]["request_id"]
+    _assert_redacted(timing_logs)
+
+    timing_logs.clear()
+    store2 = SQLiteJobStore(tmp_path / "app2.db")
+    bus2 = EventBus(tmp_path / "app2.db")
+    await bus2.start()
+    exhaust_manager = BackgroundWorkerManager(
+        bus2.publish,
+        harness,
+        ScriptedModel([ModelResponse(parts=[]), ModelResponse(parts=[])]),
+        jobs=store2,
+    )
+    job2 = await store2.create_job("6" * 33, {"prompt": "SECRET_WORKER_PROMPT", "timeout_sec": None}, status="running")
+    try:
+        await exhaust_manager._run(job2)
+    finally:
+        await store2.close()
+        await bus2.close()
+    exhaust_entries = _logs(timing_logs)
+    retries = sorted((entry for entry in exhaust_entries if entry["span"] == "retry"), key=lambda entry: entry["at_ms"])
+    assert [(entry["attempt"], entry["outcome"]) for entry in retries] == [(1, "repeated"), (2, "exhausted")]
+    worker = next(entry for entry in exhaust_entries if entry["span"] == "worker")
+    assert worker["status"] == "failed"
+    assert worker["error_kind"] == "output_retry_exhausted"
+    _assert_redacted(timing_logs)
+
+    timing_logs.clear()
+    toolset = FunctionToolset()
+
+    @toolset.tool_plain
+    async def lookup(query: str):
+        return "SECRET_TOOL_OUTPUT"
+
+    class SlowRetryModel(ScriptedModel):
+        def __init__(self):
+            super().__init__([])
+            self.entered = asyncio.Event()
+            self.respond_calls = 0
+            self.respond.side_effect = self._respond
+
+        async def _respond(self, snapshot, **kwargs):
+            self.respond_calls += 1
+            if self.respond_calls == 1:
+                return reply("", (call("s1", "lookup", {}),))
+            self.entered.set()
+            await asyncio.sleep(1)
+            return reply("SECRET_REPLY", ())
+
+    slow = SlowRetryModel()
+    session = ForegroundSession(
+        harness,
+        slow,
+        HistoryStore(tmp_path / "context2.json"),
+        toolsets=(toolset,),
+    )
+    task = asyncio.create_task(session.run_turn("SECRET_USER", turn_id="7" * 33))
+    await asyncio.wait_for(slow.entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cancelled_entries = _logs(timing_logs)
+    retry = next(entry for entry in cancelled_entries if entry["span"] == "retry")
+    assert retry["outcome"] == "cancelled"
+    assert retry["retry_kind"] == "tool_validation"
+    assert retry["tool"] == "lookup"
+    cancelled_model = next(
+        entry for entry in cancelled_entries if entry["span"] == "model_request" and entry["seq"] == 2
+    )
+    assert cancelled_model["status"] == "cancelled"
+    assert cancelled_model["retry_inputs"] == 1
+    _assert_redacted(timing_logs)
+
+
+def test_error_classification_avoids_exception_text() -> None:
+    from pydantic_ai.exceptions import ModelRateLimitError, UnexpectedModelBehavior
+
+    assert timing.classify_error(ModelRateLimitError("m", "SECRET_PROVIDER_ERROR")) == "rate_limit"
+    assert (
+        timing.classify_error(UnexpectedModelBehavior("Exceeded maximum output retries (2)"))
+        == "output_retry_exhausted"
+    )
+    assert (
+        timing.classify_error(UnexpectedModelBehavior("Tool 'x' exceeded max retries count of 1"))
+        == "tool_retry_exhausted"
+    )
+    assert timing.classify_error(TimeoutError("SECRET_PROVIDER_ERROR")) == "timeout"
+    assert timing.classify_error(RuntimeError("SECRET_PROVIDER_ERROR")) == "other"

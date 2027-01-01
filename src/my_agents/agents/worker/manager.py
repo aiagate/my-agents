@@ -229,6 +229,10 @@ class BackgroundWorkerManager:
                 status = "completed"
             except Exception as exc:
                 status, summary = "failed", f"{type(exc).__name__}: {exc}"
+                try:
+                    item.fields["error_kind"] = timing.classify_error(exc)
+                except Exception:
+                    pass
             if status != "completed":
                 item.mark("failed")
             event = WorkerCompletedEvent(

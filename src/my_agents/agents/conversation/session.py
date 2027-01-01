@@ -240,6 +240,7 @@ class ForegroundSession:
         self._heartbeat_hidden = heartbeat
         result: str | None = None
         turn_status = "ok"
+        turn_error_kind: str | None = None
         turn_log = _TurnLog([user_message], committed=not heartbeat)
         try:
             self._owner = self.bus.checkpoint(turn_id) if self.bus else None
@@ -261,8 +262,9 @@ class ForegroundSession:
                 if self.bus:
                     await self.bus.mark_interrupted(turn_id)
             raise
-        except Exception:
+        except Exception as exc:
             turn_status = "error"
+            turn_error_kind = timing.classify_error(exc)
             if self.bus and not event:
                 await self.bus.mark_failed(turn_id)
             raise
@@ -288,6 +290,7 @@ class ForegroundSession:
                 worker_id=worker_id,
                 actor="foreground",
                 event_type=event_type,
+                error_kind=turn_error_kind,
             )
 
     def _append_turn_log(self, entries: Sequence[Mapping[str, Any]], turn_id: str) -> None:
