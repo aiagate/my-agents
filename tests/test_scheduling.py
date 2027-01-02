@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from my_agents.events import EventBus, ScheduledTaskEvent
-from my_agents.scheduling import DEFAULT_JOBSTORE, AgentScheduler
+from my_agents.scheduling import (
+    DEFAULT_JOBSTORE,
+    AgentScheduler,
+    DailySchedule,
+    ScheduleCheck,
+    ScheduleUpdate,
+)
 from my_agents.scheduling import _fire as fire
 
 
@@ -307,5 +313,75 @@ async def test_preflight_check_requires_sandbox(bus: EventBus) -> None:
                 ),
                 replace_existing=False,
             )
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.anyio
+async def test_update_and_delete_schedule_preserve_fields_and_empty_missing(bus: EventBus) -> None:
+    sandbox = _ScriptedSandbox([])
+    scheduler = AgentScheduler(bus.publish, bash=sandbox)
+    scheduler.start()
+    try:
+        scheduler.add_cron_job("heartbeat", hour=4, callback=lambda: None, builtin=True)
+        check = ScheduleCheck(command="echo rain", timeout_sec=10)
+        scheduler.save_schedule(
+            DailySchedule(job_id="rain", hour=7, minute=5, prompt="旧い指示", check=check),
+            replace_existing=False,
+        )
+        [before] = scheduler.schedule_payloads(builtin=False)
+
+        assert scheduler.update_schedule(ScheduleUpdate(job_id="rain", prompt="新しい指示")) == "rain"
+        [after] = scheduler.schedule_payloads(builtin=False)
+        assert after["prompt"] == "新しい指示"
+        assert after["trigger"] == before["trigger"]
+        assert after["check"] == before["check"]
+        assert after["next_run_time"] == before["next_run_time"]
+
+        with pytest.raises(LookupError):
+            scheduler.update_schedule(ScheduleUpdate(job_id="missing", prompt="作らない"))
+        with pytest.raises(LookupError):
+            scheduler.update_schedule(ScheduleUpdate(job_id="heartbeat", prompt="組み込みは変更しない"))
+        assert [item["job_id"] for item in scheduler.schedule_payloads(builtin=False)] == ["rain"]
+        [builtin] = scheduler.schedule_payloads(builtin=True)
+        assert builtin["job_id"] == "heartbeat" and "prompt" not in builtin
+
+        assert scheduler.delete_schedule("rain") is True
+        assert scheduler.delete_schedule("rain") is False
+        assert scheduler.delete_schedule("heartbeat") is False
+        assert scheduler.schedule_payloads(builtin=False) == []
+        assert [job.id for job in scheduler.list_jobs(builtin=True)] == ["heartbeat"]
+    finally:
+        scheduler.stop()
+
+
+@pytest.mark.anyio
+async def test_update_schedule_replaces_trigger_or_check_when_explicit(bus: EventBus) -> None:
+    sandbox = _ScriptedSandbox([])
+    scheduler = AgentScheduler(bus.publish, bash=sandbox)
+    scheduler.start()
+    try:
+        scheduler.save_schedule(
+            DailySchedule(
+                job_id="feed",
+                hour=7,
+                prompt="要約",
+                check=ScheduleCheck(command="echo new", timeout_sec=5),
+            ),
+            replace_existing=False,
+        )
+        scheduler.update_schedule(ScheduleUpdate(job_id="feed", interval_minutes=30, check=None))
+        [updated] = scheduler.schedule_payloads(builtin=False)
+        assert updated["prompt"] == "要約"
+        assert updated["trigger"].startswith("interval[")
+        assert "0:30:00" in updated["trigger"]
+        assert "check" not in updated
+
+        with pytest.raises(ValueError, match="one of"):
+            scheduler.update_schedule(ScheduleUpdate(job_id="feed", hour=8, interval_minutes=10))
+        with pytest.raises(ValueError, match="minute requires hour"):
+            scheduler.update_schedule(ScheduleUpdate(job_id="feed", minute=10))
+        scheduler.remove_job("feed")
+        assert scheduler.schedule_payloads(builtin=False) == []
     finally:
         scheduler.stop()

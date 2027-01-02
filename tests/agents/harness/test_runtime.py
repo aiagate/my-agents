@@ -104,8 +104,12 @@ async def test_shared_tool_sets_match_between_foreground_and_worker(
     assert set(parent_tools) - set(worker_tools) == {"dispatch_worker", "list_workers", "stop_worker"}
     assert set(worker_tools) - set(parent_tools) == set()
     assert {name: spec for name, spec in parent_tools.items() if name in worker_tools} == worker_tools
-    assert ("schedule_task" in parent_tools) is scheduler_enabled
-    assert ("schedule_task" in worker_tools) is scheduler_enabled
+    schedule_tools = {"schedule_task", "list_scheduled_tasks", "update_scheduled_task", "delete_scheduled_task"}
+    assert (schedule_tools <= set(parent_tools)) is scheduler_enabled
+    assert (schedule_tools <= set(worker_tools)) is scheduler_enabled
+    if scheduler_enabled:
+        assert "schedule_task(task={" in parent_tools["schedule_task"][0]
+        assert "never include `type`" in parent_tools["update_scheduled_task"][0]
     assert (set(calendar_tools().tools) <= set(parent_tools)) is calendar_enabled
     assert (set(calendar_tools().tools) <= set(worker_tools)) is calendar_enabled
 
@@ -115,6 +119,8 @@ async def test_shared_tool_sets_match_between_foreground_and_worker(
     assert worker_prompt.startswith("## Background work")
     assert ("Use schedule_task" in parent_prompt) is scheduler_enabled
     assert ("Use schedule_task" in worker_prompt) is scheduler_enabled
+    assert ("update_scheduled_task" in parent_prompt) is scheduler_enabled
+    assert ("request_approval before updating or deleting" in worker_prompt) is scheduler_enabled
 
 
 @pytest.mark.anyio

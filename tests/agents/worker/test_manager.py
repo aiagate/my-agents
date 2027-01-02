@@ -180,6 +180,47 @@ async def test_worker_schedules_task_with_shared_scheduler(
 
 
 @pytest.mark.anyio
+async def test_worker_lists_updates_and_deletes_shared_schedule(
+    tmp_path: Path, bus: EventBus, store: SQLiteJobStore
+) -> None:
+    from my_agents.scheduling import DailySchedule
+
+    scheduler = AgentScheduler(bus.publish)
+    scheduler.start()
+    scheduler.save_schedule(
+        DailySchedule(job_id="worker-task", prompt="old instruction", hour=7), replace_existing=False
+    )
+    llm = ScriptedModel(
+        [
+            reply("", [call("list", "list_scheduled_tasks", {})]),
+            reply("", [call("update", "update_scheduled_task", {"task": {"job_id": "worker-task", "prompt": "new"}})]),
+            reply("", [call("delete", "delete_scheduled_task", {"job_id": "worker-task"})]),
+            reply("done", ()),
+        ]
+    )
+    manager = BackgroundWorkerManager(
+        bus.publish,
+        AgentHarness(_settings(tmp_path), FakeSandbox(), scheduler=scheduler),
+        llm,
+        jobs=store,
+    )
+    try:
+        await manager.start()
+        job = await manager.submit("manage schedule")
+        done = await _wait_job(manager, job.job_id)
+
+        assert done.result_summary == "done"
+        tool_results = [message["content"] for message in llm.calls[-1] if message["role"] == "tool"]
+        assert any('"prompt":"old instruction"' in content for content in tool_results)
+        assert any('"updated":true' in content and '"prompt":"new"' in content for content in tool_results)
+        assert any('"removed":true' in content for content in tool_results)
+        assert scheduler.list_jobs(builtin=False) == []
+    finally:
+        await manager.stop()
+        scheduler.stop()
+
+
+@pytest.mark.anyio
 async def test_mcp_tools_reach_worker(tmp_path: Path, bus: EventBus, store: SQLiteJobStore) -> None:
     script = write_mcp_server(tmp_path / "mcp-server.py")
     config = tmp_path / "mcp.json"

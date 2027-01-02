@@ -14,7 +14,7 @@ from my_agents.execution.approval import ApprovalGate, ApprovalRequest
 from my_agents.interfaces.attachments import AttachmentStore, AttachmentTooLargeError
 from my_agents.interfaces.mcp import MCPEventsReceiver
 from my_agents.memory import DailyConsolidation
-from my_agents.scheduling import AgentScheduler, is_builtin_job, schedule_input
+from my_agents.scheduling import AgentScheduler, schedule_input
 
 
 def _approval_payload(event: ApprovalRequest) -> dict[str, Any]:
@@ -25,25 +25,6 @@ def _approval_payload(event: ApprovalRequest) -> dict[str, Any]:
         "action_summary": event.action_summary,
         "reason": event.reason,
     }
-
-
-def _schedule_payload(job: Any) -> dict[str, Any]:
-    next_run = getattr(job, "next_run_time", None)
-    builtin = is_builtin_job(job)
-    data: dict[str, Any] = {
-        "job_id": job.id,
-        "trigger": str(job.trigger),
-        "next_run_time": next_run.isoformat() if next_run is not None else None,
-        "builtin": builtin,
-    }
-    if not builtin and len(getattr(job, "args", ())) >= 4:
-        prompt = job.args[2]
-        payload = job.args[3]
-        if isinstance(prompt, str):
-            data["prompt"] = prompt
-        if isinstance(payload, dict) and isinstance(payload.get("check"), dict):
-            data["check"] = payload["check"]
-    return data
 
 
 def _signature_matches(secret: str, raw_body: bytes, signature: str | None) -> bool:
@@ -137,7 +118,7 @@ def register_api(
     async def list_schedules() -> list[dict[str, Any]]:
         if scheduler is None:
             return []
-        return [_schedule_payload(job) for job in scheduler.list_jobs()]
+        return scheduler.schedule_payloads()
 
     @app.post("/api/schedules", status_code=201)
     async def create_schedule(payload: dict[str, Any]) -> Any:
@@ -160,14 +141,12 @@ def register_api(
                 {"code": "scheduler_not_running", "message": "scheduler is disabled"},
                 status_code=503,
             )
-        requested = job_id.strip()
-        if requested not in {job.id for job in scheduler.list_jobs(builtin=False)}:
+        # Built-in jobs live in another store, so only the user copy is removed.
+        if not scheduler.delete_schedule(job_id):
             return JSONResponse(
                 {"code": "schedule_not_found", "message": f"no schedule: {job_id}"},
                 status_code=404,
             )
-        # Built-in jobs live in another store, so only the user copy is removed.
-        scheduler.remove_job(requested)
         return {"job_id": job_id, "removed": True}
 
     @app.post("/api/mcp/webhook")

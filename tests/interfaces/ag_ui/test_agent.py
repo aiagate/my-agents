@@ -542,6 +542,70 @@ def test_chat_conditional_schedule_reports_web_push_devices(tmp_path: Path) -> N
         assert job["prompt"] == args["prompt"]
 
 
+def test_chat_manages_schedules_without_side_effects(tmp_path: Path) -> None:
+    check = {"command": "python3 /workspace/rain.py", "timeout_sec": 20}
+    create_args = {"job_id": "雨予定", "prompt": "旧い指示", "hour": 7, "minute": 5, "check": check}
+    calls = [
+        tool_call("create", "schedule_task", {"task": create_args}),
+        tool_call("list-before", "list_scheduled_tasks", {}),
+        tool_call("update", "update_scheduled_task", {"task": {"job_id": "雨予定", "prompt": "新しい指示"}}),
+        tool_call("duplicate", "schedule_task", {"task": {**create_args, "hour": 9}}),
+        tool_call("list-after", "list_scheduled_tasks", {}),
+        tool_call("delete", "delete_scheduled_task", {"job_id": "雨予定"}),
+        tool_call("update-missing", "update_scheduled_task", {"task": {"job_id": "雨予定", "prompt": "作らない"}}),
+        tool_call("delete-missing", "delete_scheduled_task", {"job_id": "雨予定"}),
+        tool_call("bad-type", "schedule_task", {"task": {"job_id": "bad", "prompt": "x", "type": "daily", "hour": 8}}),
+        tool_call("bad-hour", "schedule_task", {"task": {"job_id": "bad", "prompt": "x", "hour": 24}}),
+        tool_call("list-final", "list_scheduled_tasks", {}),
+    ]
+    llm = ScriptedModel([*(reply("", (call,)) for call in calls), reply("完了")])
+    settings = _settings(tmp_path)
+    with TestClient(create_app(settings, llm=llm)) as client:
+        events = _events(client.post("/ag-ui", json=_payload("定期タスクを管理して")).text)
+        assert events[-1]["outcome"]["type"] == "success"
+        results = [json.loads(event["content"]) for event in events if event["type"] == "TOOL_CALL_RESULT"]
+        (
+            created,
+            before,
+            updated,
+            duplicate,
+            after,
+            deleted,
+            missing_update,
+            missing_delete,
+            bad_type,
+            bad_hour,
+            final,
+        ) = results
+        assert created["created"] is True and created["job_id"] == "雨予定"
+        assert len(before) == 1
+        assert before[0] == {
+            "job_id": "雨予定",
+            "trigger": before[0]["trigger"],
+            "next_run_time": before[0]["next_run_time"],
+            "builtin": False,
+            "prompt": "旧い指示",
+            "check": check,
+        }
+        assert before[0]["trigger"].startswith("cron[")
+        assert "hour='7'" in before[0]["trigger"] and "minute='5'" in before[0]["trigger"]
+        assert updated["updated"] is True
+        assert updated["prompt"] == "新しい指示"
+        assert updated["trigger"] == before[0]["trigger"]
+        assert updated["check"] == check
+        assert updated["next_run_time"] == before[0]["next_run_time"]
+        assert duplicate["created"] is False and "already exists" in duplicate["error"]
+        assert after == [{**before[0], "prompt": "新しい指示"}]
+        assert deleted == {"removed": True, "job_id": "雨予定"}
+        assert missing_update["updated"] is False and "not found" in missing_update["error"].lower()
+        assert missing_delete["removed"] is False and "not found" in missing_delete["error"].lower()
+        assert bad_type["created"] is False
+        assert "omit `type`" in bad_type["error"] and len(bad_type["error"]) < 500
+        assert bad_hour["created"] is False and "Invalid arguments" in bad_hour["error"]
+        assert final == []
+        assert [job for job in client.get("/api/schedules").json() if not job["builtin"]] == []
+
+
 @pytest.mark.anyio
 async def test_chat_once_schedule_fires_as_foreground_event(tmp_path: Path) -> None:
     fired = asyncio.Event()
